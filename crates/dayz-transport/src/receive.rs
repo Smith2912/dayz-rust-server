@@ -4,7 +4,7 @@
 //! records flags-0 recvfrom and local count/source behavior. The callback in
 //! ev_1c8d122ea0b934df3f3ad28157bfb46b16cfa2728e57742328bb2b7bf8dc81b4
 //! supplies 2047 input bytes, distinct from 2048 downstream output capacity.
-//! N6 deliberately chooses socket ownership/nonblocking setup, typed IPv4 and
+//! N6 deliberately chooses socket ownership/nonblocking setup, typed endpoints and
 //! outcomes. Native mode setup, source-context carry and computed manager target
 //! remain unrecovered; this module performs no manager call or native ABI mapping.
 
@@ -12,11 +12,12 @@ use std::{
     error::Error,
     fmt, io,
     mem::size_of,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV6, UdpSocket},
     os::windows::io::AsRawSocket,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR, WSAEWOULDBLOCK, WSAGetLastError, recvfrom,
+    AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, SOCKET_ERROR,
+    WSAEWOULDBLOCK, WSAGetLastError, recvfrom,
 };
 
 /// Input capacity of the selected native callback, not a general MTU or protocol limit.
@@ -27,7 +28,7 @@ pub const OBSERVED_RECEIVE_CAPACITY: usize = 2047;
 /// Source validity conveys no authentication, decoding, or native session identity.
 pub struct ReceivedDatagram<'b> {
     bytes: &'b [u8],
-    source: SocketAddrV4,
+    source: SocketAddr,
 }
 
 impl ReceivedDatagram<'_> {
@@ -35,7 +36,7 @@ impl ReceivedDatagram<'_> {
         self.bytes
     }
 
-    pub fn source(&self) -> SocketAddrV4 {
+    pub fn source(&self) -> SocketAddr {
         self.source
     }
 }
@@ -78,11 +79,9 @@ impl fmt::Display for ReceiveError {
             Self::InvalidCount { count, capacity } => {
                 write!(f, "receive count {count} is outside 1..={capacity}")
             }
-            Self::InvalidSourceAddress { length, family } => write!(
-                f,
-                "invalid receive source length {length}, family {family}; requires length {} and IPv4 family {AF_INET}",
-                size_of::<SOCKADDR_IN>()
-            ),
+            Self::InvalidSourceAddress { length, family } => {
+                write!(f, "invalid receive source length {length}, family {family}")
+            }
             Self::Os(error) => write!(f, "receive OS error: {error}"),
         }
     }
@@ -107,18 +106,12 @@ pub struct WindowsReceiver {
 }
 
 impl WindowsReceiver {
-    /// Consume an existing IPv4 socket, then configure it nonblocking.
+    /// Consume an existing IPv4 or IPv6 socket, then configure it nonblocking.
     ///
     /// This mode setup is an N6 Rust policy, not recovered native setup. Validation
     /// or configuration failure drops the consumed socket. No socket is created,
     /// bound, connected, cloned or converted into a second raw-handle owner.
     pub fn from_socket(socket: UdpSocket) -> io::Result<Self> {
-        if !matches!(socket.local_addr()?, SocketAddr::V4(_)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WindowsReceiver requires a local IPv4 socket",
-            ));
-        }
         socket.set_nonblocking(true)?;
         Ok(Self { socket })
     }
@@ -141,11 +134,11 @@ impl WindowsReceiver {
         )
     }
 
-    /// One flags-zero send attempt on this same caller-created IPv4 socket.
+    /// One flags-zero send attempt on this same caller-created socket.
     /// A positive OS count is not delivery; WouldBlock never claims a sent packet.
     pub fn send_to(
         &mut self,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         input: &[u8],
     ) -> Result<crate::send::RawSendOutcome, crate::send::RawSendError> {
         crate::send::send_on_socket(&self.socket, destination, input)
@@ -155,7 +148,7 @@ impl WindowsReceiver {
 enum BackendResult {
     Count {
         count: i32,
-        source: SOCKADDR_IN,
+        source: SOCKADDR_INET,
         source_length: i32,
     },
     OsError(i32),
@@ -172,8 +165,8 @@ struct SocketBackend<'s> {
 impl ReceiveBackend for SocketBackend<'_> {
     fn receive(&mut self, buffer: &mut [u8]) -> BackendResult {
         debug_assert_eq!(buffer.len(), OBSERVED_RECEIVE_CAPACITY);
-        let mut source = SOCKADDR_IN::default();
-        let mut source_length = size_of::<SOCKADDR_IN>() as i32;
+        let mut source = SOCKADDR_INET::default();
+        let mut source_length = size_of::<SOCKADDR_INET>() as i32;
         // SAFETY: The owned standard-library socket remains live and its raw
         // handle is borrowed only. The private common path supplies exactly 2047
         // writable bytes, which fit i32. `source` is a zero-initialized SDK object,
@@ -205,22 +198,30 @@ impl ReceiveBackend for SocketBackend<'_> {
     }
 }
 
-fn source_address(source: &SOCKADDR_IN, length: i32) -> Result<SocketAddrV4, ReceiveError> {
-    if length != size_of::<SOCKADDR_IN>() as i32 || source.sin_family != AF_INET {
-        return Err(ReceiveError::InvalidSourceAddress {
-            length,
-            family: source.sin_family,
-        });
+fn source_address(source: &SOCKADDR_INET, length: i32) -> Result<SocketAddr, ReceiveError> {
+    // SAFETY: recvfrom receives zeroed storage large enough for both families.
+    // The common family field and exact length select the initialized SDK view.
+    let family = unsafe { source.si_family };
+    match family {
+        AF_INET if length == size_of::<SOCKADDR_IN>() as i32 => {
+            let addr = unsafe { source.Ipv4 };
+            let ip = unsafe { addr.sin_addr.S_un.S_addr }.to_ne_bytes();
+            Ok(SocketAddr::new(
+                Ipv4Addr::from(ip).into(),
+                u16::from_be(addr.sin_port),
+            ))
+        }
+        AF_INET6 if length == size_of::<SOCKADDR_IN6>() as i32 => {
+            let addr = unsafe { source.Ipv6 };
+            Ok(SocketAddr::V6(SocketAddrV6::new(
+                unsafe { addr.sin6_addr.u.Byte }.into(),
+                u16::from_be(addr.sin6_port),
+                u32::from_be(addr.sin6_flowinfo),
+                unsafe { addr.Anonymous.sin6_scope_id },
+            )))
+        }
+        _ => Err(ReceiveError::InvalidSourceAddress { length, family }),
     }
-    // SAFETY: The SDK union consists of integer views of four initialized bytes.
-    // The complete zero-initialized SDK object is returned by the backend. Its
-    // checked family/length admit the IPv4 view; byte fields preserve network
-    // memory order without interpreting the u32 view in host byte order.
-    let bytes = unsafe { source.sin_addr.S_un.S_un_b };
-    Ok(SocketAddrV4::new(
-        Ipv4Addr::new(bytes.s_b1, bytes.s_b2, bytes.s_b3, bytes.s_b4),
-        u16::from_be(source.sin_port),
-    ))
 }
 
 fn receive_with_backend<'b>(

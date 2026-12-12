@@ -35,8 +35,8 @@ fn context() -> ServiceContext {
         outer_metadata: None,
     }
 }
-fn source() -> SocketAddrV4 {
-    SocketAddrV4::new([10, 2, 3, 4].into(), 1234)
+fn source() -> SocketAddr {
+    SocketAddr::new([10, 2, 3, 4].into(), 1234)
 }
 fn frame(field: u32, flags: u16) -> [u8; 32] {
     let mut bytes = [0x35; 32];

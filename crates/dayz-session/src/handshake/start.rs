@@ -9,12 +9,12 @@ use dayz_transport::{
     },
     state_one::{StateOneBackend, StateOneError, process_state_one},
 };
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 /// Explicit source, pending selector and opaque caller metadata for a new entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewStateOne {
-    pub source: SocketAddrV4,
+    pub source: SocketAddr,
     pub pending: PendingSelector,
     pub metadata: RecordMetadata,
 }
@@ -49,7 +49,7 @@ impl<K> HandshakeOwner<K> {
         result: &mut Option<HandlerOutput>,
     ) -> Result<StartedStateOne, StartStateOneError<B::Error>> {
         let mut metadata = request.metadata;
-        metadata.auxiliary = HandshakePeer::from_ipv4(request.source).0;
+        metadata.auxiliary = HandshakePeer::from(request.source).auxiliary();
         let record = HandshakeRecord {
             state: 1,
             key: None,
@@ -126,8 +126,8 @@ mod tests {
         metadata: META,
     };
     const INPUT: &[u8] = &[0xab, 0x10, 1];
-    fn source(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), port)
+    fn source(port: u16) -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), port)
     }
     fn request(port: u16, pending: u16) -> NewStateOne {
         NewStateOne {

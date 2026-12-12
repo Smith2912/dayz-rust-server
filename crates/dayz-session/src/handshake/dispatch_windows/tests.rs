@@ -16,8 +16,8 @@ const OLD: HandlerOutput = HandlerOutput {
     },
 };
 
-pub(in crate::handshake) fn source(port: u16) -> SocketAddrV4 {
-    SocketAddrV4::new([127, 0, 0, 1].into(), port)
+pub(in crate::handshake) fn source(port: u16) -> SocketAddr {
+    SocketAddr::new([127, 0, 0, 1].into(), port)
 }
 pub(in crate::handshake) fn metadata(association: u32) -> RecordMetadata {
     RecordMetadata {
@@ -109,7 +109,12 @@ fn packet(step: &Step) -> &[u8] {
 // a valid type6 suffix as original plaintext. Select noncolliding fixture bytes
 // by bounding whole disposable exchanges to8 attempts; never alter a ciphertext
 // or suppress the production classifier. Full wire framing remains unproved.
-fn exchange(mode: HashMode) -> bool {
+fn exchange(mode: HashMode, ip: std::net::IpAddr) -> bool {
+    let source = |port| SocketAddr::new(ip, port);
+    let request = |port, enabled| HandshakeInputRequest {
+        source: source(port),
+        ..request(port, enabled)
+    };
     let rsa = rsa();
     let public = RsaBindingProvider::new(1).unwrap();
     let mut left_peers = PeerKeyProvider::new(1, mode).unwrap();
@@ -155,7 +160,7 @@ fn exchange(mode: HashMode) -> bool {
     );
     assert_eq!(
         right.record(b).unwrap().metadata.auxiliary,
-        HandshakePeer::from_ipv4(source(1)).0
+        HandshakePeer::from(source(1)).auxiliary()
     );
 
     let material = step(&mut left, &mut lc, request(2, false), packet(&public_reply));
@@ -275,10 +280,15 @@ fn exchange(mode: HashMode) -> bool {
 fn actual_composed_exchange_creates_state_two_migrates_and_processes_both_directions() {
     for mode in [HashMode::Ephemeral, HashMode::Reusable] {
         assert!(
-            (0..8).any(|_| exchange(mode)),
+            (0..8).any(|_| exchange(mode, [127, 0, 0, 1].into())),
             "could not select noncolliding local fixture bytes"
         );
     }
+}
+
+#[test]
+fn ipv6_encrypted_handshake_migrates_and_routes_both_directions() {
+    assert!((0..8).any(|_| exchange(HashMode::Reusable, std::net::Ipv6Addr::LOCALHOST.into())));
 }
 
 #[test]
@@ -408,7 +418,7 @@ fn broken_pending_bindings_are_not_new_entry_misses() {
             }
             1 => owner.bindings.pending[0].id = foreign_id,
             2 => owner.bindings.pending[0].selector = PendingSelector(999),
-            3 => owner.sessions.get_mut(id).unwrap().peer = HandshakePeer::from_ipv4(source(9)),
+            3 => owner.sessions.get_mut(id).unwrap().peer = HandshakePeer::from(source(9)),
             4 => owner.bindings.pending[0].id = second,
             _ => unreachable!(),
         }
@@ -565,7 +575,7 @@ fn n161_synthetic_selected_status_one_uses_production_continuation_and_refuses_l
     };
     struct NeverReserve(usize);
     impl MissAdmissionPolicy for NeverReserve {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             self.0 += 1;
             panic!("unexpected reserve")
         }
@@ -584,7 +594,7 @@ fn n161_synthetic_selected_status_one_uses_production_continuation_and_refuses_l
     let id = admit(&mut owner, 1, 5);
     let selected = Selection {
         id,
-        peer: HandshakePeer::from_ipv4(source(1)),
+        peer: HandshakePeer::from(source(1)),
         pending: PendingSelector(11),
     };
     owner

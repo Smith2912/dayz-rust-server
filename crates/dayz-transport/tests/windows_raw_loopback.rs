@@ -2,20 +2,25 @@
 
 use dayz_transport::{RawSendOutcome, ReceiveOutcome, WindowsReceiver};
 use std::{
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     time::{Duration, Instant},
 };
 
 #[test]
 fn owned_ipv4_socket_roundtrip_uses_real_send_and_receive_without_game_protocol() {
-    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("owned loopback sender");
-    let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("owned loopback receiver");
-    let SocketAddr::V4(sender_address) = sender.local_addr().unwrap() else {
-        panic!("IPv4 sender")
-    };
-    let SocketAddr::V4(receiver_address) = receiver.local_addr().unwrap() else {
-        panic!("IPv4 receiver")
-    };
+    roundtrip(Ipv4Addr::LOCALHOST.into());
+}
+
+#[test]
+fn owned_ipv6_socket_roundtrip() {
+    roundtrip(Ipv6Addr::LOCALHOST.into());
+}
+
+fn roundtrip(ip: IpAddr) {
+    let sender = UdpSocket::bind((ip, 0)).expect("owned loopback sender");
+    let receiver = UdpSocket::bind((ip, 0)).expect("owned loopback receiver");
+    let sender_address = sender.local_addr().unwrap();
+    let receiver_address = receiver.local_addr().unwrap();
     assert!(sender_address.ip().is_loopback() && receiver_address.ip().is_loopback());
     let mut sender = WindowsReceiver::from_socket(sender).expect("consume/configure sender");
     let mut receiver = WindowsReceiver::from_socket(receiver).expect("consume/configure receiver");

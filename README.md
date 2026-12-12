@@ -72,7 +72,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 | # | Area | Status | Notes |
 |---:|---|---|---|
-| 1 | Transport, Framing, Crypto & Session Handshake | ✅ Mostly Done | Core `.423` transport, RSA/XOR, CRC-32 batch fix, and `clientState` flow work live; IPv6 & Extended-ACK open |
+| 1 | Transport, Framing, Crypto & Session Handshake | 🟡 Retail checks pending | IPv4 and IPv6, Extended-ACK, and login queue updates tested over UDP. [Verification guide](docs/TRANSPORT.md) |
 | 2 | Auth, PBO Signatures, Query & Anti-Cheat | ✅ Functional (LAN/Direct) | Steam auth, PBO SigVer, `A2S`, BERCon, and server-side AC work; public Steam Master & BattlEye open |
 | 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
 | 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
@@ -92,8 +92,10 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ✅ **DONE** — Session handshake `START`/`START2`, `clientState 0..10` progression, reconnect handling, and per-generation session retirement (`dayz-session`)
 - ✅ **DONE** — Reliable-channel ACK window tracking, ordered/split packet reassembly, and frame CRC-32 checksum slot zeroing on batch sends and retransmits
 - ✅ **DONE** — Dead-player `BacktrackingStateDayZPlayer(54)` and `client_sim_ready` suppression preventing client CTD
-- ⏳ **TODO** — IPv6 transport support and full Extended-ACK (`0xb18ac212`) wire parity
-- 🟡 **PARTIAL / PLAYTEST** — Multi-client auth queue position reporting and live stress-tested packet-loss/reconnect recovery
+- ✅ **TESTED** — Windows IPv4 and IPv6 UDP send, receive, session routing and encrypted handshake. Select the game and query address family with `--bind-ip`.
+- ✅ **TESTED** — Extended-ACK (`0xb18ac212`) variable-length bitmaps, bandwidth feedback, selective retransmission and both clean-room wire examples.
+- ✅ **TESTED** — FIFO login positions, concurrent authentication limits, retry after blocked sends and same-endpoint reconnects. Encrypted loopback tests recovered all 1,536 deliberately dropped frames across both address families.
+- 🟡 **RETAIL PLAYTEST** — Verify IPv6 client joins, queue display, and sustained packet loss with retail clients. See [transport verification](docs/TRANSPORT.md).
 
 ### 2. Authentication, PBO Signatures, Query & Anti-Cheat
 - ✅ **DONE** — `steamclient64.dll` Steam auth ticket verification and Family Sharing owner handling

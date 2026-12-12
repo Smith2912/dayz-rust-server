@@ -48,7 +48,7 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -56,7 +56,7 @@ use std::{
 
 #[test]
 fn diagnostic_transport_expiry_retires_only_the_committed_generation() {
-    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+    let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1234);
     let mut sessions = dayz_session::SessionRegistry::new(1).unwrap();
     let mut policy = LocalTransportAdmission::default();
     let start = Instant::now();
@@ -121,7 +121,7 @@ fn diagnostic_transport_expiry_retires_only_the_committed_generation() {
 #[test]
 fn blocked_queue_retries_do_not_exhaust_diagnostic_events() {
     let journal = Rc::new(RefCell::new(Vec::new()));
-    let source = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, GAME_PORT));
+    let source = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), GAME_PORT);
     for _ in 0..EVENT_LIMIT {
         record(
             &journal,
@@ -152,7 +152,7 @@ fn blocked_queue_retries_do_not_exhaust_diagnostic_events() {
 
 #[test]
 fn diagnostic_manager_failure_separates_service_from_last_envelope_phase() {
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 29402);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 29402);
     let unavailable: ManagerError<(), (), &'static str> = ManagerError {
         phase: ManagerPhase::EnvelopeChecked,
         cause: ManagerCause::Service {
@@ -168,7 +168,7 @@ fn diagnostic_manager_failure_separates_service_from_last_envelope_phase() {
         event.classification,
         Some("admission_and_game_services_unavailable")
     );
-    assert_eq!(event.source, Some(source.into()));
+    assert_eq!(event.source, Some(source));
     assert!(event.sha256.is_none());
     let journal = Rc::new(RefCell::new(Vec::new()));
     record(&journal, event);
@@ -189,7 +189,7 @@ fn diagnostic_manager_failure_separates_service_from_last_envelope_phase() {
 
 #[test]
 fn diagnostic_manager_failure_separates_fresh_peer_admission_from_service() {
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 29402);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 29402);
     let admission: ManagerError<(), (), &'static str> = ManagerError {
         phase: ManagerPhase::InputAttempt,
         cause: ManagerCause::Input(InputError::Pending(PendingDispatchError::Miss(
@@ -201,7 +201,7 @@ fn diagnostic_manager_failure_separates_fresh_peer_admission_from_service() {
     let event = manager_failure_event(&admission);
     assert_eq!(event.stage, "fresh_peer_admission_failed");
     assert_eq!(event.classification, Some("admission_unavailable"));
-    assert_eq!(event.source, Some(source.into()));
+    assert_eq!(event.source, Some(source));
     assert_eq!(event.length, 0);
     assert!(event.sha256.is_none());
 
@@ -234,7 +234,7 @@ fn diagnostic_manager_failure_redacts_arbitrary_service_error_contents() {
                 error: "private-error-content",
             },
             handler: None,
-            source: SocketAddrV4::new([127, 0, 0, 1].into(), 1),
+            source: SocketAddr::new([127, 0, 0, 1].into(), 1),
         };
         let event = manager_failure_event(&error);
         assert_eq!(event.classification, Some(expected));
@@ -320,7 +320,7 @@ fn diagnostic_report_cli_keeps_legacy_and_accepts_one_report_only() {
 }
 
 struct FakeSink {
-    calls: Vec<(SocketAddrV4, Vec<u8>)>,
+    calls: Vec<(SocketAddr, Vec<u8>)>,
     result: Result<RawSendOutcome, &'static str>,
 }
 
@@ -328,7 +328,7 @@ impl ReplySink for FakeSink {
     type Error = &'static str;
     fn submit(
         &mut self,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.calls.push((destination, bytes.to_vec()));
@@ -339,7 +339,7 @@ impl ReplySink for FakeSink {
 #[test]
 fn n195_reply_forwards_exact_bytes_and_preserves_outcomes_and_journal_limit() {
     let journal = Rc::new(RefCell::new(Vec::new()));
-    let destination = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
+    let destination = SocketAddr::new([127, 0, 0, 1].into(), 1234);
     let bytes = [0, 7, 0xff, 3];
     let mut sink = FakeSink {
         calls: Vec::new(),
@@ -391,8 +391,8 @@ fn n195_reply_forwards_exact_bytes_and_preserves_outcomes_and_journal_limit() {
 #[test]
 fn local_transport_rejects_other_initial_packets_and_sources() {
     let mut policy = LocalTransportAdmission::default();
-    let local = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
-    let remote = SocketAddrV4::new([192, 0, 2, 1].into(), 1234);
+    let local = SocketAddr::new([127, 0, 0, 1].into(), 1234);
+    let remote = SocketAddr::new([192, 0, 2, 1].into(), 1234);
     for (peer, packet) in [(local, [1, 2]), (remote, [0, 0])] {
         assert!(matches!(
             policy.reserve(peer, &packet),
@@ -410,7 +410,7 @@ fn public_enumeration_replies_to_the_requesting_game_peer() {
         processed_hash::{processed_output_hash, validate_processed_output},
     };
 
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 29404);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 29404);
     let provider = RsaBindingProvider::new(1).unwrap();
     let (mut left, mut right) = (None, None);
     assert_eq!(provider.provision(&mut left, &mut right), 0);
@@ -515,7 +515,7 @@ fn local_transport_reaches_pending_player_and_keeps_steam_required() {
 }
 
 struct LocalTransportFixture {
-    source: SocketAddrV4,
+    source: SocketAddr,
     manager: WindowsInputManager<OwnedControlEvent>,
     policy: LocalTransportAdmission,
     services: DiagnosticServices,
@@ -524,7 +524,7 @@ struct LocalTransportFixture {
 }
 
 struct RetirementIo {
-    source: SocketAddrV4,
+    source: SocketAddr,
     reads: usize,
     sink: FakeSink,
 }
@@ -533,7 +533,7 @@ impl ReplySink for RetirementIo {
     type Error = &'static str;
     fn submit(
         &mut self,
-        peer: SocketAddrV4,
+        peer: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.sink.submit(peer, bytes)
@@ -667,8 +667,8 @@ fn check_local_transport_exchange(
         state_one_windows::WindowsStateOneBackend,
     };
 
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
-    let destination = SocketAddrV4::new(*source.ip(), 29402);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 1234);
+    let destination = SocketAddr::new(source.ip(), 29402);
     let mut peers = PeerKeyProvider::new(TRANSPORT_PEERS, HashMode::Ephemeral).unwrap();
     let mut crypto = WindowsHandshakeCrypto::new(rsa, rsa_provider, &mut peers);
     let public = RsaBindingProvider::new(1).unwrap();
@@ -1136,6 +1136,10 @@ fn invalid_modes_and_bounds_reject_before_startup() {
 #[test]
 fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
     let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+    let Mode::Run(v6) = parse(&os(&["run", "-config=serverDZ.cfg", "--bind-ip=::1"])).unwrap() else {
+        panic!("expected Run mode");
+    };
+    assert_eq!(v6.bind_ip, std::net::Ipv6Addr::LOCALHOST);
     let Mode::Run(parsed) = parse(&os(&[
         "run",
         "-config=serverDZ.cfg",
@@ -1170,7 +1174,7 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
             rcon_port: None,
             rcon_password: None,
             profiles: Some(PathBuf::from("profiles")),
-            bind_ip: Ipv4Addr::LOCALHOST,
+            bind_ip: Ipv4Addr::LOCALHOST.into(),
             steam_auth: true,
             verify_signatures: Some(2),
             max_players: Some(40),
@@ -1270,12 +1274,12 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
 
 #[test]
 fn lease_refresh_extends_only_matching_committed_session() {
-    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+    let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1234);
     let mut sessions = dayz_session::SessionRegistry::new(2).unwrap();
     let mut policy = LocalTransportAdmission::default();
     let s1 = sessions.admit(peer.into(), ()).unwrap();
     let s2 = sessions
-        .admit(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1235).into(), ())
+        .admit(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1235).into(), ())
         .unwrap();
     let MissDecision::Reserved(reservation) = policy.reserve(peer, &[0, 0]).unwrap() else {
         panic!("slot available");
@@ -1325,7 +1329,7 @@ fn matched_channel_header_only_consume_logs_decoded_header_fields() {
 
     let journal = Rc::new(RefCell::new(Vec::new()));
     let mut services = DiagnosticServices::new(journal.clone()).unwrap();
-    let mut peer = SocketAddrV4::new([127, 0, 0, 1].into(), 29404);
+    let mut peer = SocketAddr::new([127, 0, 0, 1].into(), 29404);
     let mut frame = [0u8; 24];
     frame[..2].copy_from_slice(&24_u16.to_le_bytes());
     frame[2..4].copy_from_slice(&0x0201_u16.to_le_bytes());
@@ -1382,7 +1386,7 @@ fn post_ccca_diagnostic_classifications_are_non_secret_and_exact() {
 
     let journal = Rc::new(RefCell::new(Vec::new()));
     let mut services = DiagnosticServices::new(journal.clone()).unwrap();
-    let mut peer = SocketAddrV4::new([127, 0, 0, 1].into(), 29405);
+    let mut peer = SocketAddr::new([127, 0, 0, 1].into(), 29405);
     let context = ServiceContext {
         input: InputOutcome {
             receive: OwnedReceiveOutcome {
@@ -1523,13 +1527,13 @@ fn stage4_coordinator_drives_catalog_mission_spawn_and_fails_closed() {
         let rsa = right.unwrap();
 
         struct AutoPositiveSink {
-            calls: Vec<(SocketAddrV4, Vec<u8>)>,
+            calls: Vec<(SocketAddr, Vec<u8>)>,
         }
         impl ReplySink for AutoPositiveSink {
             type Error = &'static str;
             fn submit(
                 &mut self,
-                peer: SocketAddrV4,
+                peer: SocketAddr,
                 bytes: &[u8],
             ) -> Result<RawSendOutcome, Self::Error> {
                 self.calls.push((peer, bytes.to_vec()));
@@ -1540,8 +1544,8 @@ fn stage4_coordinator_drives_catalog_mission_spawn_and_fails_closed() {
         let (source, server_addr, manager, policy, services, mut client, client_id, mut peers) =
             (0..32)
                 .find_map(|_| {
-                    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29405);
-                    let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+                    let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29405);
+                    let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
                     let mut server_peers = PeerKeyProvider::new(2, HashMode::Ephemeral).unwrap();
                     let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
                     let mut crypto =
@@ -1749,14 +1753,14 @@ fn stage4_coordinator_drives_catalog_mission_spawn_and_fails_closed() {
                 .expect("paired stage4 fixture");
 
         struct Stage4TestIo {
-            rx: VecDeque<(SocketAddrV4, Vec<u8>)>,
-            tx: Vec<(SocketAddrV4, Vec<u8>)>,
+            rx: VecDeque<(SocketAddr, Vec<u8>)>,
+            tx: Vec<(SocketAddr, Vec<u8>)>,
         }
         impl ReplySink for Stage4TestIo {
             type Error = &'static str;
             fn submit(
                 &mut self,
-                peer: SocketAddrV4,
+                peer: SocketAddr,
                 bytes: &[u8],
             ) -> Result<RawSendOutcome, Self::Error> {
                 self.tx.push((peer, bytes.to_vec()));
@@ -2247,11 +2251,11 @@ class Missions {
     let rsa = right.unwrap();
 
     struct AutoSink {
-        calls: Vec<(SocketAddrV4, Vec<u8>)>,
+        calls: Vec<(SocketAddr, Vec<u8>)>,
     }
     impl ReplySink for AutoSink {
         type Error = &'static str;
-        fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.calls.push((peer, bytes.to_vec()));
             Ok(RawSendOutcome::Positive { bytes: bytes.len() })
         }
@@ -2259,8 +2263,8 @@ class Missions {
 
     let (source, server_addr, manager, policy, services, mut client, client_id, mut peers) = (0..32)
         .find_map(|_| {
-            let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29405);
-            let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+            let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29405);
+            let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
             let mut server_peers = PeerKeyProvider::new(2, HashMode::Ephemeral).unwrap();
             let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
             let mut crypto = WindowsHandshakeCrypto::new(&rsa, &rsa_provider, &mut server_peers);
@@ -2451,12 +2455,12 @@ class Missions {
         .expect("stage5 fixture");
 
     struct TestIo {
-        rx: VecDeque<(SocketAddrV4, Vec<u8>)>,
-        tx: Vec<(SocketAddrV4, Vec<u8>)>,
+        rx: VecDeque<(SocketAddr, Vec<u8>)>,
+        tx: Vec<(SocketAddr, Vec<u8>)>,
     }
     impl ReplySink for TestIo {
         type Error = &'static str;
-        fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.tx.push((peer, bytes.to_vec()));
             Ok(RawSendOutcome::Positive { bytes: bytes.len() })
         }
@@ -2706,7 +2710,7 @@ class Missions {
     );
 }
 
-type TxLog = Rc<RefCell<Vec<(SocketAddrV4, Vec<u8>)>>>;
+type TxLog = Rc<RefCell<Vec<(SocketAddr, Vec<u8>)>>>;
 type MultiRuntime = ServerInputRuntime<
     MultiTestIo,
     OwnedControlEvent,
@@ -2715,13 +2719,13 @@ type MultiRuntime = ServerInputRuntime<
 >;
 
 struct MultiTestIo {
-    rx: std::collections::VecDeque<(SocketAddrV4, Vec<u8>)>,
+    rx: std::collections::VecDeque<(SocketAddr, Vec<u8>)>,
     tx: TxLog,
 }
 
 impl ReplySink for MultiTestIo {
     type Error = &'static str;
-    fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+    fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
         self.tx.borrow_mut().push((peer, bytes.to_vec()));
         Ok(RawSendOutcome::Positive { bytes: bytes.len() })
     }
@@ -2743,7 +2747,7 @@ impl DatagramIo for MultiTestIo {
 }
 
 struct PairedMultiPeer {
-    source: SocketAddrV4,
+    source: SocketAddr,
     client: HandshakeOwner<dayz_transport::peer_keys_windows::OwnedPeerKey>,
     client_sid: dayz_session::SessionId,
     session: dayz_session::SessionId,
@@ -2754,7 +2758,7 @@ struct PairedMultiPeer {
 }
 
 struct PairedMultiPeersHarness {
-    server_addr: SocketAddrV4,
+    server_addr: SocketAddr,
     input: MultiRuntime,
     server_peers: PeerKeyProvider,
     rsa_provider: RsaBindingProvider,
@@ -2769,7 +2773,7 @@ fn spawn_paired_multi_peers(
     coord: &mut super::stage4::Stage4Coordinator,
     journal: &super::journal::Journal,
 ) -> (
-    SocketAddrV4,
+    SocketAddr,
     MultiRuntime,
     PeerKeyProvider,
     TxLog,
@@ -2786,7 +2790,7 @@ fn spawn_paired_multi_peers_with_options(
     journal: &super::journal::Journal,
     tick_before_state10: bool,
 ) -> (
-    SocketAddrV4,
+    SocketAddr,
     MultiRuntime,
     PeerKeyProvider,
     TxLog,
@@ -2827,17 +2831,17 @@ fn spawn_paired_multi_peers_with_options_full(
     let rsa = right.unwrap();
 
     struct AutoSink {
-        calls: Vec<(SocketAddrV4, Vec<u8>)>,
+        calls: Vec<(SocketAddr, Vec<u8>)>,
     }
     impl ReplySink for AutoSink {
         type Error = &'static str;
-        fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.calls.push((peer, bytes.to_vec()));
             Ok(RawSendOutcome::Positive { bytes: bytes.len() })
         }
     }
 
-    let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+    let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
     let mut server_peers = PeerKeyProvider::new(cap, HashMode::Ephemeral).unwrap();
     let mut manager = WindowsInputManager::new(
         HandshakeOwner::new(cap, cap).unwrap(),
@@ -2865,8 +2869,8 @@ fn spawn_paired_multi_peers_with_options_full(
     for idx in 0..count {
         let peer_built = (0..32)
             .find_map(|attempt| {
-                let peer = SocketAddrV4::new(
-                    Ipv4Addr::LOCALHOST,
+                let peer = SocketAddr::new(
+                    Ipv4Addr::LOCALHOST.into(),
                     base_port + (idx as u16) * 32 + attempt,
                 );
                 let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
@@ -5041,7 +5045,7 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         let (mut left, mut right) = (None, None);
         assert_eq!(rsa_provider.provision(&mut left, &mut right), 0);
         let rsa = right.unwrap();
-        let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+        let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
         let mut server_peers = PeerKeyProvider::new(4, HashMode::Ephemeral).unwrap();
         let mut manager = WindowsInputManager::new(
             HandshakeOwner::new(4, 4).unwrap(),
@@ -5062,13 +5066,13 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         let mut services = DiagnosticServices::new(Rc::new(RefCell::new(Vec::new()))).unwrap();
 
         struct AutoSink {
-            calls: Vec<(SocketAddrV4, Vec<u8>)>,
+            calls: Vec<(SocketAddr, Vec<u8>)>,
         }
         impl ReplySink for AutoSink {
             type Error = &'static str;
             fn submit(
                 &mut self,
-                peer: SocketAddrV4,
+                peer: SocketAddr,
                 bytes: &[u8],
             ) -> Result<RawSendOutcome, Self::Error> {
                 self.calls.push((peer, bytes.to_vec()));
@@ -5078,7 +5082,7 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
 
         let (peer, mut client, cid) = (0..32)
             .find_map(|attempt| {
-                let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + attempt);
+                let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port + attempt);
                 let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
                 let mut crypto = WindowsHandshakeCrypto::new(&rsa, &rsa_provider, &mut server_peers);
                 let mut client = HandshakeOwner::new(1, 1).unwrap();
@@ -8518,7 +8522,7 @@ fn stage4_retransmitted_chunks_deduplicate_bit_020_never_echoes_and_split_udp_de
     impl MissAdmissionPolicy for NoPolicy {
         fn reserve(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
         ) -> Result<MissDecision, MissPolicyError> {
             Ok(MissDecision::Disabled)
@@ -10271,7 +10275,7 @@ fn action_end_input_vs_interrupt_juncture_contract() {
     let send_udt = |coord: &mut super::stage4::Stage4Coordinator,
                     input: &mut ServerInputRuntime<_, _, _, _>,
                     session: dayz_session::SessionId,
-                    source: SocketAddrV4,
+                    source: SocketAddr,
                     ts: u32,
                     udt: Vec<u8>| {
         let pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {

@@ -27,7 +27,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     io,
-    net::SocketAddrV4,
+    net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -63,8 +63,8 @@ const MAX_VON_DRAIN_PER_POLL: usize = 32;
 
 #[derive(Default)]
 pub(super) struct VonBridge {
-    pub rx: VecDeque<(SocketAddrV4, Vec<u8>)>,
-    pub tx: VecDeque<(SocketAddrV4, Vec<u8>)>,
+    pub rx: VecDeque<(SocketAddr, Vec<u8>)>,
+    pub tx: VecDeque<(SocketAddr, Vec<u8>)>,
 }
 
 pub(super) struct Io {
@@ -91,7 +91,7 @@ impl Io {
 pub(super) fn submit_game_reply<R: ReplySink>(
     sink: &mut R,
     journal: &Journal,
-    destination: SocketAddrV4,
+    destination: SocketAddr,
     bytes: &[u8],
 ) -> Result<RawSendOutcome, R::Error> {
     let result = sink.submit(destination, bytes);
@@ -105,7 +105,7 @@ pub(super) fn submit_game_reply<R: ReplySink>(
         Event {
             stage: "game_reply_submission",
             length: bytes.len(),
-            source: Some(destination.into()),
+            source: Some(destination),
             sha256: None,
             classification: Some(classification),
             matched_header: None,
@@ -118,7 +118,7 @@ impl ReplySink for Io {
     type Error = RawSendError;
     fn submit(
         &mut self,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.flush_von_tx();
@@ -155,7 +155,7 @@ impl DatagramIo for Io {
                             Event {
                                 stage: "game_datagram",
                                 length,
-                                source: Some(source.into()),
+                                source: Some(source),
                                 sha256: Some(format!("{:x}", Sha256::digest(raw))),
                                 classification: None,
                                 matched_header: None,
@@ -186,7 +186,7 @@ pub(super) struct LeasedAdmission {
 
 pub(super) struct LocalTransportAdmission {
     pub retained: Vec<Option<LeasedAdmission>>,
-    pub outstanding: Option<(u64, PendingSelector, SocketAddrV4)>,
+    pub outstanding: Option<(u64, PendingSelector, SocketAddr)>,
     pub next_token: u64,
     pub loopback_only: bool,
     pub lease_duration: Duration,
@@ -269,7 +269,7 @@ impl LocalTransportAdmission {
 impl MissAdmissionPolicy for LocalTransportAdmission {
     fn reserve(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         input: &[u8],
     ) -> Result<MissDecision, MissPolicyError> {
         if (self.loopback_only && !source.ip().is_loopback())
@@ -444,7 +444,7 @@ impl ProcessedServices for DiagnosticServices {
 
     fn prepare_enumeration_reply(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         request: &[u8],
     ) -> Option<&mut PacketBuffer> {
         if (self.enum_cfg.loopback_only && !source.ip().is_loopback()) || source.port() == 0 {
@@ -494,7 +494,7 @@ impl ProcessedServices for DiagnosticServices {
             Event {
                 stage: "diagnostic_enumeration_prepared",
                 length: self.packet.used(),
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some("idfff1e8ac"),
                 matched_header: None,
@@ -505,7 +505,7 @@ impl ProcessedServices for DiagnosticServices {
 
     fn prepare_join_challenge(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         _: &[u8],
         _: ServiceContext,
         payload: &[u8; 8],
@@ -516,7 +516,7 @@ impl ProcessedServices for DiagnosticServices {
             Event {
                 stage: "diagnostic_join_challenge_prepared",
                 length: self.packet.used(),
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some("idbbba1564"),
                 matched_header: None,
@@ -528,7 +528,7 @@ impl ProcessedServices for DiagnosticServices {
     fn consume(
         &mut self,
         _: ServiceKind,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<ServiceDisposition, Self::Error> {
@@ -583,7 +583,7 @@ impl ProcessedServices for DiagnosticServices {
             Event {
                 stage: "diagnostic_structural_parser",
                 length: bytes.len(),
-                source: Some((*source).into()),
+                source: Some(*source),
                 sha256: None,
                 classification: Some(classification),
                 matched_header,

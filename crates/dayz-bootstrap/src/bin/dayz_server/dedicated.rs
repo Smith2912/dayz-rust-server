@@ -88,7 +88,7 @@ use std::{
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -562,7 +562,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         server_mods: args.server_mods.clone(),
         limit_fps: args.limit_fps,
         no_file_patching: args.no_file_patching,
-        bind_ip: Some(IpAddr::V4(args.bind_ip)),
+        bind_ip: Some(args.bind_ip),
         steam_auth: args.steam_auth,
         verify_signatures: args.verify_signatures.map(u32::from),
         max_players: args.max_players.map(u32::from),
@@ -575,9 +575,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         return Err("dedicated run mode requires --server-root=<path> or -config=<serverRoot/serverDZ.cfg>".into());
     };
 
-    let IpAddr::V4(bind_ip) = cfg.bind_ip() else {
-        return Err("dedicated run mode currently requires an IPv4 --bind-ip".into());
-    };
+    let bind_ip = cfg.bind_ip();
     let game_port = cfg.game_port();
     let query_port = args.query_port.unwrap_or_else(|| cfg.query_port());
     let max_peers = cfg.max_players().clamp(1, 120) as usize;
@@ -675,6 +673,10 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         OwnedControlEvent::new(false, false).map_err(|e| format!("control event: {e:?}"))?,
     );
     manager.set_steam_auth_enabled(cfg.steam_auth());
+    manager.set_login_queue_limits(
+        cfg.server_cfg().login_queue_concurrent_players,
+        cfg.server_cfg().login_queue_max_players,
+    );
 
     let services = DiagnosticServices::with_config(
         journal.clone(),
@@ -687,8 +689,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     )
     .map_err(|e| format!("packet storage: {e:?}"))?;
 
-    let query_addr = SocketAddrV4::new(bind_ip, query_port);
-    let game_addr = SocketAddrV4::new(bind_ip, game_port);
+    let query_addr = SocketAddr::new(bind_ip, query_port);
+    let game_addr = SocketAddr::new(bind_ip, game_port);
     let query = UdpSocket::bind(query_addr)?;
     query.set_nonblocking(true)?;
     let game = UdpSocket::bind(game_addr)?;
@@ -800,7 +802,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             server_ready: true,
         };
         Some(MetricsHttpServer::start(
-            SocketAddr::V4(SocketAddrV4::new(metrics_bind_ip, mport)),
+            SocketAddr::new(metrics_bind_ip.into(), mport),
             initial_snapshot,
         )?)
     } else {
@@ -888,6 +890,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         let mut query_bytes = [0u8; 2048];
         let mut retire_buf = Vec::with_capacity(8);
         let mut auth_sessions_buf: Vec<SessionId> = Vec::with_capacity(16);
+        let mut login_retry = false;
         while deadline.is_none_or(|d| Instant::now() < d) {
             if ctrl_c_requested() {
                 graceful_shutdown_reason = Some("ctrl_c".to_owned());
@@ -1013,7 +1016,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            if auth_progressed {
+            if auth_progressed || login_retry {
+                login_retry = false;
                 if let Some(gs) = steam_auth.as_mut() {
                     pump_steam_auth(
                         gs,
@@ -1030,11 +1034,11 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     .input_mut()
                     .active_auth_sessions_into(&mut auth_sessions_buf);
                 for &session in &auth_sessions_buf {
-                    let _ = server.send_pending_player_login_for_session(
+                    login_retry |= server.send_pending_player_login_for_session(
                         session,
                         gs_steam_id,
                         gs_secure,
-                    );
+                    ).is_err();
                 }
             }
 

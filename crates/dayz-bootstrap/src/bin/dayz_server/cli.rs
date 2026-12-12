@@ -1,10 +1,10 @@
 use std::{
     ffi::OsString,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | import-vanilla <vanilla-storage-dir> <rust-storage-dir> | export-vanilla <rust-storage-dir> <vanilla-storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
+pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | import-vanilla <vanilla-storage-dir> <rust-storage-dir> | export-vanilla <rust-storage-dir> <vanilla-storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4|ipv6>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunCliArgs {
@@ -15,7 +15,7 @@ pub(super) struct RunCliArgs {
     pub rcon_port: Option<u16>,
     pub rcon_password: Option<String>,
     pub profiles: Option<PathBuf>,
-    pub bind_ip: Ipv4Addr,
+    pub bind_ip: IpAddr,
     pub steam_auth: bool,
     pub verify_signatures: Option<u8>,
     pub max_players: Option<u16>,
@@ -45,7 +45,7 @@ impl Default for RunCliArgs {
             rcon_port: None,
             rcon_password: None,
             profiles: None,
-            bind_ip: Ipv4Addr::LOCALHOST,
+            bind_ip: Ipv4Addr::LOCALHOST.into(),
             steam_auth: false,
             verify_signatures: None,
             max_players: None,
@@ -211,8 +211,8 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
             parsed.profiles = Some(PathBuf::from(val));
         } else if let Some(val) = s.strip_prefix("--bind-ip=") {
             parsed.bind_ip = val
-                .parse::<Ipv4Addr>()
-                .map_err(|_| "invalid --bind-ip= IPv4 address".to_owned())?;
+                .parse::<IpAddr>()
+                .map_err(|_| "invalid --bind-ip= IPv4 or IPv6 address".to_owned())?;
         } else if s == "--steam-auth" {
             parsed.steam_auth = true;
         } else if let Some(val) = s.strip_prefix("--verify-signatures=") {
