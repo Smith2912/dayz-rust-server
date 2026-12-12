@@ -3350,14 +3350,17 @@ fn multiclient_concurrent_join_movement_doors_inventory_chat_and_rejoin_persiste
         }
     }
     std::thread::sleep(Duration::from_millis(110));
+    // Tick 9 (10 - 1) was already processed. Use tick 10 (11 - 1) and
+    // exceed the simulation's one-step reconciliation tolerance.
+    let overspeed_ts = 11;
     let overspeed_pkt =
         ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
             input_data: NetworkInputData {
-                frame_or_timestamp: 11,
+                frame_or_timestamp: overspeed_ts,
                 chunks: vec![NetworkInputChunk {
-                    chunk_id: 2,
+                    chunk_id: 1,
                     bit_400: Some([
-                        sim0_moved_pos.x + 1.2,
+                        sim0_moved_pos.x + 4.0,
                         sim0_moved_pos.y,
                         sim0_moved_pos.z,
                     ]),
@@ -3537,7 +3540,12 @@ fn multiclient_concurrent_join_movement_doors_inventory_chat_and_rejoin_persiste
         }
         if let Ok(msgs) = decode_message_packet(&dec[24..used as usize]) {
             for msg in msgs {
-                if matches!(msg, ReplicationMessage::BacktrackingStateDayZPlayer(_)) {
+                if let ReplicationMessage::BacktrackingStateDayZPlayer(correction) = msg {
+                    assert_eq!(correction.input_timestamp, overspeed_ts);
+                    assert_eq!(
+                        Some(correction.object_id),
+                        coord.sessions[&peers[0].session].world_object_id
+                    );
                     saw_backtracking_54 = true;
                 }
             }
