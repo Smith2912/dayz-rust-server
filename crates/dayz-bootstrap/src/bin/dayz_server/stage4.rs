@@ -43,13 +43,14 @@ use dayz_enforce::{
         MovementCheckOutcome, MovementStance, MovementValidator,
     },
     combat::{
-        ArmorProfile, AT_WPN_ATTACH_MAGAZINE, AT_WPN_DETACH_MAGAZINE, AT_WPN_SET_NEXT_MUZZLE_MODE,
-        AT_WPN_SWAP_MAGAZINE, BallisticHitValidationInput, BallisticProfile, DamageType,
-        FirearmSpec, HEALTH_LEVEL_RUINED, HitDamageOutcome, HitDamageRequest, HitZone,
-        MeleeAttackKind, MeleeHitValidationInput, MeleeProfile, MeleeWeaponSpec, WeaponRuntimeState,
-        hit_zone_from_index, resolve_hit_against_player, resolve_melee_attack_against_creature,
-        resolve_melee_attack_against_player, validate_ballistic_hit_against_creature,
-        validate_ballistic_hit_against_player,
+        AT_WPN_ATTACH_MAGAZINE, AT_WPN_DETACH_MAGAZINE, AT_WPN_LOAD_BULLET,
+        AT_WPN_LOAD_MULTI_BULLETS_START, AT_WPN_SET_NEXT_MUZZLE_MODE, AT_WPN_SWAP_MAGAZINE,
+        ArmorProfile, BallisticHitValidationInput, BallisticProfile, DamageType,
+        HEALTH_LEVEL_RUINED, HitDamageOutcome, HitDamageRequest, HitZone, MeleeAttackKind,
+        MeleeHitValidationInput, MeleeProfile, MeleeWeaponSpec, RecentFirearmShot,
+        WeaponRemoteEventKind, WeaponRuntimeState, hit_zone_from_index, melee_target_in_front,
+        resolve_hit_against_player, resolve_melee_attack_against_creature,
+        resolve_melee_attack_against_player,
     },
     environment::{GameDateTime, WorldEnvironment},
     gameplay_rpc::{
@@ -85,7 +86,7 @@ use dayz_enforce::{
         StaminaHandler, StomachDigestion, SurvivalConfig, SurvivalEngine,
     },
     BaseStructureKind, BaseStructureState, BloodType, CombinationLockState, CraftIngredientInput,
-    DiseaseKind, FireplaceFireState, FireplaceState, FoodStageType, PlayerVitals, SymptomEventKind,
+    DiseaseKind, FireplaceFireState, FireplaceState, FoodStageType, SymptomEventKind,
     decode_world_base_structure_payload, decode_world_fireplace_payload, decode_world_weapon_payload,
     encode_world_base_structure_payload, encode_world_fireplace_payload,
     encode_world_weapon_payload, execute_crafting, lookup_recipe_by_id,
@@ -529,16 +530,6 @@ impl PlayersDbBackend for PlayersDbHandle {
             Self::Async(db) => db.apply_batch(commands),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct RecentFirearmShot {
-    pub weapon_oid: u64,
-    pub spec: FirearmSpec,
-    #[allow(dead_code)]
-    pub origin: [f32; 3],
-    pub fired_at_ms: u64,
-    pub remaining_hits: u8,
 }
 
 #[cfg(test)]
@@ -2778,6 +2769,7 @@ impl Stage4Coordinator {
                         {
                             let mut ws = WeaponRuntimeState::new(&item.classname, item.chambered);
                             ws.is_jammed = item.is_jammed;
+                            ws.durability_hp = hp100;
                             if let Some(cnt) = item.ammo_count {
                                 ws.internal_ammo_count = cnt;
                             }
@@ -2785,6 +2777,7 @@ impl Stage4Coordinator {
                         } else if let Some(cnt) = item.ammo_count {
                             self.magazine_ammo.insert(item_net_id, cnt);
                             if let Some(parent_ws) = self.weapon_states.get_mut(&parent_nid)
+                                && low.starts_with("mag_")
                                 && live_oid != 0
                             {
                                 parent_ws.attached_mag_oid = Some(live_oid);
@@ -3243,7 +3236,11 @@ impl Stage4Coordinator {
             let quantity = self.world_runtime.item_quantity(child_nid).map(|q| q.quantity);
             let (ammo_count, chambered, is_jammed) =
                 if let Some(ws) = self.weapon_states.get(&child_nid) {
-                    (Some(ws.internal_ammo_count), ws.chambered, ws.is_jammed)
+                    (
+                        Some(ws.internal_ammo_count),
+                        ws.has_live_round(),
+                        ws.is_jammed,
+                    )
                 } else if let Some(&cnt) = self.magazine_ammo.get(&child_nid) {
                     (Some(cnt), false, false)
                 } else {
@@ -3317,7 +3314,10 @@ impl Stage4Coordinator {
         }
         self.dpnid_to_addr.remove(&dpnid_u32);
         self.movement_validator.remove_player(u64::from(dpnid_u32));
-        self.combat_validator.remove_attacker(u64::from(dpnid_u32));
+        self.combat_validator.remove_attacker(
+            sess.world_net_id
+                .map_or(u64::from(dpnid_u32), |id| id.raw()),
+        );
         self.von_relay.unregister_peer(dpnid_u32);
         let _ = self.world_runtime.unregister_client(dpnid_u32);
         self.force_replication_refresh = true;
@@ -3592,6 +3592,9 @@ impl Stage4Coordinator {
         }
         let despawned_oid = self.world_runtime.registry().get(net_id).map(|o| o.object_id);
         if let Some(oid) = despawned_oid {
+            self.armed_explosives.remove(&oid);
+            self.magazine_ammo.remove(&net_id);
+            self.weapon_states.remove(&net_id);
             self.field.remove(oid);
             self.throws.remove(&net_id);
             self.session_hands_item
@@ -5465,27 +5468,62 @@ impl Stage4Coordinator {
                     if let Some(q) = qty {
                         let _ = self.world_runtime.set_item_quantity(net_id, q, 0);
                     }
-                    self.gameplay_rpc.register_ground_item(GroundItemEntry {
-                        object_net_id: net_id.raw(),
-                        classname: persisted.classname.clone(),
-                        position: Vec3::new(
-                            persisted.position[0],
-                            persisted.position[1],
-                            persisted.position[2],
-                        ),
-                        health01: health,
-                    });
+                    if self
+                        .world_runtime
+                        .registry()
+                        .get(net_id)
+                        .is_some_and(|o| o.parent_net_id.is_none())
+                    {
+                        self.gameplay_rpc.register_ground_item(GroundItemEntry {
+                            object_net_id: net_id.raw(),
+                            classname: persisted.classname.clone(),
+                            position: Vec3::new(
+                                persisted.position[0],
+                                persisted.position[1],
+                                persisted.position[2],
+                            ),
+                            health01: health,
+                        });
+                    }
                     if let Some((chambered, is_jammed, mode_idx, hp, ammo, mag_oid)) =
                         decode_world_weapon_payload(&persisted.payload)
                     {
-                        if Self::is_firearm_classname(&persisted.classname) {
-                            let w = self.ensure_weapon_state_mut(net_id, &persisted.classname);
-                            w.chambered = chambered;
+                        if dayz_world::is_firearm_weapon_class(&persisted.classname) {
+                            let mut w = WeaponRuntimeState::new(&persisted.classname, chambered);
+                            w.internal_ammo_count = ammo;
                             w.is_jammed = is_jammed;
                             w.fire_mode_idx = mode_idx;
                             w.durability_hp = hp;
-                            w.attached_mag_oid = (mag_oid != 0).then_some(mag_oid);
-                        } else if persisted.classname.to_ascii_lowercase().starts_with("mag_") {
+                            // WP01 stores the previous world's object ID. Resolve it
+                            // before rebuilding the parent link in the live registry.
+                            if mag_oid != 0
+                                && let Some(&(mag_nid, live_mag_oid)) =
+                                    persisted_to_live.get(&mag_oid)
+                                && self
+                                    .world_runtime
+                                    .registry()
+                                    .get(mag_nid)
+                                    .is_some_and(|mag| {
+                                        mag.parent_net_id.is_none()
+                                            && mag.shape.to_ascii_lowercase().starts_with("mag_")
+                                    })
+                                && self
+                                    .world_runtime
+                                    .move_inventory_item(
+                                        mag_nid,
+                                        CreateLocation::Attachment {
+                                            parent_net_id: live_oid,
+                                            slot_id: hash37_lower("magazine") as i32,
+                                        },
+                                        self.elapsed_ms(),
+                                    )
+                                    .is_ok()
+                            {
+                                self.gameplay_rpc.unregister_ground_item(mag_nid.raw());
+                                w.attached_mag_oid = Some(live_mag_oid);
+                            }
+                            self.weapon_states.insert(net_id, w);
+                        } else if Self::is_ammo_source(&persisted.classname) {
                             self.magazine_ammo.insert(net_id, ammo);
                         }
                         self.item_health.insert(net_id, hp);
@@ -5853,30 +5891,57 @@ impl Stage4Coordinator {
         let Some(obj) = self.world_runtime.registry().get(net_id).cloned() else {
             return;
         };
+        if let Some(w) = self.weapon_states.get(&net_id) {
+            self.item_health.insert(net_id, w.durability_hp);
+        }
+        let in_player_inventory = matches!(
+            self.root_entity_of(net_id),
+            Some((_, EntityKind::DayZPlayer, _))
+        );
         let Some(store) = self.world_store.as_mut() else {
             return;
         };
-        let payload = if let Some(w) = self.weapon_states.get(&net_id) {
+        // Player inventory is saved as a tree. A second DynamicLoot record
+        // would also respawn the same item on the ground after a restart.
+        if in_player_inventory {
+            let saved_id = self.ce_persisted_ids.remove(&net_id).unwrap_or(obj.object_id);
+            self.world_store_dirty |= store.remove(saved_id).is_some();
+            return;
+        }
+        let hp = self.item_health.get(&net_id).copied().unwrap_or(100.0);
+        let mut payload = if let Some(w) = self.weapon_states.get(&net_id) {
+            // Both ends of the attachment link must use the economy's saved IDs.
+            let saved_mag_id = w
+                .attached_mag_oid
+                .and_then(|oid| self.world_runtime.registry().get_by_object_id(oid))
+                .and_then(|mag| self.ce_persisted_ids.get(&mag.net_id).copied())
+                .unwrap_or(0);
             encode_world_weapon_payload(
-                w.chambered,
+                w.has_live_round(),
                 w.is_jammed,
                 w.fire_mode_idx,
                 w.durability_hp,
                 w.internal_ammo_count,
-                w.attached_mag_oid.unwrap_or(0),
+                saved_mag_id,
             )
         } else if let Some(&ammo) = self.magazine_ammo.get(&net_id) {
-            encode_world_weapon_payload(false, false, 0, 100.0, ammo, 0)
+            encode_world_weapon_payload(false, false, 0, hp, ammo, 0)
         } else {
             return;
         };
+        let saved_id = *self.ce_persisted_ids.entry(net_id).or_insert(obj.object_id);
+        let wetness = self.world_runtime.item_wetness(net_id);
+        let quantity = self.world_runtime.item_quantity(net_id).map(|q| q.quantity);
+        if wetness > 0.0 || quantity.is_some() {
+            payload.extend(encode_world_container_payload(wetness, quantity, &[]));
+        }
         let _ = store.upsert(PersistedWorldObject {
-            object_id: obj.object_id,
+            object_id: saved_id,
             kind: WorldObjectKind::DynamicLoot,
             classname: obj.shape,
             position: obj.position,
             yaw: 0.0,
-            health01: self.item_health.get(&net_id).copied().unwrap_or(100.0) / 100.0,
+            health01: hp / 100.0,
             state_flags: 0,
             payload,
         });
@@ -6213,65 +6278,125 @@ impl Stage4Coordinator {
         }
     }
 
-    fn is_firearm_classname(classname: &str) -> bool {
-        let low = classname.trim().to_ascii_lowercase();
-        if low.is_empty() || low.starts_with("mag_") || low.starts_with("ammo_") {
-            return false;
+    fn is_ammo_source(classname: &str) -> bool {
+        let low = classname.to_ascii_lowercase();
+        low.starts_with("mag_") || low.starts_with("ammo_") || low.starts_with("clip_")
+    }
+
+    fn can_act_in_combat(&self, session: SessionId) -> bool {
+        self.sessions
+            .get(&session)
+            .and_then(|s| self.enforce_mission.player_sim(&s.uid))
+            .is_some_and(|sim| {
+                sim.is_alive() && !sim.is_unconscious && !sim.is_restrained && !sim.is_surrendered
+            })
+    }
+
+    // Resolve the item's actual owner. Only loose world items use proximity.
+    fn combat_item(&mut self, session: SessionId, oid: u64) -> Option<(NetId, String)> {
+        let actor = self.sessions.get(&session)?;
+        let item = self.world_runtime.registry().get_by_object_id(oid)?;
+        if !item.is_active() || item.is_destroyed || item.kind != EntityKind::Item {
+            return None;
         }
-        [
-            "m4a1", "ak", "aug", "famas", "ssg82", "m16", "sks", "svd", "vss", "asval", "vikhr",
-            "mosin", "winchester", "blaze", "b95", "cr527", "cz527", "cz550", "savanna", "tundra",
-            "m70", "vsd", "r12", "mp133", "bk133", "saiga", "vaiga", "bk43", "izh18", "bk18",
-            "izh43", "repeater", "mp5", "sg5k", "ump", "usg", "bizon", "pp19", "scorpion", "vz61",
-            "glock", "ij70", "makarov", "fnx45", "cz75", "cr75", "1911", "engraved1911", "deagle",
-            "p1", "mkii", "amphibia", "derringer", "longhorn", "magnum", "revolver", "m79",
-        ]
-        .iter()
-        .any(|pat| low.contains(pat))
+        let (root, _, pos) = self.root_entity_of(item.net_id)?;
+        if root != actor.world_net_id? {
+            // A hands update can precede the parent update in the registry.
+            if root != item.net_id
+                && !self.session_hands_item.get(&session).is_some_and(|held| {
+                    self.world_runtime
+                        .registry()
+                        .get(root)
+                        .is_some_and(|o| o.object_id == *held)
+                })
+            {
+                return None;
+            }
+            self.gameplay_rpc
+                .inventory_validator_mut()
+                .check_reach(actor.spawn_pos, pos, None)
+                .ok()?;
+        }
+        Some((item.net_id, item.shape.clone()))
+    }
+
+    fn held_firearm(&mut self, session: SessionId) -> Option<(u64, NetId, String)> {
+        if !self.can_act_in_combat(session) {
+            return None;
+        }
+        let oid = *self.session_hands_item.get(&session)?;
+        let (nid, shape) = self.combat_item(session, oid)?;
+        dayz_world::is_firearm_weapon_class(&shape).then_some((oid, nid, shape))
     }
 
     fn default_magazine_capacity_for_classname(classname: &str) -> u16 {
         let low = classname.trim().to_ascii_lowercase();
-        if low.contains("60rnd") {
-            60
-        } else if low.contains("cmag") && low.contains("40") {
+        if let Some((prefix, _)) = low.split_once("rnd")
+            && let Ok(count) = prefix
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("")
+                .parse::<u16>()
+            && count > 0
+        {
+            return count;
+        }
+        if low.contains("cmag") && low.contains("40") {
             40
-        } else if low.contains("75rnd") {
-            75
-        } else if low.contains("64rnd") || low.contains("bizon") {
+        } else if low.contains("bizon") {
             64
-        } else if low.contains("45rnd") {
-            45
-        } else if low.contains("25rnd") {
-            25
-        } else if low.contains("20rnd") {
-            20
-        } else if low.contains("15rnd") || low.contains("glock") || low.contains("fnx") || low.contains("cz75") || low.contains("cr75") {
+        } else if low.contains("glock")
+            || low.contains("fnx")
+            || low.contains("cz75")
+            || low.contains("cr75")
+        {
             15
-        } else if low.contains("10rnd") {
-            10
-        } else if low.contains("8rnd") || low.contains("ij70") || low.contains("makarov") {
+        } else if low.contains("ij70") || low.contains("makarov") {
             8
-        } else if low.contains("7rnd") || low.contains("1911") {
+        } else if low.contains("1911") {
             7
-        } else if low.contains("5rnd") || low.contains("clip_762x54") {
+        } else if low.contains("clip_762x54") {
             5
         } else {
             30
         }
     }
 
-    fn ensure_magazine_ammo(&mut self, mag_net_id: NetId, classname: &str) -> u16 {
+    fn magazine_count(&self, mag_net_id: NetId, classname: &str) -> u16 {
         if let Some(&cnt) = self.magazine_ammo.get(&mag_net_id) {
             return cnt;
         }
-        let initial = self
-            .world_runtime
+        self.world_runtime
             .item_quantity(mag_net_id)
             .map(|q| q.quantity.max(0.0).round() as u16)
-            .unwrap_or_else(|| Self::default_magazine_capacity_for_classname(classname));
-        self.magazine_ammo.insert(mag_net_id, initial);
-        initial
+            .unwrap_or_else(|| Self::default_magazine_capacity_for_classname(classname))
+    }
+
+    fn initial_weapon_state(&self, nid: NetId, classname: &str) -> WeaponRuntimeState {
+        let mut state = WeaponRuntimeState::new(classname, false);
+        state.durability_hp = self.item_health.get(&nid).copied().unwrap_or(100.0);
+        state
+    }
+
+    // Spawned and restored attachments may predate the first weapon action.
+    fn attached_magazine(&self, weapon: NetId) -> Option<(NetId, u64, String)> {
+        let registry = self.world_runtime.registry();
+        registry.children_of(weapon).iter().find_map(|&nid| {
+            let item = registry.get(nid)?;
+            if item.is_active()
+                && !item.is_destroyed
+                && item.kind == EntityKind::Item
+                && matches!(
+                    self.world_runtime.item_location(nid),
+                    Some(CreateLocation::Attachment { .. })
+                )
+                && item.shape.to_ascii_lowercase().starts_with("mag_")
+            {
+                Some((nid, item.object_id, item.shape.clone()))
+            } else {
+                None
+            }
+        })
     }
 
     pub(super) fn ensure_weapon_state_mut(
@@ -6279,9 +6404,11 @@ impl Stage4Coordinator {
         weapon_net_id: NetId,
         classname: &str,
     ) -> &mut WeaponRuntimeState {
-        self.weapon_states
-            .entry(weapon_net_id)
-            .or_insert_with(|| WeaponRuntimeState::new(classname, false))
+        if !self.weapon_states.contains_key(&weapon_net_id) {
+            let state = self.initial_weapon_state(weapon_net_id, classname);
+            self.weapon_states.insert(weapon_net_id, state);
+        }
+        self.weapon_states.get_mut(&weapon_net_id).unwrap()
     }
 
     fn sync_magazine_quantity_if_tracked<
@@ -6321,113 +6448,179 @@ impl Stage4Coordinator {
         inv_loc: Option<&WireInventoryLocation>,
         now_ms: u64,
     ) -> &'static str {
-        let Some(weapon_oid) = self.session_hands_item.get(&session).copied() else {
-            if let Ok(pkt) =
-                ReplicationMessage::SyncJuncture(SyncJunctureMsg::weapon_action_ack(ack_id, false))
-                    .encode_framed()
-            {
-                let _ = server.send_reliable_game_message(session, &pkt);
-            }
-            return "weapon_action_no_weapon";
-        };
-        let Some((weapon_net_id, weapon_shape)) = self
-            .world_runtime
-            .registry()
-            .get_by_object_id(weapon_oid)
-            .map(|o| (o.net_id, o.shape.clone()))
-        else {
-            if let Ok(pkt) =
-                ReplicationMessage::SyncJuncture(SyncJunctureMsg::weapon_action_ack(ack_id, false))
-                    .encode_framed()
-            {
-                let _ = server.send_reliable_game_message(session, &pkt);
-            }
-            return "weapon_action_missing_entity";
-        };
-
-        let mag_lookup = target_mag_oid.and_then(|oid| {
-            self.world_runtime
-                .registry()
-                .get_by_object_id(oid)
-                .map(|o| (oid, o.net_id, o.shape.clone()))
-        });
-        let existing_mag_oid = self
-            .weapon_states
-            .get(&weapon_net_id)
-            .and_then(|w| w.attached_mag_oid);
-        let eff_mag_lookup = mag_lookup.or_else(|| {
-            existing_mag_oid.and_then(|oid| {
-                self.world_runtime
-                    .registry()
-                    .get_by_object_id(oid)
-                    .map(|o| (oid, o.net_id, o.shape.clone()))
-            })
-        });
-
-        let mut mag_cnt_local = eff_mag_lookup
-            .as_ref()
-            .map(|(_, net_id, shape)| self.ensure_magazine_ammo(*net_id, shape));
-
-        let outcome = {
-            let weapon = self.ensure_weapon_state_mut(weapon_net_id, &weapon_shape);
-            let mag_arg_oid = target_mag_oid.or(weapon.attached_mag_oid);
-            let out =
-                weapon.apply_weapon_action(action_id, mag_arg_oid, mag_cnt_local.as_mut());
-            out
-        };
-
-        if let (Some((_, mag_net_id, _)), Some(new_cnt)) = (&eff_mag_lookup, mag_cnt_local) {
-            self.magazine_ammo.insert(*mag_net_id, new_cnt);
-            self.sync_magazine_quantity_if_tracked(server, session, *mag_net_id, new_cnt, now_ms);
-            self.persist_weapon_or_mag_state(*mag_net_id);
-        }
-        self.persist_weapon_or_mag_state(weapon_net_id);
-
-        if outcome.accepted
-            && let Some(loc) = inv_loc
-            && let Some(mag_oid) = target_mag_oid
-            && let Some(mag_net_id) = self
-                .world_runtime
-                .registry()
-                .get_by_object_id(mag_oid)
-                .map(|o| o.net_id)
-            && let Some((player_pos, player_yaw)) =
-                self.sessions.get(&session).map(|s| (s.spawn_pos, s.spawn_yaw))
-            && let Some(create_loc) =
-                Self::wire_location_to_create_location(loc, player_pos, player_yaw)
-            && matches!(
-                action_id,
-                AT_WPN_ATTACH_MAGAZINE | AT_WPN_SWAP_MAGAZINE | AT_WPN_DETACH_MAGAZINE
-            )
-        {
-            let _ = self
-                .world_runtime
-                .move_inventory_item(mag_net_id, create_loc, now_ms);
-        }
-
-        if let Ok(ack_pkt) = ReplicationMessage::SyncJuncture(SyncJunctureMsg::weapon_action_ack(
-            ack_id,
-            outcome.accepted,
-        ))
-        .encode_framed()
+        let result =
+            self.try_weapon_action(server, session, action_id, target_mag_oid, inv_loc, now_ms);
+        let accepted = result.is_some();
+        if let Ok(ack_pkt) =
+            ReplicationMessage::SyncJuncture(SyncJunctureMsg::weapon_action_ack(ack_id, accepted))
+                .encode_framed()
         {
             let _ = server.send_reliable_game_message(session, &ack_pkt);
         }
-        if let Ok(jam_junc) = SyncJunctureMsg::weapon_jam_chance(outcome.jam_chance)
+        let Some(jam_chance) = result else {
+            return "weapon_action_rejected";
+        };
+        if let Ok(jam_junc) = SyncJunctureMsg::weapon_jam_chance(jam_chance)
             && let Ok(jam_pkt) = ReplicationMessage::SyncJuncture(jam_junc).encode_framed()
         {
             let _ = server.send_reliable_game_message(session, &jam_pkt);
         }
         self.db_dirty = true;
-        if outcome.accepted {
-            if action_id == AT_WPN_SET_NEXT_MUZZLE_MODE {
-                "weapon_fire_mode_changed"
-            } else {
-                "weapon_action_accepted"
-            }
+        if action_id == AT_WPN_SET_NEXT_MUZZLE_MODE {
+            "weapon_fire_mode_changed"
         } else {
-            "weapon_action_rejected"
+            "weapon_action_accepted"
         }
+    }
+
+    fn try_weapon_action<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        &mut self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        session: SessionId,
+        action_id: i32,
+        target_mag_oid: Option<u64>,
+        inv_loc: Option<&WireInventoryLocation>,
+        now_ms: u64,
+    ) -> Option<f32> {
+        let (weapon_oid, weapon_nid, shape) = self.held_firearm(session)?;
+        let mut weapon = self
+            .weapon_states
+            .get(&weapon_nid)
+            .cloned()
+            .unwrap_or_else(|| self.initial_weapon_state(weapon_nid, &shape));
+        let previous = self.attached_magazine(weapon_nid).map(|(_, oid, _)| oid);
+        weapon.attached_mag_oid = previous;
+        let attaching = matches!(action_id, AT_WPN_ATTACH_MAGAZINE | AT_WPN_SWAP_MAGAZINE);
+        let loading = matches!(
+            action_id,
+            AT_WPN_LOAD_BULLET | AT_WPN_LOAD_MULTI_BULLETS_START
+        );
+        let source_oid = if attaching || loading {
+            Some(target_mag_oid?)
+        } else {
+            previous
+        };
+        let mut source = None;
+        if let Some(oid) = source_oid {
+            let (nid, class) = self.combat_item(session, oid)?;
+            if !Self::is_ammo_source(&class)
+                || (!loading && !class.to_ascii_lowercase().starts_with("mag_"))
+                || self.is_entity_under_root(weapon_nid, nid)
+                || (attaching
+                    && self
+                        .world_runtime
+                        .registry()
+                        .get(nid)?
+                        .parent_net_id
+                        .and_then(|parent| self.world_runtime.registry().get(parent))
+                        .is_some_and(|o| dayz_world::is_firearm_weapon_class(&o.shape)))
+            {
+                return None;
+            }
+            source = Some((nid, class));
+        }
+
+        // Detach has no target ID. Swap supplies the incoming ID and the
+        // destination of the outgoing item (or the incoming attachment slot).
+        let mut moves = Vec::with_capacity(2);
+        let mut slot_id = hash37_lower("magazine") as i32;
+        if matches!(action_id, AT_WPN_SWAP_MAGAZINE | AT_WPN_DETACH_MAGAZINE) {
+            let (old_nid, _) = self.combat_item(session, previous?)?;
+            let actor = self.sessions.get(&session)?;
+            if inv_loc?
+                .item_oid()
+                .is_some_and(|oid| Some(oid) != previous && Some(oid) != target_mag_oid)
+            {
+                return None;
+            }
+            let destination = match inv_loc? {
+                WireInventoryLocation::Attachment {
+                    parent_oid, slot, ..
+                } if attaching && *parent_oid == weapon_oid => {
+                    slot_id = *slot;
+                    let incoming = source.as_ref()?.0;
+                    self.world_runtime
+                        .item_location(incoming)
+                        .cloned()
+                        .unwrap_or(CreateLocation::Ground {
+                            position: actor.spawn_pos,
+                            quat: quat_from_yaw(actor.spawn_yaw),
+                        })
+                }
+                WireInventoryLocation::Hands { .. } | WireInventoryLocation::Vehicle { .. } => {
+                    return None;
+                }
+                loc => {
+                    Self::wire_location_to_create_location(loc, actor.spawn_pos, actor.spawn_yaw)?
+                }
+            };
+            match &destination {
+                CreateLocation::Ground { position, .. } => {
+                    self.gameplay_rpc
+                        .inventory_validator_mut()
+                        .check_reach(actor.spawn_pos, *position, None)
+                        .ok()?;
+                }
+                CreateLocation::Attachment { parent_net_id, .. }
+                | CreateLocation::Cargo { parent_net_id, .. }
+                | CreateLocation::ProxyCargo { parent_net_id, .. } => {
+                    let parent = self
+                        .world_runtime
+                        .registry()
+                        .get_by_object_id(*parent_net_id)?;
+                    if !self.is_entity_under_root(parent.net_id, actor.world_net_id?)
+                        || self.is_entity_under_root(parent.net_id, weapon_nid)
+                        || source
+                            .as_ref()
+                            .is_some_and(|(nid, _)| self.is_entity_under_root(parent.net_id, *nid))
+                    {
+                        return None;
+                    }
+                }
+                CreateLocation::Hands { .. } => return None,
+            }
+            moves.push((old_nid, destination));
+        }
+        if attaching {
+            moves.push((
+                source.as_ref()?.0,
+                CreateLocation::Attachment {
+                    parent_net_id: weapon_oid,
+                    slot_id,
+                },
+            ));
+        }
+
+        let mut count = source
+            .as_ref()
+            .map(|(nid, class)| self.magazine_count(*nid, class));
+        let outcome = weapon.apply_weapon_action(action_id, source_oid, count.as_mut());
+        if !outcome.accepted {
+            return None;
+        }
+        for (nid, location) in moves {
+            let pkt = self
+                .world_runtime
+                .move_inventory_item(nid, location, now_ms)
+                .ok()?;
+            self.broadcast_bubble_reliable_for_net_id(server, nid, Some(session), &pkt);
+            if action_id == AT_WPN_SWAP_MAGAZINE && source.as_ref()?.0 != nid {
+                self.persist_weapon_or_mag_state(nid);
+            }
+        }
+        self.weapon_states.insert(weapon_nid, weapon);
+        if let (Some((nid, _)), Some(new_count)) = (source, count) {
+            self.magazine_ammo.insert(nid, new_count);
+            self.sync_magazine_quantity_if_tracked(server, session, nid, new_count, now_ms);
+            self.persist_weapon_or_mag_state(nid);
+        }
+        self.persist_weapon_or_mag_state(weapon_nid);
+        Some(outcome.jam_chance)
     }
 
     fn handle_fire_weapon_msg<
@@ -6452,88 +6645,45 @@ impl Stage4Coordinator {
             return;
         };
 
-        let weapon_oid = if fw.weapon_oid != 0 {
-            fw.weapon_oid
-        } else {
-            self.session_hands_item.get(&session).copied().unwrap_or(0)
+        let Some((weapon_oid, weapon_net_id, weapon_classname)) = self.held_firearm(session) else {
+            self.combat_anticheat_denials += 1;
+            return;
         };
-        let weapon_obj_info = if weapon_oid != 0 {
-            self.world_runtime
-                .registry()
-                .get_by_object_id(weapon_oid)
-                .map(|o| (o.net_id, o.shape.clone()))
-        } else {
-            None
-        };
-        let weapon_classname = if !fw.weapon_type.trim().is_empty() {
-            fw.weapon_type.clone()
-        } else if let Some((_, ref shape)) = weapon_obj_info {
-            shape.clone()
-        } else {
-            "M4A1".to_owned()
-        };
-        let spec = FirearmSpec::from_classname(&weapon_classname);
-        let noise_origin = if fw.pos.iter().all(|v| v.is_finite()) && fw.pos != [0.0; 3] {
-            fw.pos
-        } else {
-            shooter_pos
-        };
+        if fw.weapon_oid != 0 && fw.weapon_oid != weapon_oid {
+            self.combat_anticheat_denials += 1;
+            return;
+        }
 
-        let mut sound_radius_m = spec.loud_sound_radius_m;
-        let mut fired_ok = false;
-        let mut jammed = false;
+        let mag_info = self.attached_magazine(weapon_net_id);
+        let mut mag_cnt = mag_info
+            .as_ref()
+            .map(|(nid, _, class)| self.magazine_count(*nid, class));
+        let weapon = self.ensure_weapon_state_mut(weapon_net_id, &weapon_classname);
+        weapon.attached_mag_oid = mag_info.as_ref().map(|(_, oid, _)| *oid);
+        let spec = weapon.spec();
+        let max_range_m = weapon.effective_max_range_m();
+        let res = weapon.try_fire(
+            now_ms,
+            mag_cnt.as_mut(),
+            weapon_oid ^ u64::from(shooter_dpnid),
+        );
+        let fired_ok = res.fired;
+        let jammed = res.jammed;
+        let sound_radius_m = res.sound_radius_m;
+        if let Ok(jam_junc) = SyncJunctureMsg::weapon_jam_chance(res.new_jam_chance)
+            && let Ok(jam_pkt) = ReplicationMessage::SyncJuncture(jam_junc).encode_framed()
+        {
+            let _ = server.send_reliable_game_message(session, &jam_pkt);
+        }
 
-        let owner_net_id = self.sessions.get(&session).and_then(|s| s.world_net_id);
-        let weapon_owned = if weapon_oid != 0 {
-            self.session_hands_item.get(&session) == Some(&weapon_oid)
-                || weapon_obj_info.as_ref().is_some_and(|(nid, _)| {
-                    owner_net_id.is_some_and(|pid| self.is_entity_under_root(*nid, pid))
-                })
-        } else {
-            false
-        };
-
-        if weapon_owned && let Some((weapon_net_id, shape)) = weapon_obj_info {
-            let eff_shape = if fw.weapon_type.trim().is_empty() {
-                shape
-            } else {
-                weapon_classname.clone()
-            };
-            let mag_info = self
-                .weapon_states
-                .get(&weapon_net_id)
-                .and_then(|w| w.attached_mag_oid)
-                .and_then(|oid| {
-                    self.world_runtime
-                        .registry()
-                        .get_by_object_id(oid)
-                        .map(|o| (o.net_id, o.shape.clone()))
-                });
-            let mut mag_cnt = mag_info
-                .as_ref()
-                .map(|(nid, mshape)| self.ensure_magazine_ammo(*nid, mshape));
-            let rng_seed = now_ms ^ weapon_oid ^ u64::from(shooter_dpnid);
-            let res = {
-                let weapon = self.ensure_weapon_state_mut(weapon_net_id, &eff_shape);
-                weapon.try_fire(now_ms, mag_cnt.as_mut(), rng_seed)
-            };
-            fired_ok = res.fired;
-            jammed = res.jammed;
-            sound_radius_m = res.sound_radius_m;
-            if let (Some((mag_net_id, _)), Some(new_cnt)) = (mag_info, mag_cnt) {
+        if fired_ok {
+            if let (Some((mag_net_id, _, _)), Some(new_cnt)) = (mag_info, mag_cnt) {
                 self.magazine_ammo.insert(mag_net_id, new_cnt);
                 self.sync_magazine_quantity_if_tracked(server, session, mag_net_id, new_cnt, now_ms);
                 self.persist_weapon_or_mag_state(mag_net_id);
             }
             self.persist_weapon_or_mag_state(weapon_net_id);
-            if let Ok(jam_junc) = SyncJunctureMsg::weapon_jam_chance(res.new_jam_chance)
-                && let Ok(jam_pkt) = ReplicationMessage::SyncJuncture(jam_junc).encode_framed()
-            {
-                let _ = server.send_reliable_game_message(session, &jam_pkt);
-            }
-        }
-
-        if fired_ok {
+            self.db_dirty = true;
             let shots = self.recent_firearm_shots.entry(session).or_default();
             while shots.len() >= 16 {
                 shots.pop_front();
@@ -6541,24 +6691,30 @@ impl Stage4Coordinator {
             let hits_budget = if spec.caliber_name == "12ga" { 8 } else { 1 };
             shots.push_back(RecentFirearmShot {
                 weapon_oid,
-                spec: spec.clone(),
-                origin: noise_origin,
+                spec,
+                origin: shooter_pos,
+                max_range_m,
                 fired_at_ms: now_ms,
                 remaining_hits: hits_budget,
             });
             let _ = self.creature_ai.alert_noise(
-                noise_origin,
+                shooter_pos,
                 sound_radius_m,
                 Some(u64::from(shooter_dpnid)),
             );
-            if let Ok(pkt) = ReplicationMessage::FireWeapon(fw.clone()).encode_framed() {
-                self.broadcast_bubble_excluding_session(server, noise_origin, session, &pkt);
+            let relay = FireWeaponMsg {
+                weapon_oid,
+                weapon_type: weapon_classname.clone(),
+                pos: shooter_pos,
+                ..fw.clone()
+            };
+            if let Ok(pkt) = ReplicationMessage::FireWeapon(relay).encode_framed() {
+                self.broadcast_bubble_excluding_session(server, shooter_pos, session, &pkt);
             }
         } else {
             self.combat_anticheat_denials += 1;
         }
 
-        self.db_dirty = true;
         record(
             journal,
             Event {
@@ -6593,59 +6749,47 @@ impl Stage4Coordinator {
         journal: &Journal,
     ) {
         let now_ms = self.elapsed_ms();
-        let Some((shooter_dpnid, shooter_uid, shooter_net_id, shooter_oid, shooter_pos, shooter_alive, shooter_unconscious)) =
-            self.sessions.get(&session).map(|s| {
-                let st = self.enforce_mission.player_sim(&s.uid);
-                (
-                    s.dpnid.max(1) as u32,
-                    s.uid.clone(),
-                    s.world_net_id,
-                    s.world_object_id.unwrap_or(0),
-                    s.spawn_pos,
-                    st.map_or(true, |p| p.vitals.health > 0.0 && p.vitals.blood > 0.0),
-                    st.map_or(false, |p| p.is_unconscious),
-                )
-            })
-        else {
+        let Some(actor) = self.sessions.get(&session) else {
             return;
         };
-
-        const SHOT_TOKEN_TTL_MS: u64 = 1_500;
-        let mut any_authorized_event = false;
-        let hands_oid = self.session_hands_item.get(&session).copied();
-
+        let Some(shooter_net_id) = actor.world_net_id else {
+            return;
+        };
+        let shooter_dpnid = actor.dpnid.max(1) as u32;
+        let shooter_oid = actor.world_object_id.unwrap_or(0);
+        let shooter_uid = actor.uid.clone();
+        let shooter_pos = actor.spawn_pos;
+        if !self.can_act_in_combat(session) {
+            self.recent_firearm_shots.remove(&session);
+            return;
+        }
+        let mut relay = ShotEventBatchMsg {
+            response: batch.response,
+            events: Vec::new(),
+        };
         for ev in batch.events.iter().flatten() {
-            let authorized_spec = self.recent_firearm_shots.get_mut(&session).and_then(|shots| {
-                while let Some(front) = shots.front() {
-                    if now_ms.saturating_sub(front.fired_at_ms) > SHOT_TOKEN_TTL_MS
-                        || front.remaining_hits == 0
-                    {
-                        shots.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                let idx = shots.iter().position(|s| {
-                    s.remaining_hits > 0
-                        && now_ms.saturating_sub(s.fired_at_ms) <= SHOT_TOKEN_TTL_MS
-                        && (ev.source_oid == 0
-                            || s.weapon_oid == ev.source_oid
-                            || hands_oid == Some(s.weapon_oid))
-                })?;
-                let spec_out = shots[idx].spec.clone();
-                shots[idx].remaining_hits = shots[idx].remaining_hits.saturating_sub(1);
-                if shots[idx].remaining_hits == 0 {
-                    shots.remove(idx);
-                }
-                Some(spec_out)
-            });
-            let Some(spec) = authorized_spec else {
+            let requested = ev.hits.iter().flatten().count();
+            let Some(shot) = self
+                .recent_firearm_shots
+                .get_mut(&session)
+                .and_then(|shots| {
+                    RecentFirearmShot::claim(shots, ev.source_oid, requested, now_ms)
+                })
+            else {
                 self.combat_anticheat_denials += 1;
                 continue;
             };
-            any_authorized_event = true;
-
-            for hit in ev.hits.iter().flatten() {
+            let mut authorized = dayz_world::replication_wire::ShotEventMsg {
+                source_oid: shot.weapon_oid,
+                hits: Vec::new(),
+                ..*ev
+            };
+            for hit in ev
+                .hits
+                .iter()
+                .flatten()
+                .take(usize::from(shot.remaining_hits))
+            {
                 if hit.target_oid == 0 {
                     continue;
                 }
@@ -6653,6 +6797,9 @@ impl Stage4Coordinator {
                 else {
                     continue;
                 };
+                if !target_obj.is_active() || target_obj.is_destroyed {
+                    continue;
+                }
                 let target_net_id = target_obj.net_id;
                 let target_pos = self
                     .creature_by_net_id
@@ -6664,82 +6811,47 @@ impl Stage4Coordinator {
                     hit_zone_from_index(c as i32, Some(hit.in_pos), target_pos)
                 });
                 let seed = now_ms ^ hit.target_oid ^ u64::from(shooter_dpnid);
-                let shooter_origin = if ev.in_pos.iter().all(|v| v.is_finite()) && ev.in_pos != [0.0; 3] {
-                    ev.in_pos
-                } else {
-                    shooter_pos
-                };
-                let max_range_m = (spec.ballistic.effective_range_m * 1.45)
-                    .max(self.combat_validator.policy().max_firearm_range_m);
                 let val_input = BallisticHitValidationInput {
-                    attacker_id: u64::from(shooter_dpnid),
-                    attacker_alive: shooter_alive,
-                    attacker_unconscious: shooter_unconscious,
-                    shooter_pos: shooter_origin,
-                    target_id: u64::from(target_net_id.raw()),
+                    attacker_id: shooter_net_id.raw(),
+                    attacker_alive: true,
+                    attacker_unconscious: false,
+                    shooter_pos: shot.origin,
+                    target_id: target_net_id.raw(),
                     target_pos,
                     hit_pos: hit.in_pos,
                     in_speed: hit.in_speed,
                     hit_zone,
-                    spec: spec.clone(),
-                    max_range_m,
+                    spec: shot.spec,
+                    max_range_m: shot
+                        .max_range_m
+                        .min(self.combat_validator.policy().max_firearm_range_m),
                     deterministic_seed: seed,
                 };
-
-                let is_creature = self.creature_by_net_id.contains_key(&target_net_id);
-                let precheck = if is_creature {
-                    let mut dummy_hp = 100.0;
-                    validate_ballistic_hit_against_creature(
-                        &val_input,
-                        &mut dummy_hp,
-                        100.0,
-                        &ArmorProfile::none(),
-                    )
-                } else {
-                    let mut dummy_vitals = PlayerVitals::default();
-                    let mut dummy_armor = self
-                        .sessions
-                        .values()
-                        .find(|s| s.world_net_id == Some(target_net_id))
-                        .map_or(ArmorProfile::none(), |s| s.armor);
-                    validate_ballistic_hit_against_player(
-                        &val_input,
-                        &mut dummy_vitals,
-                        &mut dummy_armor,
-                    )
-                };
-                if !precheck.accepted {
+                let Ok(req) = val_input.damage_request() else {
+                    self.combat_anticheat_denials += 1;
                     continue;
-                }
-
-                let req = HitDamageRequest::from_ballistic(
-                    Some(shooter_dpnid),
-                    target_net_id.raw().min(u32::MAX as u64) as u32,
-                    hit_zone,
-                    spec.ballistic,
-                    precheck.distance_m,
-                    seed,
-                );
+                };
                 let applied = self.validate_and_apply_combat_hit(
                     server,
                     u64::from(shooter_dpnid),
                     Some(shooter_uid.as_str()),
-                    shooter_alive,
-                    shooter_net_id,
+                    true,
+                    Some(shooter_net_id),
                     shooter_oid,
-                    shooter_pos,
+                    shot.origin,
                     target_net_id,
                     hit.target_oid,
                     target_pos,
-                    true,
+                    Some(&shot),
                     hit_zone,
                     &req,
                     Some(source),
                     journal,
                 );
 
-                if let Some(outcome) = applied
-                    && !is_creature
+                let Some(outcome) = applied else { continue };
+                authorized.hits.push(Some(hit.clone()));
+                if !self.creature_by_net_id.contains_key(&target_net_id)
                     && let Some(target_sess) = self
                         .sessions
                         .values()
@@ -6757,7 +6869,7 @@ impl Stage4Coordinator {
                     {
                         let _ = server.send_reliable_game_message(target_sess, &pkt);
                     }
-                    if precheck.leg_fracture_triggered {
+                    if outcome.triggers_leg_fracture() {
                         let broken_state_opt = self
                             .sessions
                             .get(&target_sess)
@@ -6783,10 +6895,13 @@ impl Stage4Coordinator {
                     }
                 }
             }
+            if requested == 0 || !authorized.hits.is_empty() {
+                relay.events.push(Some(authorized));
+            }
         }
 
-        if any_authorized_event
-            && let Ok(pkt) = ReplicationMessage::ShotEventBatch(batch.clone()).encode_framed()
+        if !relay.events.is_empty()
+            && let Ok(pkt) = ReplicationMessage::ShotEventBatch(relay).encode_framed()
         {
             self.broadcast_bubble_excluding_session(server, shooter_pos, session, &pkt);
         }
@@ -8340,31 +8455,36 @@ impl Stage4Coordinator {
         let Some(oid) = item_oid else {
             return;
         };
-        let Some((net_id, cls, obj_pos)) = self
-            .world_runtime
-            .registry()
-            .get_by_object_id(oid)
-            .map(|o| (o.net_id, o.shape.clone(), o.position))
-        else {
+        if !self.can_act_in_combat(session) || self.armed_explosives.contains_key(&oid) {
+            return;
+        }
+        let Some((net_id, cls)) = self.combat_item(session, oid) else {
             return;
         };
         let low = cls.to_ascii_lowercase();
+        // Only supported damaging item classes belong in the blast scheduler.
+        if !matches!(
+            low.as_str(),
+            "m67grenade"
+                | "rgd5grenade"
+                | "plastic_explosive"
+                | "claymoremine"
+                | "improvisedexplosive"
+                | "landmine"
+        ) {
+            return;
+        }
         let fuse_ms = if low.contains("plastic") || low.contains("claymore") {
             10_000
         } else {
             4_000
         };
-        let blast_radius_m = if low.contains("smoke") || low.contains("flash") {
-            6.0
-        } else {
-            10.0
-        };
-        let pos = if obj_pos == [0.0; 3] { actor_pos } else { obj_pos };
+        let blast_radius_m = 10.0;
         self.armed_explosives.insert(
             oid,
             (
                 net_id,
-                pos,
+                actor_pos,
                 actor_oid,
                 now_ms.saturating_add(fuse_ms),
                 blast_radius_m,
@@ -8382,6 +8502,12 @@ impl Stage4Coordinator {
             .filter(|&o| o != 0)
             .or_else(|| target_oid.filter(|&o| o != 0))
             .or_else(|| self.session_hands_item.get(&session).copied())
+            && self.can_act_in_combat(session)
+            && let Some((nid, _)) = self.combat_item(session, oid)
+            && self
+                .armed_explosives
+                .get(&oid)
+                .is_some_and(|entry| entry.0 == nid)
         {
             self.armed_explosives.remove(&oid);
         }
@@ -8412,13 +8538,30 @@ impl Stage4Coordinator {
             else {
                 continue;
             };
+            // A carried item's cached transform can lag behind its owner. Never
+            // detonate a deleted item or a different item reusing the same ID.
+            let Some(item) = self.world_runtime.registry().get(exp_net_id) else {
+                continue;
+            };
+            if item.object_id != exp_oid || item.is_destroyed {
+                continue;
+            }
+            let Some((root, _, root_pos)) = self.root_entity_of(exp_net_id) else {
+                continue;
+            };
             let live_pos = self
-                .world_runtime
-                .registry()
-                .get(exp_net_id)
-                .map(|o| o.position)
-                .filter(|p| *p != [0.0; 3])
-                .unwrap_or(blast_pos);
+                .sessions
+                .values()
+                .find(|s| s.world_net_id == Some(root))
+                .map(|s| s.spawn_pos)
+                .unwrap_or(if root_pos == [0.0; 3] {
+                    blast_pos
+                } else {
+                    root_pos
+                });
+            if !live_pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let blast_eye = [live_pos[0], live_pos[1] + 0.35, live_pos[2]];
 
             // 1. Damage exposed live players within blast radius.
@@ -8441,7 +8584,7 @@ impl Stage4Coordinator {
                 let dy = ppos[1] - live_pos[1];
                 let dz = ppos[2] - live_pos[2];
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                if dist > blast_radius_m {
+                if !dist.is_finite() || dist > blast_radius_m {
                     continue;
                 }
                 let p_eye = [ppos[0], ppos[1] + 1.1, ppos[2]];
@@ -8463,10 +8606,22 @@ impl Stage4Coordinator {
                     .enforce_mission
                     .player_sim_mut(&uid)
                     .filter(|s| s.vitals.is_alive())
-                    .map(|sim| resolve_hit_against_player(&mut sim.vitals, &mut armor, &req));
+                    .map(|sim| {
+                        let out = resolve_hit_against_player(&mut sim.vitals, &mut armor, &req);
+                        sim.is_unconscious = out.unconscious;
+                        out
+                    });
                 if let Some(out) = out_opt {
                     if let Some(s) = self.sessions.get_mut(&sid) {
                         s.armor = armor;
+                        if let Some(nid) = s.world_net_id {
+                            let _ = self.world_runtime.set_entity_health(
+                                nid,
+                                out.global_health_level,
+                                out.is_destroyed,
+                                now_ms,
+                            );
+                        }
                     }
                     self.combat_events += 1;
                     self.db_dirty = true;
@@ -8478,6 +8633,11 @@ impl Stage4Coordinator {
             }
 
             // 2. Damage exposed creatures within blast radius.
+            let attacker = self
+                .sessions
+                .values()
+                .find(|s| s.world_object_id == Some(owner_oid))
+                .map(|s| s.dpnid.max(1) as u64);
             let creature_targets: Vec<(u64, NetId, u64, [f32; 3])> = self
                 .creature_bindings
                 .iter()
@@ -8513,41 +8673,47 @@ impl Stage4Coordinator {
                     140.0,
                     now_ms ^ exp_oid ^ coid,
                 );
-                let mut dummy_hp = 100.0;
-                let pve = self
-                    .gameplay_rpc
-                    .resolve_pve_hit(cid, &mut dummy_hp, 100.0, &ArmorProfile::none(), &req);
+                let Some(agent) = self.creature_ai.agent(cid) else {
+                    continue;
+                };
+                let mut health = agent.health;
+                let pve = self.gameplay_rpc.resolve_pve_hit(
+                    cid,
+                    &mut health,
+                    agent.max_health,
+                    &ArmorProfile::none(),
+                    &req,
+                );
                 let _ = self.creature_ai.apply_damage_with_attacker(
                     cid,
                     pve.damage.health_damage_applied,
-                    Some(owner_oid),
+                    attacker,
                 );
+                self.combat_events += 1;
                 if pve.killed {
+                    self.clear_creature_sync_state(cid, true);
                     let _ = self.world_runtime.mark_entity_destroyed(cnid, now_ms);
                     self.kills_recorded += 1;
+                    self.emit_entity_kill_event(server, coid, owner_oid, exp_oid, false);
+                } else {
+                    let _ = self.world_runtime.set_entity_health(
+                        cnid,
+                        pve.damage.global_health_level,
+                        pve.damage.is_destroyed,
+                        now_ms,
+                    );
                 }
                 self.broadcast_creature_health_update(
                     server,
                     cnid,
                     coid,
-                    pve.killed,
-                    if pve.killed { HEALTH_LEVEL_RUINED } else { 1 },
+                    pve.damage.is_destroyed,
+                    pve.damage.global_health_level,
                 );
             }
 
-            if self
-                .session_hands_item
-                .values()
-                .any(|&h| h == exp_oid)
-            {
-                self.session_hands_item.retain(|_, &mut v| v != exp_oid);
-            }
             self.despawn_and_broadcast_delete(server, exp_net_id, None);
-            if let Some(store) = self.world_store.as_mut()
-                && store.remove(exp_oid).is_some()
-            {
-                self.world_store_dirty = true;
-            }
+            self.forget_ce_item(exp_net_id);
             self.db_dirty = true;
             record(
                 journal,
@@ -8706,13 +8872,16 @@ impl Stage4Coordinator {
         target_net_id: NetId,
         target_oid: u64,
         target_pos: [f32; 3],
-        is_firearm: bool,
+        shot: Option<&RecentFirearmShot>,
         hit_zone: HitZone,
         req: &HitDamageRequest,
         source: Option<SocketAddrV4>,
         journal: &Journal,
     ) -> Option<HitDamageOutcome> {
         let now_ms = self.elapsed_ms();
+        // A connection ID and an unrelated entity's NetId can have the same value.
+        let attacker_entity = attacker_net_id.map_or(attacker_id, |id| id.raw());
+        let is_firearm = req.damage_type == DamageType::Ballistic;
         let decision = if is_firearm {
             let los_clear = if self.combat_validator.policy().enable_los_check {
                 has_line_of_sight_with_static(
@@ -8729,18 +8898,29 @@ impl Stage4Coordinator {
             } else {
                 true
             };
-            self.combat_validator.validate_firearm_hit(
-                attacker_id,
-                attacker_alive,
-                attacker_pos,
-                target_net_id.raw(),
-                target_pos,
-                los_clear,
-                now_ms,
-            )
+            if let Some(shot) = shot {
+                self.combat_validator.validate_shot_hit(
+                    attacker_entity,
+                    attacker_alive,
+                    target_net_id.raw(),
+                    target_pos,
+                    los_clear,
+                    shot,
+                )
+            } else {
+                self.combat_validator.validate_firearm_hit(
+                    attacker_entity,
+                    attacker_alive,
+                    attacker_pos,
+                    target_net_id.raw(),
+                    target_pos,
+                    los_clear,
+                    now_ms,
+                )
+            }
         } else {
             self.combat_validator.validate_melee_hit(
-                attacker_id,
+                attacker_entity,
                 attacker_alive,
                 attacker_pos,
                 target_net_id.raw(),
@@ -9111,30 +9291,24 @@ impl Stage4Coordinator {
         };
 
         let seed = self.combat_events ^ attacker_oid ^ hit_oid;
-        let (is_firearm, req) = if let Some(b_prof) = ballistic {
-            (
-                true,
-                HitDamageRequest::from_ballistic(
-                    Some(attacker_dpnid),
-                    hit_net_id.raw().min(u32::MAX as u64) as u32,
-                    hit_zone,
-                    b_prof,
-                    distance,
-                    seed,
-                ),
+        let target_id = hit_net_id.raw().min(u32::MAX as u64) as u32;
+        let req = if let Some(profile) = ballistic {
+            HitDamageRequest::from_ballistic(
+                Some(attacker_dpnid),
+                target_id,
+                hit_zone,
+                profile,
+                distance,
+                seed,
             )
         } else {
-            let m_prof = melee?;
-            (
-                false,
-                HitDamageRequest::from_melee(
-                    Some(attacker_dpnid),
-                    hit_net_id.raw().min(u32::MAX as u64) as u32,
-                    hit_zone,
-                    DamageType::Melee,
-                    m_prof,
-                    seed,
-                ),
+            HitDamageRequest::from_melee(
+                Some(attacker_dpnid),
+                target_id,
+                hit_zone,
+                DamageType::Melee,
+                melee?,
+                seed,
             )
         };
 
@@ -9149,7 +9323,7 @@ impl Stage4Coordinator {
             hit_net_id,
             hit_oid,
             hit_pos,
-            is_firearm,
+            None,
             hit_zone,
             &req,
             attacker.source_addr,
@@ -9577,7 +9751,9 @@ impl Stage4Coordinator {
                             }
                             self.dpnid_to_addr.remove(&dpnid_u32);
                             self.movement_validator.remove_player(u64::from(dpnid_u32));
-                            self.combat_validator.remove_attacker(u64::from(dpnid_u32));
+                            self.combat_validator.remove_attacker(
+                                old.world_net_id.map_or(u64::from(dpnid_u32), |id| id.raw()),
+                            );
                             self.von_relay.unregister_peer(dpnid_u32);
                             let _ = self.world_runtime.unregister_client(dpnid_u32);
                             self.force_replication_refresh = true;
@@ -10071,7 +10247,7 @@ impl Stage4Coordinator {
                             target_net_id,
                             target_oid,
                             target_pos,
-                            !is_melee,
+                            None,
                             if is_melee { HitZone::Head } else { HitZone::Torso },
                             &req,
                             None,
@@ -10614,36 +10790,46 @@ impl Stage4Coordinator {
         let spec = MeleeWeaponSpec::from_weapon_classname(weapon_classname.as_deref());
         let now_ms = self.elapsed_ms();
 
-        if target_oid != 0
-            && let Some(obj) = self.world_runtime.registry().get_by_object_id(target_oid)
-        {
+        if target_oid != 0 {
+            let Some(obj) = self
+                .world_runtime
+                .registry()
+                .get_by_object_id(target_oid)
+                .filter(|obj| obj.is_active() && !obj.is_destroyed)
+            else {
+                self.combat_anticheat_denials += 1;
+                return;
+            };
             let target_net_id = obj.net_id;
-            let mut target_pos = obj.position;
-            if let Some(&creature_id) = self.creature_by_net_id.get(&target_net_id)
-                && let Some(agent) = self.creature_ai.agent(creature_id).cloned()
+            let agent = self
+                .creature_by_net_id
+                .get(&target_net_id)
+                .and_then(|&id| self.creature_ai.agent(id).map(|a| (id, a)));
+            let target_pos = agent.map_or(obj.position, |(_, a)| a.position);
+            if !melee_target_in_front(sess.spawn_pos, sess.spawn_yaw, target_pos)
+                || hit_pos.is_some_and(|p| p.iter().any(|v| !v.is_finite()))
             {
-                target_pos = agent.position;
-                let sanitized_hit_pos = hit_pos.filter(|hp| {
-                    hp.iter().all(|v| v.is_finite())
-                        && !((hp[0] * hp[0] + hp[1] * hp[1] + hp[2] * hp[2]) < 1.0
-                            && (target_pos[0] * target_pos[0] + target_pos[2] * target_pos[2]) > 25.0)
-                });
-                let eff_hit_pos =
-                    sanitized_hit_pos.unwrap_or([target_pos[0], target_pos[1] + 1.0, target_pos[2]]);
-                let hit_zone = hit_zone_from_index(hit_zone_idx, sanitized_hit_pos, target_pos);
-                let input = MeleeHitValidationInput {
-                    attacker_id: attacker_oid,
-                    attacker_alive,
-                    attacker_unconscious,
-                    attacker_pos: sess.spawn_pos,
-                    target_id: target_oid,
-                    target_pos,
-                    hit_pos: eff_hit_pos,
-                    hit_zone,
-                    attack_kind,
-                    max_reach_m: spec.reach_m,
-                    deterministic_seed: self.combat_events ^ attacker_oid ^ target_oid,
-                };
+                self.combat_anticheat_denials += 1;
+                return;
+            }
+            // The short melee payload has no impact vector and decodes as zero.
+            let hit_pos = hit_pos.filter(|p| *p != [0.0; 3]);
+            let hit_zone = hit_zone_from_index(hit_zone_idx, hit_pos, target_pos);
+            let input = MeleeHitValidationInput {
+                attacker_id: attacker_oid,
+                attacker_alive,
+                attacker_unconscious,
+                attacker_pos: sess.spawn_pos,
+                target_id: target_oid,
+                target_pos,
+                hit_pos: hit_pos.unwrap_or([target_pos[0], target_pos[1] + 1.0, target_pos[2]]),
+                hit_zone,
+                attack_kind,
+                max_reach_m: spec.reach_m,
+                deterministic_seed: self.combat_events ^ attacker_oid ^ target_oid,
+            };
+            if let Some((creature_id, agent)) = agent {
+                let agent = agent.clone();
                 let mut stamina_handler = self.session_stamina.remove(&session).unwrap_or_default();
                 let mut health = agent.health;
                 let res = resolve_melee_attack_against_creature(
@@ -10847,22 +11033,6 @@ impl Stage4Coordinator {
                 .find(|s| s.world_net_id == Some(target_net_id))
                 .map(|s| s.session)
             {
-                let eff_hit_pos =
-                    hit_pos.unwrap_or([target_pos[0], target_pos[1] + 1.0, target_pos[2]]);
-                let hit_zone = hit_zone_from_index(hit_zone_idx, hit_pos, target_pos);
-                let input = MeleeHitValidationInput {
-                    attacker_id: attacker_oid,
-                    attacker_alive,
-                    attacker_unconscious,
-                    attacker_pos: sess.spawn_pos,
-                    target_id: target_oid,
-                    target_pos,
-                    hit_pos: eff_hit_pos,
-                    hit_zone,
-                    attack_kind,
-                    max_reach_m: spec.reach_m,
-                    deterministic_seed: self.combat_events ^ attacker_oid ^ target_oid,
-                };
                 let (target_uid, mut target_armor, target_god_mode) = self
                     .sessions
                     .get(&target_session)
@@ -10928,22 +11098,6 @@ impl Stage4Coordinator {
                 .find(|p| p.object_id == target_oid)
                 .map(|p| p.uid.clone())
             {
-                let eff_hit_pos =
-                    hit_pos.unwrap_or([target_pos[0], target_pos[1] + 1.0, target_pos[2]]);
-                let hit_zone = hit_zone_from_index(hit_zone_idx, hit_pos, target_pos);
-                let input = MeleeHitValidationInput {
-                    attacker_id: attacker_oid,
-                    attacker_alive,
-                    attacker_unconscious,
-                    attacker_pos: sess.spawn_pos,
-                    target_id: target_oid,
-                    target_pos,
-                    hit_pos: eff_hit_pos,
-                    hit_zone,
-                    attack_kind,
-                    max_reach_m: spec.reach_m,
-                    deterministic_seed: self.combat_events ^ attacker_oid ^ target_oid,
-                };
                 let mut armor = ArmorProfile::none();
                 let mut stamina_handler = self.session_stamina.remove(&session).unwrap_or_default();
                 let res = self.enforce_mission.player_sim_mut(&synth_uid).map(|sim| {
@@ -10986,6 +11140,11 @@ impl Stage4Coordinator {
             }
         } else {
             let stamina_handler = self.session_stamina.entry(session).or_default();
+            let attack_kind = if stamina_handler.stamina <= 0.0 {
+                MeleeAttackKind::Light
+            } else {
+                attack_kind
+            };
             stamina_handler.consume_melee(attack_kind.is_heavy());
             let next_stamina = stamina_handler.stamina;
             if let Some(sess_mut) = self.sessions.get_mut(&session) {
@@ -11567,18 +11726,24 @@ impl Stage4Coordinator {
                 );
             }
             DecodedUdt::WeaponRemoteEvent {
-                event_id, mag_oid, ..
+                event_id,
+                player_oid,
+                ..
             } => {
-                if let Some(weapon_oid) = self.session_hands_item.get(&session).copied()
-                    && let Some((weapon_net_id, weapon_shape)) = self
-                        .world_runtime
-                        .registry()
-                        .get_by_object_id(weapon_oid)
-                        .map(|o| (o.net_id, o.shape.clone()))
+                // Animation notifications must not independently commit an inventory
+                // change, clear a jam, or toggle a mode a second time.
+                if matches!(
+                    WeaponRemoteEventKind::from_packed_or_id(*event_id),
+                    WeaponRemoteEventKind::Mechanism
+                ) && (*player_oid == 0
+                    || self.sessions.get(&session).and_then(|s| s.world_object_id)
+                        == Some(*player_oid))
+                    && let Some((_, nid, _)) = self.held_firearm(session)
+                    && let Some(weapon) = self.weapon_states.get_mut(&nid)
                 {
-                    let mag_opt = (*mag_oid != 0).then_some(*mag_oid);
-                    let weapon = self.ensure_weapon_state_mut(weapon_net_id, &weapon_shape);
-                    weapon.apply_remote_event(*event_id, mag_opt);
+                    weapon.apply_remote_event(*event_id, None);
+                    self.persist_weapon_or_mag_state(nid);
+                    self.db_dirty = true;
                 }
                 resolved_desc = "weapon_remote_event";
             }
@@ -11694,7 +11859,7 @@ impl Stage4Coordinator {
                         {
                             let item_cls = item_shape_opt.clone().unwrap_or_default();
                             if self.weapon_states.contains_key(&parent_net_id)
-                                || Self::is_firearm_classname(&parent_shape)
+                                || dayz_world::is_firearm_weapon_class(&parent_shape)
                             {
                                 let w = self.ensure_weapon_state_mut(parent_net_id, &parent_shape);
                                 w.on_attachment_changed(mv.item_oid, &item_cls, false);
@@ -11746,7 +11911,7 @@ impl Stage4Coordinator {
                         {
                             let item_cls = item_shape_opt.clone().unwrap_or_default();
                             if self.weapon_states.contains_key(&parent_net_id)
-                                || Self::is_firearm_classname(&parent_shape)
+                                || dayz_world::is_firearm_weapon_class(&parent_shape)
                             {
                                 let w = self.ensure_weapon_state_mut(parent_net_id, &parent_shape);
                                 w.on_attachment_changed(mv.item_oid, &item_cls, true);
@@ -11986,25 +12151,18 @@ impl Stage4Coordinator {
                 self.inventory_ops_applied += 1;
                 resolved_desc = "inventory_udt_synced";
             }
-            DecodedUdt::MeleeTarget {
-                target_oid,
-                hit_pos,
-                hit_zone_idx,
-                finisher_type,
-                ..
-            } => {
-                let parsed = parse_melee_target_params(entry);
-                let eff_target_oid = parsed.map_or(*target_oid, |p| p.target_oid);
-                let eff_hit_pos = (*hit_pos).or_else(|| parsed.map(|p| p.hit_pos));
-                let eff_hit_zone_idx = parsed.map_or(*hit_zone_idx, |p| p.hit_zone_idx);
-                let eff_finisher_type = parsed.map_or(*finisher_type, |p| p.finisher_type);
+            DecodedUdt::MeleeTarget { hit_pos, .. } => {
+                let Some(parsed) = parse_melee_target_params(entry) else {
+                    self.combat_anticheat_denials += 1;
+                    return;
+                };
                 self.handle_melee_target_udt(
                     server,
                     session,
-                    eff_target_oid,
-                    eff_hit_pos,
-                    eff_hit_zone_idx,
-                    eff_finisher_type,
+                    parsed.target_oid,
+                    *hit_pos,
+                    parsed.hit_zone_idx,
+                    parsed.finisher_type,
                     source,
                     journal,
                 );
@@ -12700,14 +12858,20 @@ impl Stage4Coordinator {
             if !obj.is_active() || obj.kind != EntityKind::Item {
                 continue;
             }
-            if matches!(self.world_runtime.item_location(child_nid), Some(CreateLocation::Hands { .. })) {
+            if obj.is_destroyed
+                || !matches!(
+                    self.world_runtime.item_location(child_nid),
+                    None | Some(CreateLocation::Attachment { .. })
+                )
+            {
                 continue;
             }
             let piece = Self::armor_from_classname(&obj.shape);
             if piece == ArmorProfile::none() {
                 continue;
             }
-            let hp = self.item_health.get(&child_nid).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            let hp = (self.item_health.get(&child_nid).copied().unwrap_or(100.0) / 100.0)
+                .clamp(0.0, 1.0);
             if hp <= 0.0 {
                 continue;
             }
@@ -13335,6 +13499,9 @@ impl Stage4Coordinator {
         };
         if res.is_ok() {
             let dpnid_u32 = sess.dpnid.max(1) as u32;
+            if let Some(nid) = sess.world_net_id {
+                self.combat_validator.remove_attacker(nid.raw());
+            }
             if let Ok(Some((_, delete_pkt))) = self.world_runtime.despawn_player(dpnid_u32) {
                 let _ = server.send_reliable_game_message(session, &delete_pkt);
             }
