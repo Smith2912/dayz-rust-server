@@ -180,7 +180,7 @@ use dayz_world::{
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     rc::Rc,
     time::Instant,
@@ -549,7 +549,7 @@ pub(super) struct Stage4Coordinator {
     pub pbo_engine: Option<PboVerificationEngine>,
     pub pbo_verifiers: HashMap<SessionId, PboSessionVerifier>,
     pub pbo_config: PboSessionVerifierConfig,
-    pub pending_pbo_spawn: HashMap<SessionId, SocketAddrV4>,
+    pub pending_pbo_spawn: HashMap<SessionId, SocketAddr>,
     pub last_pbo_reject_code: Option<u32>,
     pub last_pbo_reject_reason: Option<String>,
     pub server_name: String,
@@ -586,10 +586,10 @@ pub(super) struct Stage4Coordinator {
     pub von_recipients_buf: Vec<u32>,
     pub von_inner_buf: Vec<u8>,
     pub von_udp_scratch: Vec<u8>,
-    pub von_rx_drain_buf: Vec<(SocketAddrV4, Vec<u8>)>,
+    pub von_rx_drain_buf: Vec<(SocketAddr, Vec<u8>)>,
     pub von_tx_seq: u32,
-    pub addr_to_dpnid: HashMap<SocketAddrV4, u32>,
-    pub dpnid_to_addr: HashMap<u32, SocketAddrV4>,
+    pub addr_to_dpnid: HashMap<SocketAddr, u32>,
+    pub dpnid_to_addr: HashMap<u32, SocketAddr>,
     pub building_object_to_net: HashMap<u64, NetId>,
     pub sample_building: Option<(NetId, u64, [f32; 3])>,
     pub sample_loot: Option<(NetId, u64, [f32; 3])>,
@@ -1974,7 +1974,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: Option<SocketAddrV4>,
+        source: Option<SocketAddr>,
         journal: &Journal,
     ) {
         let Some(auth_req) = server.active_auth_request_details(session) else {
@@ -2009,7 +2009,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "acl_ban_rejected",
                         length: 0,
-                        source: source.map(Into::into),
+                        source,
                         sha256: None,
                         classification: Some("ban_txt_denied"),
                         matched_header: None,
@@ -2032,7 +2032,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "server_locked_rejected",
                         length: 0,
-                        source: source.map(Into::into),
+                        source,
                         sha256: None,
                         classification: Some("server_locked"),
                         matched_header: None,
@@ -2065,7 +2065,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "acl_whitelist_rejected",
                         length: 0,
-                        source: source.map(Into::into),
+                        source,
                         sha256: None,
                         classification: Some("whitelist_txt_denied"),
                         matched_header: None,
@@ -2138,7 +2138,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "stage4_identity_echo_sent",
                     length: bytes,
-                    source: source.map(Into::into),
+                    source,
                     sha256: None,
                     classification: Some("create_identity_echo_and_server_state"),
                     matched_header: Some(serde_json::json!({
@@ -2165,7 +2165,7 @@ impl Stage4Coordinator {
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
         dpid: i32,
-        source: Option<SocketAddrV4>,
+        source: Option<SocketAddr>,
         journal: &Journal,
     ) {
         if !server.is_session_admitted(session) || self.pbo_verifiers.contains_key(&session) {
@@ -2197,7 +2197,7 @@ impl Stage4Coordinator {
                         Event {
                             stage: "pbo_challenge_sent",
                             length: step.outbound_frames.iter().map(Vec::len).sum(),
-                            source: source.map(Into::into),
+                            source,
                             sha256: None,
                             classification: Some("ch0_and_ch1_phase_a_sent"),
                             matched_header: Some(serde_json::json!({
@@ -2262,7 +2262,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: Option<SocketAddrV4>,
+        source: Option<SocketAddr>,
         code: u32,
         reason: impl Into<String>,
         journal: &Journal,
@@ -2275,7 +2275,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "pbo_session_rejected",
                 length: 0,
-                source: source.map(Into::into),
+                source,
                 sha256: None,
                 classification: Some("pbo_verdict_rejected"),
                 matched_header: Some(serde_json::json!({
@@ -2297,7 +2297,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         if self.server_state < 4 {
@@ -2318,7 +2318,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         let entry_now_ms = self.elapsed_ms();
@@ -2336,7 +2336,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "client_entered_world",
                     length: 0,
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some("stage5_in_game"),
                     matched_header: None,
@@ -2564,7 +2564,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         let Some((dpid, steam_id, uid, name)) = server.pending_stage4_identity_summary(session) else {
@@ -2599,7 +2599,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "login_preload_sent",
                     length: bytes,
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some("login_status_time_preload"),
                     matched_header: None,
@@ -2612,7 +2612,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         if !matches!(self.is_pbo_approved_for_spawn(session), Ok(true)) {
@@ -3110,7 +3110,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "stage5_player_spawned",
                 length: spawned.create_player_packet.len() + spawned.select_player_packet.len(),
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some("create_dayz_player_and_select_player"),
                 matched_header: Some(serde_json::json!({
@@ -6439,7 +6439,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         fw: &FireWeaponMsg,
         journal: &Journal,
     ) {
@@ -6564,7 +6564,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "fire_weapon",
                 length: 0,
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some(if fired_ok { "shot_fired" } else { "shot_blocked" }),
                 matched_header: Some(serde_json::json!({
@@ -6588,7 +6588,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         batch: &ShotEventBatchMsg,
         journal: &Journal,
     ) {
@@ -8709,7 +8709,7 @@ impl Stage4Coordinator {
         is_firearm: bool,
         hit_zone: HitZone,
         req: &HitDamageRequest,
-        source: Option<SocketAddrV4>,
+        source: Option<SocketAddr>,
         journal: &Journal,
     ) -> Option<HitDamageOutcome> {
         let now_ms = self.elapsed_ms();
@@ -8757,7 +8757,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "combat_anticheat_denied",
                     length: 0,
-                    source: source.map(Into::into),
+                    source,
                     sha256: None,
                     classification: Some("combat_violation"),
                     matched_header: Some(serde_json::json!({
@@ -8924,7 +8924,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "combat_hit_resolved",
                     length: 0,
-                    source: source.map(Into::into),
+                    source,
                     sha256: None,
                     classification: Some("creature_hit"),
                     matched_header: Some(serde_json::json!({
@@ -8988,7 +8988,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "combat_hit_resolved",
                     length: 0,
-                    source: source.map(Into::into),
+                    source,
                     sha256: None,
                     classification: Some("player_hit"),
                     matched_header: Some(serde_json::json!({
@@ -9751,7 +9751,7 @@ impl Stage4Coordinator {
                         Event {
                             stage: "von_voice_relayed",
                             length: vc.opus_payload.len(),
-                            source: Some((*source).into()),
+                            source: Some(*source),
                             sha256: None,
                             classification: Some("von_udp_direct_proximity"),
                             matched_header: Some(serde_json::json!({
@@ -10217,7 +10217,7 @@ impl Stage4Coordinator {
         requested_building: u64,
         door_idx: u32,
         player_pos: [f32; 3],
-        source: Option<SocketAddrV4>,
+        source: Option<SocketAddr>,
         journal: &Journal,
     ) -> bool {
         let resolved_net = if self.gameplay_rpc.building(requested_building).is_some() {
@@ -10281,7 +10281,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "interact_building_broadcast",
                 length: pkt.len(),
-                source: source.map(Into::into),
+                source,
                 sha256: None,
                 classification: Some("door_toggled"),
                 matched_header: Some(serde_json::json!({
@@ -10582,7 +10582,7 @@ impl Stage4Coordinator {
         hit_pos: Option<[f32; 3]>,
         hit_zone_idx: i32,
         finisher_type: i32,
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         let Some(sess) = self.sessions.get(&session).cloned() else {
@@ -10808,7 +10808,7 @@ impl Stage4Coordinator {
                         Event {
                             stage: "combat_hit_resolved",
                             length: 0,
-                            source: Some(source.into()),
+                            source: Some(source),
                             sha256: None,
                             classification: Some("melee_creature_hit"),
                             matched_header: Some(serde_json::json!({
@@ -10831,7 +10831,7 @@ impl Stage4Coordinator {
                         Event {
                             stage: "combat_anticheat_denied",
                             length: 0,
-                            source: Some(source.into()),
+                            source: Some(source),
                             sha256: None,
                             classification: Some("melee_violation"),
                             matched_header: Some(serde_json::json!({
@@ -11020,7 +11020,7 @@ impl Stage4Coordinator {
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
         entry: &[u8],
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         let now_ms = self.elapsed_ms();
@@ -11663,7 +11663,7 @@ impl Stage4Coordinator {
                             Event {
                                 stage: "inventory_udt_rejected",
                                 length: raw.len(),
-                                source: Some(source.into()),
+                                source: Some(source),
                                 sha256: None,
                                 classification: Some("inventory_anticheat_denied"),
                                 matched_header: None,
@@ -12137,7 +12137,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "player_udt_received",
                     length: entry.len(),
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some(resolved_desc),
                     matched_header: Some(serde_json::json!({
@@ -12235,7 +12235,7 @@ impl Stage4Coordinator {
         cursor_hit_pos: Option<[f32; 3]>,
         want_open: Option<bool>,
         raw_entry: &[u8],
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) -> bool {
         let now_ms = self.elapsed_ms();
@@ -12406,7 +12406,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "interact_building_broadcast",
                 length: pkt.len(),
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some("door_toggled"),
                 matched_header: Some(serde_json::json!({
@@ -12891,7 +12891,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         payload: &[u8],
         journal: &Journal,
     ) {
@@ -12918,7 +12918,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "create_identity_received",
                         length: ticket_len,
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some(if res.is_ok() {
                             "identity_recorded"
@@ -12941,7 +12941,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "login_data_received",
                         length: ld.params.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("login_data"),
                         matched_header: None,
@@ -12961,7 +12961,7 @@ impl Stage4Coordinator {
                             Event {
                                 stage: "pbo_spawn_deferred",
                                 length: 0,
-                                source: Some(source.into()),
+                                source: Some(source),
                                 sha256: None,
                                 classification: Some("awaiting_pbo_manifest"),
                                 matched_header: None,
@@ -12993,7 +12993,7 @@ impl Stage4Coordinator {
                         Event {
                             stage: "game_message_ignored",
                             length: chat_ref.text.len(),
-                            source: Some(source.into()),
+                            source: Some(source),
                             sha256: None,
                             classification: Some("chat_message_eid_12"),
                             matched_header: None,
@@ -13051,7 +13051,7 @@ impl Stage4Coordinator {
                             Event {
                                 stage: "chat_broadcast",
                                 length: self.chat_encode_buf.len(),
-                                source: Some(source.into()),
+                                source: Some(source),
                                 sha256: None,
                                 classification: Some("chat_message_eid_12"),
                                 matched_header: None,
@@ -13078,7 +13078,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "stage4_game_message_malformed",
                     length: payload.len(),
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some("decode_failed"),
                     matched_header: Some(serde_json::json!({
@@ -13099,7 +13099,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         requested_state: u32,
         journal: &Journal,
     ) {
@@ -13114,7 +13114,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "client_state_changed",
                         length: 0,
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some(match new_state {
                             4 => "mission_requested",
@@ -13162,7 +13162,7 @@ impl Stage4Coordinator {
                                 Event {
                                     stage: "mission_header_sent",
                                     length: bytes,
-                                    source: Some(source.into()),
+                                    source: Some(source),
                                     sha256: None,
                                     classification: Some("mission_header_and_params"),
                                     matched_header: None,
@@ -13185,7 +13185,7 @@ impl Stage4Coordinator {
                                 Event {
                                     stage: "server_time_sent",
                                     length: bytes,
-                                    source: Some(source.into()),
+                                    source: Some(source),
                                     sha256: None,
                                     classification: Some("initial_server_time"),
                                     matched_header: None,
@@ -13223,7 +13223,7 @@ impl Stage4Coordinator {
                                 Event {
                                     stage: "server_time_sent",
                                     length: sent,
-                                    source: Some(source.into()),
+                                    source: Some(source),
                                     sha256: None,
                                     classification: Some("world_sync_server_time"),
                                     matched_header: None,
@@ -13287,7 +13287,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "client_state_changed",
                         length: 0,
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("transition_rejected"),
                         matched_header: Some(serde_json::json!({
@@ -13308,7 +13308,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         journal: &Journal,
     ) {
         let Some(sess) = self.sessions.get(&session).cloned() else {
@@ -13383,7 +13383,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "request_respawn",
                 length: 0,
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some(if res.is_ok() {
                     "respawned"
@@ -13404,7 +13404,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         logout_type: i32,
         journal: &Journal,
     ) {
@@ -13442,7 +13442,7 @@ impl Stage4Coordinator {
             Event {
                 stage: "logout_request_handled",
                 length: resp.len(),
-                source: Some(source.into()),
+                source: Some(source),
                 sha256: None,
                 classification: Some(if pending {
                     "logout_countdown_started"
@@ -13466,7 +13466,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         eid: u32,
         was_terminal: bool,
         step: PboVerifierStep,
@@ -13487,7 +13487,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "pbo_session_approved",
                         length: 0,
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("pbo_verdict_approved"),
                         matched_header: Some(serde_json::json!({ "eid": eid })),
@@ -13540,7 +13540,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "pbo_session_rejected",
                     length: 0,
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some("pbo_verdict_rejected"),
                     matched_header: Some(serde_json::json!({
@@ -13564,7 +13564,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         raw_payload: &[u8],
         journal: &Journal,
     ) {
@@ -13588,7 +13588,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         eid: u32,
         payload: &[u8],
         journal: &Journal,
@@ -13616,7 +13616,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "stage5_rate_limited",
                         length: payload.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("rpc_rate_limit_dropped"),
                         matched_header: Some(serde_json::json!({
@@ -13659,7 +13659,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "game_message_ignored",
                         length: payload.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("malformed_or_unhandled_eid"),
                         matched_header: Some(serde_json::json!({ "eid": eid })),
@@ -13682,7 +13682,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "combat_wire_received",
                     length: payload.len(),
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some("combat_eid"),
                     matched_header: Some(serde_json::json!({ "eid": eid })),
@@ -13930,7 +13930,7 @@ impl Stage4Coordinator {
                                     Event {
                                         stage: "anticheat_movement_clamped",
                                         length: 0,
-                                        source: Some(source.into()),
+                                        source: Some(source),
                                         sha256: None,
                                         classification: Some(
                                             move_out.clamp_reason.unwrap_or("movement_clamped"),
@@ -14129,7 +14129,7 @@ impl Stage4Coordinator {
                                     Event {
                                         stage: "anticheat_movement_clamped",
                                         length: 0,
-                                        source: Some(source.into()),
+                                        source: Some(source),
                                         sha256: None,
                                         classification: Some(reason),
                                         matched_header: None,
@@ -14173,7 +14173,7 @@ impl Stage4Coordinator {
                                     Event {
                                         stage: "anticheat_movement_kicked",
                                         length: 0,
-                                        source: Some(source.into()),
+                                        source: Some(source),
                                         sha256: None,
                                         classification: Some(reason),
                                         matched_header: None,
@@ -14314,7 +14314,7 @@ impl Stage4Coordinator {
                                     Event {
                                         stage: "anticheat_movement_clamped",
                                         length: 0,
-                                        source: Some(source.into()),
+                                        source: Some(source),
                                         sha256: None,
                                         classification: Some(reason),
                                         matched_header: None,
@@ -14327,7 +14327,7 @@ impl Stage4Coordinator {
                                     Event {
                                         stage: "anticheat_movement_kicked",
                                         length: 0,
-                                        source: Some(source.into()),
+                                        source: Some(source),
                                         sha256: None,
                                         classification: Some(reason),
                                         matched_header: None,
@@ -14650,7 +14650,7 @@ impl Stage4Coordinator {
                                 Event {
                                     stage: "script_rpc_dispatched",
                                     length: payload_len,
-                                    source: Some(source.into()),
+                                    source: Some(source),
                                     sha256: None,
                                     classification: Some("vanilla_script_rpc"),
                                     matched_header: Some(serde_json::json!({
@@ -14667,7 +14667,7 @@ impl Stage4Coordinator {
                                 Event {
                                     stage: "script_rpc_denied",
                                     length: 0,
-                                    source: Some(source.into()),
+                                    source: Some(source),
                                     sha256: None,
                                     classification: Some(reason),
                                     matched_header: Some(serde_json::json!({
@@ -14701,7 +14701,7 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
-        source: SocketAddrV4,
+        source: SocketAddr,
         rpc_type: i32,
         rpc_params: &[u8],
         journal: &Journal,
@@ -14715,7 +14715,7 @@ impl Stage4Coordinator {
                 Event {
                     stage: "mod_rpc_dispatched",
                     length: rpc_params.len(),
-                    source: Some(source.into()),
+                    source: Some(source),
                     sha256: None,
                     classification: Some("cf_netvars_ignored_on_server"),
                     matched_header: None,
@@ -14734,7 +14734,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "mod_rpc_denied_unauthorized",
                         length: rpc_params.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("vpp_unparseable_non_admin"),
                         matched_header: None,
@@ -14758,7 +14758,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "mod_rpc_dispatched",
                         length: rpc_params.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("cf_script_rpc"),
                         matched_header: Some(serde_json::json!({
@@ -14776,7 +14776,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "mod_rpc_dispatched",
                         length: rpc_params.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("vpp_admin_rpc_executed"),
                         matched_header: Some(serde_json::json!({
@@ -14797,7 +14797,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "mod_rpc_denied_unauthorized",
                         length: rpc_params.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("vpp_unauthorized"),
                         matched_header: Some(serde_json::json!({
@@ -14814,7 +14814,7 @@ impl Stage4Coordinator {
                     Event {
                         stage: "mod_rpc_dispatched",
                         length: rpc_params.len(),
-                        source: Some(source.into()),
+                        source: Some(source),
                         sha256: None,
                         classification: Some("mod_rpc_unregistered_ack"),
                         matched_header: Some(serde_json::json!({
@@ -15180,10 +15180,7 @@ impl Stage4Coordinator {
                     .iter()
                     .map(|s| BeRconPlayerRow {
                         id: s.dpnid.max(0) as u32,
-                        addr: SocketAddr::V4(
-                            s.source_addr
-                                .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2302)),
-                        ),
+                        addr: s.source_addr.unwrap_or_else(|| SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2302)),
                         ping_ms: 0,
                         guid: &s.uid,
                         guid_verified: true,
@@ -15575,7 +15572,7 @@ fn count_coalesced_batch_packets(packets: &[Vec<u8>]) -> u64 {
 
 fn record_verdict_event(
     journal: &Journal,
-    source: Option<SocketAddrV4>,
+    source: Option<SocketAddr>,
     classification: &'static str,
     count: usize,
     verdict: &ContentVerdict,
@@ -15586,7 +15583,7 @@ fn record_verdict_event(
         Event {
             stage: "content_verdict_evaluated",
             length: count,
-            source: source.map(Into::into),
+            source,
             sha256: None,
             classification: Some(classification),
             matched_header: Some(serde_json::json!({
@@ -15609,7 +15606,7 @@ fn apply_deferred_poll_action<N: ControlNotifier, C: ProcessedServices<Error = &
     server: &mut ServerRuntime<Io, N, LocalTransportAdmission, C>,
     stage4: &mut Stage4Coordinator,
     journal: &Journal,
-    source: SocketAddrV4,
+    source: SocketAddr,
     refresh_session: Option<SessionId>,
     action: DeferredOutcomeAction,
     msg_buf: &[u8],
@@ -15736,7 +15733,7 @@ pub(super) fn drain_game_datagrams<N: ControlNotifier, C: ProcessedServices<Erro
                                             Event {
                                                 stage: "auth_ticket_fragment",
                                                 length: len as usize,
-                                                source: Some(source.into()),
+                                                source: Some(source),
                                                 sha256: None,
                                                 classification: Some(if complete {
                                                     "already_complete"
@@ -15779,7 +15776,7 @@ pub(super) fn drain_game_datagrams<N: ControlNotifier, C: ProcessedServices<Erro
                                             Event {
                                                 stage: "auth_ticket_complete",
                                                 length: ticket_len,
-                                                source: Some(source.into()),
+                                                source: Some(source),
                                                 sha256: None,
                                                 classification: Some(classification),
                                                 matched_header: Some(serde_json::json!({
@@ -15926,7 +15923,7 @@ pub(super) fn drain_game_datagrams<N: ControlNotifier, C: ProcessedServices<Erro
                                                     Event {
                                                         stage: "auth_ticket_fragment",
                                                         length: len as usize,
-                                                        source: Some(source.into()),
+                                                        source: Some(source),
                                                         sha256: None,
                                                         classification: Some(if complete {
                                                             "already_complete"
@@ -15972,7 +15969,7 @@ pub(super) fn drain_game_datagrams<N: ControlNotifier, C: ProcessedServices<Erro
                                                     Event {
                                                         stage: "auth_ticket_complete",
                                                         length: ticket_len,
-                                                        source: Some(source.into()),
+                                                        source: Some(source),
                                                         sha256: None,
                                                         classification: Some(classification),
                                                         matched_header: Some(serde_json::json!({

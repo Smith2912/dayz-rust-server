@@ -15,17 +15,18 @@ use dayz_transport::{
 use std::sync::Arc;
 
 mod matched;
+mod recovery;
 mod materializing;
 
 // These consumers record calls only; they are not gameplay or network services.
 #[derive(Default)]
 struct TestReply {
-    calls: Vec<(SocketAddrV4, Vec<u8>)>,
+    calls: Vec<(SocketAddr, Vec<u8>)>,
     next: Option<Result<RawSendOutcome, &'static str>>,
 }
 impl ReplySink for TestReply {
     type Error = &'static str;
-    fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+    fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
         self.calls.push((peer, bytes.to_vec()));
         self.next
             .take()
@@ -34,7 +35,7 @@ impl ReplySink for TestReply {
 }
 #[derive(Default)]
 struct TestServices {
-    calls: Vec<(ServiceKind, SocketAddrV4, Vec<u8>, ServiceContext)>,
+    calls: Vec<(ServiceKind, SocketAddr, Vec<u8>, ServiceContext)>,
     fail: bool,
 }
 impl ProcessedServices for TestServices {
@@ -42,7 +43,7 @@ impl ProcessedServices for TestServices {
     fn consume(
         &mut self,
         kind: ServiceKind,
-        peer: &mut SocketAddrV4,
+        peer: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<ServiceDisposition, Self::Error> {
@@ -128,7 +129,7 @@ fn join_challenge_packet(value: u32) -> PacketBuffer {
 fn bind_challenge_peer(
     owner: &mut HandshakeOwner<OwnedPeerKey>,
     provider: &mut PeerKeyProvider,
-    peer: SocketAddrV4,
+    peer: SocketAddr,
     state: u32,
 ) -> SessionId {
     let mut key = None;
@@ -153,7 +154,7 @@ fn bind_challenge_peer(
         .associate(
             Selection {
                 id,
-                peer: HandshakePeer::from_ipv4(peer),
+                peer: HandshakePeer::from(peer),
                 pending,
             },
             established,
@@ -165,7 +166,7 @@ fn bind_challenge_peer(
 struct DisconnectPolicy(Option<super::super::miss_admission::RetainedAdmission>);
 
 impl MissAdmissionPolicy for DisconnectPolicy {
-    fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+    fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
         panic!("disconnect must not reserve")
     }
     fn commit(
@@ -421,7 +422,7 @@ fn admission_gate_cancel_revokes_partial_authority_and_live_ticket_remains_unava
         .associate(
             Selection {
                 id: s2,
-                peer: HandshakePeer::from_ipv4(peer_b),
+                peer: HandshakePeer::from(peer_b),
                 pending: PendingSelector(5),
             },
             EstablishedAssociation(6),
@@ -559,7 +560,7 @@ impl ProcessedServices for CompatServices {
     fn consume(
         &mut self,
         _: ServiceKind,
-        _: &mut SocketAddrV4,
+        _: &mut SocketAddr,
         _: &mut [u8],
         _: ServiceContext,
     ) -> Result<ServiceDisposition, Self::Error> {
@@ -1010,7 +1011,7 @@ fn post_ccca_contract_all_header_control_cases_timer_refresh_retransmit_and_disc
     ));
     assert_eq!(manager.last_verified_recv_us(server_session), Some(5_700_000));
 
-    // 9. Fail-closed Contract 6 checks: 0xB18AC212 extended-ACK and 0x2000 ordered payload.
+    // 9. A protected extended ACK is consumed as control even with FLAG_APP_PAYLOAD.
     let mut ext_ack_payload = [0u8; 20];
     ext_ack_payload[..4].copy_from_slice(&0xb18a_c212_u32.to_le_bytes());
     let ext_ack = (0..8)
@@ -1028,7 +1029,7 @@ fn post_ccca_contract_all_header_control_cases_timer_refresh_retransmit_and_disc
         })
         .unwrap();
     count = out.len() as u64;
-    let err = manager
+    let result = manager
         .process_at(
             request(1, false),
             &mut crypto,
@@ -1041,11 +1042,15 @@ fn post_ccca_contract_all_header_control_cases_timer_refresh_retransmit_and_disc
             },
             5_800_000,
         )
-        .unwrap_err();
-    assert_eq!(
-        err.cause,
-        ManagerCause::JoinRequest(JoinRequestError::UnsupportedExtendedAck)
-    );
+        .unwrap();
+    assert!(matches!(
+        result.disposition,
+        OutputDisposition::MatchedControl {
+            disposition: MatchedControlDisposition::ChannelStateUpdated,
+            reply: None,
+            ..
+        }
+    ));
 
     // 10. 10-second inactivity check & generation-guarded disconnect completion (Contract 4 & 5).
     assert!(!manager.is_pending_session_inactive(server_session, 15_799_999));
@@ -1300,7 +1305,7 @@ fn join_challenge_dispatch_requires_channel_header_and_reuses_issued_value() {
 
         fn prepare_join_challenge(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
             _: ServiceContext,
             payload: &[u8; 8],
@@ -1316,7 +1321,7 @@ fn join_challenge_dispatch_requires_channel_header_and_reuses_issued_value() {
         fn consume(
             &mut self,
             _: ServiceKind,
-            _: &mut SocketAddrV4,
+            _: &mut SocketAddr,
             _: &mut [u8],
             _: ServiceContext,
         ) -> Result<ServiceDisposition, Self::Error> {
@@ -1561,7 +1566,7 @@ use super::super::miss_admission::{
 
 // In-memory I/O fixture only. Actual raw socket lifecycle retains its separate gate.
 struct FixtureIo<'a> {
-    source: SocketAddrV4,
+    source: SocketAddr,
     input: &'a [u8],
     reply: &'a mut TestReply,
     receive_calls: usize,
@@ -1570,7 +1575,7 @@ impl ReplySink for FixtureIo<'_> {
     type Error = &'static str;
     fn submit(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.reply.submit(source, bytes)
@@ -1592,7 +1597,7 @@ impl DatagramIo for FixtureIo<'_> {
 }
 struct FixtureAdmission(PendingAdmission);
 impl MissAdmissionPolicy for FixtureAdmission {
-    fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+    fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
         Ok(match self.0 {
             PendingAdmission::Disabled => MissDecision::Disabled,
             PendingAdmission::Enabled { pending, metadata } => {
@@ -1854,7 +1859,7 @@ fn exchange(mode: HashMode, partial_outer: bool) -> bool {
             }
         );
         assert_eq!(
-            right.outer.by_peer(HandshakePeer::from_ipv4(source(1))),
+            right.outer.by_peer(HandshakePeer::from(source(1))),
             Some(0x1234_0065)
         );
         let mut plain = [0; 26];
@@ -2481,7 +2486,6 @@ fn stage3b_player_login_flags_8000_ticket_steam_auth_and_end_session() {
 
     // Promote through auth_queue with local_key = 1 (PlayerLogin must clamp to >= 3).
     let _ = manager.prepare_pending_player(server_session, 1, 1_000_000).unwrap();
-    manager.auth_queue.waiting = Some(server_session);
     assert_eq!(
         manager.process_auth_queue_at(&mut sink, 1_100_000),
         Ok(Some(RawSendOutcome::Positive { bytes: 74 }))
@@ -2978,7 +2982,7 @@ fn ordered_game_payload_updates_channel_and_routes_to_game_message() {
         .as_ref()
         .unwrap()
         .channel
-        .rx_max_seq;
+        .rx.newest;
     assert_eq!(rx_max_seq, 3);
     assert!(sink.calls.is_empty());
 
@@ -3007,8 +3011,8 @@ fn ordered_game_payload_updates_channel_and_routes_to_game_message() {
     ));
     assert_eq!(sink.calls.len(), 1);
 
-    // Extended-ACK control block (0x0040 + EXTENDED_ACK_CONTROL_ID) still fails closed.
-    let mut ext_ack = vec![0u8; 20];
+    // A truncated control block must not consume sequence 5.
+    let mut ext_ack = vec![0u8; 19];
     ext_ack[..4].copy_from_slice(&EXTENDED_ACK_CONTROL_ID.to_le_bytes());
     let ext_err = send_frame(
         &mut manager,
@@ -3023,8 +3027,88 @@ fn ordered_game_payload_updates_channel_and_routes_to_game_message() {
     .unwrap_err();
     assert_eq!(
         ext_err.cause,
-        ManagerCause::JoinRequest(JoinRequestError::UnsupportedExtendedAck)
+        ManagerCause::JoinRequest(JoinRequestError::InvalidExtendedAck)
     );
+    assert_eq!(
+        manager.last_verified_recv_us(server_session),
+        Some(2_004_000)
+    );
+    assert_eq!(manager.peer_bandwidth_bps(server_session), Some(0));
+    let mut feedback = [0; 20];
+    ReceiveHistory::default()
+        .encode_into(64_000, &mut feedback)
+        .unwrap();
+    let result = send_frame(
+        &mut manager,
+        &mut client,
+        &mut sink,
+        FLAG_CHANNEL_CONTROL | FLAG_RELIABLE,
+        5,
+        1,
+        1,
+        &feedback,
+    )
+    .unwrap();
+    assert!(matches!(
+        result.disposition,
+        OutputDisposition::MatchedControl {
+            disposition: MatchedControlDisposition::ChannelStateUpdated,
+            ..
+        }
+    ));
+    assert_eq!(manager.peer_bandwidth_bps(server_session), Some(64_000));
+    sink.calls.clear();
+    sink.next = Some(Ok(RawSendOutcome::WouldBlock));
+    assert_eq!(
+        manager.process_channel_timers_at(&mut sink, 2_006_000),
+        Err(JoinChallengeOutputError::IncompleteSubmit(
+            RawSendOutcome::WouldBlock
+        ))
+    );
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // Simulate a lost ACK. A repeated reliable datagram requests
+            // another report without extending the session lifetime.
+            let duplicate = send_frame(
+                &mut manager,
+                &mut client,
+                &mut sink,
+                FLAG_CHANNEL_CONTROL | FLAG_RELIABLE,
+                5,
+                1,
+                1,
+                &feedback,
+            )
+            .unwrap();
+            assert!(matches!(
+                duplicate.disposition,
+                OutputDisposition::MatchedControl {
+                    disposition: MatchedControlDisposition::DuplicateOrBelowFloorDropped,
+                    ..
+                }
+            ));
+        }
+        let now = 2_007_000 + attempt;
+        assert_eq!(
+            manager.process_channel_timers_at(&mut sink, now),
+            Ok(Some(RawSendOutcome::Positive { bytes: 86 }))
+        );
+        let (_, wire) = sink.calls.pop().unwrap();
+        let mut decoded = [0; 256];
+        let mut used = 256;
+        client
+            .receive_local(server_addr, &wire, &mut decoded, &mut used)
+            .unwrap();
+        let header = MatchedControlHeader::decode(&decoded[..used as usize]).unwrap();
+        assert_eq!(header.flags, FLAG_CHANNEL_CONTROL);
+        let ack = ExtendedAck::decode(&decoded[24..used as usize]).unwrap();
+        assert_eq!((ack.ack_low, ack.ack_high), (1, 32));
+        assert_eq!(ack.acknowledged(2), Some(false));
+        for seq in 3..=5 {
+            assert_eq!(ack.acknowledged(seq), Some(true));
+        }
+        assert_eq!(manager.process_channel_timers_at(&mut sink, now), Ok(None));
+    }
 }
 
 #[test]
@@ -3149,7 +3233,6 @@ fn stage4_identity_mission_header_and_monotonic_client_states() {
     let _ = manager
         .prepare_pending_player(server_session, 3, 1_000_000)
         .unwrap();
-    manager.auth_queue.waiting = Some(server_session);
     assert!(manager.process_auth_queue_at(&mut sink, 1_100_000).is_ok());
     let _ = manager
         .send_pending_player_login(&mut sink, 0x0140_0001_0000_0042, false, 1_200_000)
@@ -3442,7 +3525,7 @@ fn multi_client_concurrent_pending_auth_and_admission_remain_isolated() {
 
     let mut peers = PeerKeyProvider::new(4, HashMode::Ephemeral).unwrap();
     let mut handshake = HandshakeOwner::new(4, 4).unwrap();
-    let mut admit_peer = |peer: SocketAddrV4, sel: u16| {
+    let mut admit_peer = |peer: SocketAddr, sel: u16| {
         let mut key = None;
         assert_eq!(peers.generate(&mut key), 0);
         let pending = PendingSelector(sel);
@@ -3465,7 +3548,7 @@ fn multi_client_concurrent_pending_auth_and_admission_remain_isolated() {
             .associate(
                 Selection {
                     id,
-                    peer: HandshakePeer::from_ipv4(peer),
+                    peer: HandshakePeer::from(peer),
                     pending,
                 },
                 established,
@@ -3581,7 +3664,7 @@ fn multi_client_concurrent_pending_auth_and_admission_remain_isolated() {
 fn process_channel_timers_drains_multiple_sessions_with_retransmits_and_acks() {
     let mut handshake = HandshakeOwner::new(8, 8).unwrap();
     let mut peers = PeerKeyProvider::new(8, HashMode::Ephemeral).unwrap();
-    let mut admit_peer = |peer: SocketAddrV4, sel: u16| -> SessionId {
+    let mut admit_peer = |peer: SocketAddr, sel: u16| -> SessionId {
         let mut key = None;
         assert_eq!(peers.generate(&mut key), 0);
         let pending = PendingSelector(sel);
@@ -3604,7 +3687,7 @@ fn process_channel_timers_drains_multiple_sessions_with_retransmits_and_acks() {
             .associate(
                 Selection {
                     id,
-                    peer: HandshakePeer::from_ipv4(peer),
+                    peer: HandshakePeer::from(peer),
                     pending,
                 },
                 established,
@@ -3916,7 +3999,7 @@ fn ten_concurrent_peers_exchange_stage5_frames_chat_timers_and_disconnect_cleanl
     impl super::super::miss_admission::MissAdmissionPolicy for NoPolicy {
         fn reserve(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
         ) -> Result<super::super::miss_admission::MissDecision, super::super::miss_admission::MissPolicyError>
         {
@@ -4633,7 +4716,7 @@ fn sixty_four_concurrent_peers_full_stage4_to_10_batch_and_disconnect() {
     impl super::super::miss_admission::MissAdmissionPolicy for NoPolicy {
         fn reserve(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
         ) -> Result<super::super::miss_admission::MissDecision, super::super::miss_admission::MissPolicyError>
         {
@@ -5036,7 +5119,7 @@ fn sixteen_concurrent_peers_60hz_bursts_and_flood_isolation_with_clean_disconnec
     impl super::super::miss_admission::MissAdmissionPolicy for NoPolicy {
         fn reserve(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
         ) -> Result<super::super::miss_admission::MissDecision, super::super::miss_admission::MissPolicyError>
         {
@@ -5432,7 +5515,7 @@ fn udp_split_packets_reassemble_per_lane_and_reject_oversized() {
     impl super::super::miss_admission::MissAdmissionPolicy for NoPolicy {
         fn reserve(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
         ) -> Result<super::super::miss_admission::MissDecision, super::super::miss_admission::MissPolicyError>
         {
@@ -5713,6 +5796,7 @@ fn matched_channel_retires_old_reliable_records_beyond_ack_history_window() {
             sideband: None,
             payload_length: 24,
         },
+        None,
         1_200_000,
     );
     assert_eq!(
@@ -5749,6 +5833,7 @@ fn sideband_32bit_ack_does_not_retire_packets_in_32_to_63_range() {
             sideband: Some(0),
             payload_length: 0,
         },
+        None,
         1_100_000,
     );
     assert_eq!(ch.unacked_count, 1);
@@ -5774,6 +5859,7 @@ fn nack_observed_triggers_fast_retransmit_and_is_not_falsely_retired() {
             sideband: None,
             payload_length: 0,
         },
+        None,
         1_020_000,
     );
     let rec = ch
@@ -5795,6 +5881,7 @@ fn nack_observed_triggers_fast_retransmit_and_is_not_falsely_retired() {
             sideband: None,
             payload_length: 0,
         },
+        None,
         1_050_000,
     );
     assert_eq!(ch.unacked_count, 1);
@@ -6166,7 +6253,7 @@ fn p3_out_of_order_flag_part_reassembly_queue_pos_and_join_retry() {
         .associate(
             Selection {
                 id: sid2,
-                peer: HandshakePeer::from_ipv4(source(2)),
+                peer: HandshakePeer::from(source(2)),
                 pending: PendingSelector(14),
             },
             EstablishedAssociation(15),

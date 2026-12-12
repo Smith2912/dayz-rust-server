@@ -46,7 +46,7 @@ use dayz_world::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddrV4,
+    net::SocketAddr,
     path::Path,
 };
 
@@ -86,7 +86,7 @@ pub(super) struct ActivePlayerSession {
     pub last_synced_unconscious: bool,
     pub last_synced_broken_legs: u8,
     pub last_synced_modifier_mask: i32,
-    pub source_addr: Option<SocketAddrV4>,
+    pub source_addr: Option<SocketAddr>,
     pub on_connect_sent: bool,
     pub voice_level: i32,
     pub von_muted: bool,

@@ -315,7 +315,7 @@ fn n175_config(
     [u8; 8],
 ) {
     let peer = source(0x1234);
-    let mut s = HandshakePeer::from_ipv4(peer).0;
+    let mut s = HandshakePeer::from(peer).auxiliary();
     s[6..].copy_from_slice(&[0xa5, 0x5a]);
     let mut alternate = s;
     alternate[6..].copy_from_slice(&[0x11, 0x22]);
@@ -732,9 +732,9 @@ fn n175_absent_host_short_circuits_source_and_busy_host() {
 #[test]
 fn n175_r1_shared_host_two_driver_endpoints_observe_mutations() {
     let first_peer = source(0x1234);
-    let first_source = HandshakePeer::from_ipv4(first_peer).0;
+    let first_source = HandshakePeer::from(first_peer).auxiliary();
     let second_peer = source(0x4321);
-    let second_source = HandshakePeer::from_ipv4(second_peer).0;
+    let second_source = HandshakePeer::from(second_peer).auxiliary();
     let other = n175_record([9; 8], 50, 0x44);
     let records = [
         n175_record(first_source, 19, 0x10),
@@ -847,7 +847,7 @@ fn n175_r1_bound_peer_mismatch_fails_before_host_mutation() {
         HostObservation::Present,
     );
     let bound_peer = source(0x4321);
-    let bound_source = HandshakePeer::from_ipv4(bound_peer).0;
+    let bound_source = HandshakePeer::from(bound_peer).auxiliary();
     let endpoint = Arc::new(EndpointService::new(
         base.source(),
         MaterializingService::new_server_callback_b(

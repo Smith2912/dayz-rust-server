@@ -380,14 +380,14 @@ mod tests {
         peer_keys_windows::PeerKeyProvider, receive_crypto_windows::HashMode,
         rsa_public_windows::RsaBindingProvider,
     };
-    use std::{net::SocketAddrV4, path::Path, sync::atomic::AtomicBool};
+    use std::{net::SocketAddr, path::Path, sync::atomic::AtomicBool};
 
     struct Io {
         reads: usize,
     }
     impl ReplySink for Io {
         type Error = ();
-        fn submit(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<RawSendOutcome, ()> {
+        fn submit(&mut self, _: SocketAddr, _: &[u8]) -> Result<RawSendOutcome, ()> {
             panic!("fixture must not send")
         }
     }
@@ -404,7 +404,7 @@ mod tests {
     }
     struct Unavailable;
     impl MissAdmissionPolicy for Unavailable {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             Ok(MissDecision::Unavailable)
         }
         fn commit(
