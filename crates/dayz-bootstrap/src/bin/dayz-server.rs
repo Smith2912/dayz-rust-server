@@ -18,3 +18,13 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+
+// The action wire codec and resolver do not depend on the Windows transport.
+#[cfg(all(test, not(windows)))]
+#[allow(dead_code)]
+#[path = "dayz_server/action_manager.rs"]
+mod action_manager;
+
+#[cfg(all(test, not(windows)))]
+#[path = "dayz_server/field_rules.rs"]
+mod field_rules;

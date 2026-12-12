@@ -77,7 +77,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
 | 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
-| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Core Playable | Movement, loadout, core actions, vitals & fall damage work live; ponds, remaining actions, full medical & swimming open |
+| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
 | 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
@@ -138,9 +138,9 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ✅ **DONE** — Core interactions working live: doors, water pumps, eat/drink, bandaging, opening canned food, and roadflare toggle
 - ✅ **DONE** — Core vitals and HUD sync (`ERPC_SYNC_DISPLAY_STATUS`): health, blood, shock, stamina, hunger/thirst, temperature, bleeding, and broken legs
 - ✅ **DONE** — Medical/disease state machine structs (`6` diseases, symptoms, stomach digestion, unconsciousness, restraints, blood/IVs)
-- 🟡 **PARTIAL / PLAYTEST** — Fresh-water pond drinking and remaining unimplemented / misrouted `ActionConstructor` actions (tents, traps, mining, fishing, horticulture, liquid transfers, NVGs, skinning, burying, target medical/force-feed)
-- ⏳ **TODO** — Full medical/disease retail parity and live playtest (cholera, salmonella, influenza, wound infection, kuru, gas poisoning triggers; blood-type transfusions; clothing wetness/insulation/durability; broken-leg movement penalty and unconsciousness recovery)
-- ⏳ **TODO** — Swimming/drowning physics, thrown item trajectories, and WRP-validated ladder climbing/vaulting
+- 🟡 **PARTIAL / PLAYTEST** — Pond drinking and filling, liquid transfers and purification, tent deployment and packing, hunting traps, gathering, fishing, gardening, NVGs, skinning and burial now have server handlers. Verify action payloads, timing and visible state on retail clients.
+- 🟡 **PARTIAL / PLAYTEST** — Target treatment and feeding recheck reach before applying effects. Blood collection records donor type through IV crafting and transfusion. Disease exposure, garment wetness, insulation, wear, fracture speed limits and shock recovery have server rules. Retail rates and symptom presentation need comparison.
+- 🟡 **PARTIAL / PLAYTEST** — Swimming, breath loss and recovery, thrown item arcs, ladder bounds and obstacle vault costs use terrain and classified WRP placements. Coverage depends on map records and approximate model bounds. See the [two-client verification checklist](docs/PLAYER_PLAYTEST.md).
 
 ### 7. Combat, Firearms, Weapon FSM & Explosives
 - ✅ **DONE** — Melee combat (`INPUT_UDT_MELEE_TARGET`, `Combat.agf` hits, stagger, reach & front-hemisphere checks)
@@ -191,7 +191,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 1. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
 2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
-3. **Remaining Actions, Doors & World Systems:** Wire pond drinking, edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and verify loot turnover and dynamic events during an extended retail session.
+3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and verify loot turnover and dynamic events during an extended retail session.
 4. **Enforce VM & Modding Parity:** Expand `.c` compilation/runtime and `@CF`/`@VPPAdminTools` loopback coverage.
 5. **Multi-Map & Linux Support:** Parameterize terrain bounds for Livonia/Sakhalin/custom maps and port platform layers to Linux.
 

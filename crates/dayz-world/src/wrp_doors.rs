@@ -23,6 +23,7 @@ pub struct StaticBuildingCollider {
 /// 64m 2D spatial index over pre-baked static WRP building AABB colliders.
 #[derive(Debug, Clone, Default)]
 pub struct StaticBuildingColliderIndex {
+    pub features: crate::traversal::Features,
     colliders: Vec<StaticBuildingCollider>,
     cells: HashMap<(i32, i32), Vec<usize>>,
 }
@@ -45,7 +46,11 @@ impl StaticBuildingColliderIndex {
                 }
             }
         }
-        Self { colliders, cells }
+        Self {
+            colliders,
+            cells,
+            features: Default::default(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -260,7 +265,9 @@ pub fn parse_odol_model_bbox(bytes: &[u8]) -> Option<([f32; 3], [f32; 3])> {
 }
 
 fn fallback_building_local_bbox(class_lower: &str) -> ([f32; 3], [f32; 3]) {
-    if class_lower.contains("shed") || class_lower.contains("garage") {
+    if class_lower.contains("fence") || class_lower.contains("railing") {
+        ([-1.5, -0.5, -0.15], [1.5, 1.2, 0.15])
+    } else if class_lower.contains("shed") || class_lower.contains("garage") {
         ([-2.5, -1.5, -2.5], [2.5, 2.5, 2.5])
     } else if class_lower.contains("barn")
         || class_lower.contains("hangar")
@@ -479,7 +486,11 @@ impl StaticBuildingDoorIndex {
                     continue;
                 };
                 let lower = fname.to_ascii_lowercase();
-                if !(lower.contains("structures") && lower.ends_with(".pbo")) {
+                let structures = lower.contains("structures");
+                let terrain_models = ["plants", "rocks", "ponds", "water", "nature"]
+                    .iter()
+                    .any(|name| lower.contains(name));
+                if !(lower.ends_with(".pbo") && (structures || terrain_models)) {
                     continue;
                 }
                 let Ok(members) = read_pbo_directory(&path) else {
@@ -498,7 +509,8 @@ impl StaticBuildingDoorIndex {
                                 size: m.data_size,
                             },
                         );
-                    } else if m.full_name.ends_with("config.bin")
+                    } else if structures
+                        && m.full_name.ends_with("config.bin")
                         && let Ok(cfg_bytes) = read_span(&path, m.offset, m.data_size)
                     {
                         let _ = parse_cfg_vehicles_doors(&cfg_bytes, &mut cfg_classes);
@@ -518,7 +530,11 @@ impl StaticBuildingDoorIndex {
         let mut instances: Vec<StaticBuildingInstance> = Vec::with_capacity(wrp_entries.len());
         let mut colliders: Vec<StaticBuildingCollider> = Vec::with_capacity(wrp_entries.len());
 
+        use crate::traversal::{Feature, Features};
+        let mut features = Features::default();
         for rec in wrp_entries {
+            let feature =
+                Feature::classify(&rec.class_lower).or_else(|| Feature::classify(&rec.p3d_lower));
             let local_bbox = if let Some(&cached) = bbox_cache.get(&rec.p3d_lower) {
                 cached
             } else {
@@ -533,7 +549,7 @@ impl StaticBuildingDoorIndex {
             };
             let (lmin, lmax) =
                 local_bbox.unwrap_or_else(|| fallback_building_local_bbox(&rec.class_lower));
-            colliders.push(StaticBuildingCollider {
+            let bounds = StaticBuildingCollider {
                 building_oid: rec.object_id,
                 min: [
                     rec.position[0] + lmin[0],
@@ -545,7 +561,19 @@ impl StaticBuildingDoorIndex {
                     rec.position[1] + lmax[1],
                     rec.position[2] + lmax[2],
                 ],
-            });
+            };
+            if let Some(kind) = feature {
+                let mut area = bounds.clone();
+                if kind == Feature::Pond {
+                    area.min[1] = rec.position[1] - 12.0;
+                    area.max[1] = rec.position[1];
+                }
+                features.insert(kind, area);
+                if kind == Feature::Pond {
+                    continue;
+                }
+            }
+            colliders.push(bounds);
 
             let key = (rec.class_lower.clone(), rec.p3d_lower.clone());
             let model_idx_opt = if let Some(&cached) = model_map.get(&key) {
@@ -575,10 +603,9 @@ impl StaticBuildingDoorIndex {
             }
         }
 
-        Ok((
-            Self::from_parts(models, instances),
-            StaticBuildingColliderIndex::from_colliders(colliders),
-        ))
+        let mut index = StaticBuildingColliderIndex::from_colliders(colliders);
+        index.features = features;
+        Ok((Self::from_parts(models, instances), index))
     }
 }
 
