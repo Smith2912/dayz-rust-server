@@ -419,6 +419,7 @@ struct CandidatePoint {
     group_lootmax: usize,
     container_lootmax: usize,
     is_small_shelf_or_table: bool,
+    sheltered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -439,7 +440,7 @@ struct NormalizedItemType {
 struct ActiveSpawnedLoot {
     net_id: NetId,
     type_idx: usize,
-    point_idx: usize,
+    point_idx: Option<usize>,
     spawned_at_ms: u64,
     lifetime_secs: u64,
 }
@@ -450,7 +451,11 @@ pub struct CeLootSpawner {
     points: Vec<CandidatePoint>,
     types: Vec<NormalizedItemType>,
     active_by_point: Vec<Option<usize>>,
-    blocked_points: Vec<bool>,
+    blocked_points: Vec<Option<NetId>>,
+    removed: Vec<NetId>,
+    restock_cursor: usize,
+    pub restock_limit: usize,
+    pub restock_type_limit: usize,
     active_counts_by_type: Vec<usize>,
     last_restock_ms: Vec<Option<u64>>,
     active_items: Vec<ActiveSpawnedLoot>,
@@ -534,6 +539,7 @@ impl CeLootSpawner {
                         group_lootmax,
                         container_lootmax: container.lootmax.max(1),
                         is_small_shelf_or_table,
+                        sheltered: !is_exterior_ground,
                     });
                 }
             }
@@ -546,7 +552,7 @@ impl CeLootSpawner {
                 name: s.name.clone(),
                 nominal: (s.nominal as usize).max(1),
                 min: (s.min as usize).min((s.nominal as usize).max(1)),
-                lifetime_secs: u64::from(s.lifetime.max(300)),
+                lifetime_secs: u64::from(s.lifetime),
                 restock_secs: u64::from(s.restock),
                 quantmin: s.quantmin,
                 quantmax: s.quantmax,
@@ -562,7 +568,11 @@ impl CeLootSpawner {
             points,
             types,
             active_by_point: vec![None; point_len],
-            blocked_points: vec![false; point_len],
+            blocked_points: vec![None; point_len],
+            removed: Vec::new(),
+            restock_cursor: 0,
+            restock_limit: usize::MAX,
+            restock_type_limit: usize::MAX,
             active_counts_by_type: vec![0; type_len],
             last_restock_ms: vec![None; type_len],
             active_items: Vec::new(),
@@ -617,7 +627,9 @@ impl CeLootSpawner {
                         continue;
                     };
                     for &pt_idx in cands {
-                        if self.active_by_point[pt_idx].is_some() || self.blocked_points[pt_idx] {
+                        if self.active_by_point[pt_idx].is_some()
+                            || self.blocked_points[pt_idx].is_some()
+                        {
                             continue;
                         }
                         let pt_pos = self.points[pt_idx].world_pos;
@@ -637,7 +649,7 @@ impl CeLootSpawner {
                     self.active_items.push(ActiveSpawnedLoot {
                         net_id: *net_id,
                         type_idx,
-                        point_idx: pt_idx,
+                        point_idx: Some(pt_idx),
                         spawned_at_ms: 0,
                         lifetime_secs: self.types[type_idx].lifetime_secs,
                     });
@@ -646,10 +658,17 @@ impl CeLootSpawner {
                     registered += 1;
                 }
                 (Some((pt_idx, _)), None) => {
-                    self.blocked_points[pt_idx] = true;
+                    self.blocked_points[pt_idx] = Some(*net_id);
                     registered += 1;
                 }
                 (None, Some(type_idx)) => {
+                    self.active_items.push(ActiveSpawnedLoot {
+                        net_id: *net_id,
+                        type_idx,
+                        point_idx: None,
+                        spawned_at_ms: 0,
+                        lifetime_secs: self.types[type_idx].lifetime_secs,
+                    });
                     self.active_counts_by_type[type_idx] += 1;
                     registered += 1;
                 }
@@ -742,7 +761,10 @@ impl CeLootSpawner {
         let mut group_counts: HashMap<usize, usize> = HashMap::new();
         let mut container_counts: HashMap<usize, usize> = HashMap::new();
         for item in &self.active_items {
-            let pt = &self.points[item.point_idx];
+            let Some(index) = item.point_idx else {
+                continue;
+            };
+            let pt = &self.points[index];
             *group_counts.entry(pt.group_key).or_insert(0) += 1;
             *container_counts.entry(pt.container_key).or_insert(0) += 1;
         }
@@ -754,7 +776,7 @@ impl CeLootSpawner {
             if self.active_items.len() >= self.max_total_items {
                 break;
             }
-            if self.active_by_point[pt_idx].is_some() || self.blocked_points[pt_idx] {
+            if self.active_by_point[pt_idx].is_some() || self.blocked_points[pt_idx].is_some() {
                 continue;
             }
             let start_t = (Self::step_rng(&mut self.rng_state) as usize) % type_len;
@@ -782,37 +804,8 @@ impl CeLootSpawner {
             let Some(t_idx) = chosen_type else {
                 continue;
             };
-            let yaw = pt.building_yaw_rad + rand_deg.to_radians();
-            let (sin_y, cos_y) = yaw.sin_cos();
-            let spec = NetworkObjectSpec {
-                kind: EntityKind::Item,
-                shape: self.types[t_idx].name.clone(),
-                position: pt.world_pos,
-                orientation: [cos_y, 0.0, -sin_y, 0.0, 1.0, 0.0, sin_y, 0.0, cos_y],
-                scale: 1.0,
-                parent_net_id: None,
-                local: false,
-                initial_flags: 0,
-            };
-            if let Ok(net_id) = world.spawn_world_object(spec, now_ms) {
-                Self::apply_quant_range(
-                    world,
-                    net_id,
-                    self.types[t_idx].quantmin,
-                    self.types[t_idx].quantmax,
-                    &mut self.rng_state,
-                    now_ms,
-                );
-                let active_idx = self.active_items.len();
-                self.active_items.push(ActiveSpawnedLoot {
-                    net_id,
-                    type_idx: t_idx,
-                    point_idx: pt_idx,
-                    spawned_at_ms: now_ms,
-                    lifetime_secs: self.types[t_idx].lifetime_secs,
-                });
-                self.active_by_point[pt_idx] = Some(active_idx);
-                self.active_counts_by_type[t_idx] += 1;
+            if self.spawn_at_point(world, pt_idx, t_idx, rand_deg, now_ms) {
+                let pt = &self.points[pt_idx];
                 *group_counts.entry(pt.group_key).or_insert(0) += 1;
                 *container_counts.entry(pt.container_key).or_insert(0) += 1;
                 spawned += 1;
@@ -821,7 +814,65 @@ impl CeLootSpawner {
         spawned
     }
 
-    fn apply_quant_range(
+    fn spawn_at_point(
+        &mut self,
+        world: &mut WorldReplicationRuntime,
+        pt_idx: usize,
+        t_idx: usize,
+        rand_deg: f32,
+        now_ms: u64,
+    ) -> bool {
+        let pt = &self.points[pt_idx];
+        let yaw = pt.building_yaw_rad + rand_deg.to_radians();
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let spec = NetworkObjectSpec {
+            kind: EntityKind::Item,
+            shape: self.types[t_idx].name.clone(),
+            position: pt.world_pos,
+            orientation: [cos_y, 0.0, -sin_y, 0.0, 1.0, 0.0, sin_y, 0.0, cos_y],
+            scale: 1.0,
+            parent_net_id: None,
+            local: false,
+            initial_flags: 0,
+        };
+        if let Ok(net_id) = world.spawn_world_object(spec, now_ms) {
+            if pt.sheltered {
+                world.shelter_loot(net_id);
+            }
+            Self::apply_quant_range(
+                world,
+                net_id,
+                self.types[t_idx].quantmin,
+                self.types[t_idx].quantmax,
+                &mut self.rng_state,
+                now_ms,
+            );
+            let active_idx = self.active_items.len();
+            self.active_items.push(ActiveSpawnedLoot {
+                net_id,
+                type_idx: t_idx,
+                point_idx: Some(pt_idx),
+                spawned_at_ms: now_ms,
+                lifetime_secs: self.types[t_idx].lifetime_secs,
+            });
+            self.active_by_point[pt_idx] = Some(active_idx);
+            self.active_counts_by_type[t_idx] += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_ids(&self) -> impl DoubleEndedIterator<Item = NetId> + '_ {
+        self.active_items.iter().map(|item| item.net_id)
+    }
+
+    /// All objects actually deleted by the last pass, including cargo and attachments.
+    pub fn removed_ids(&self) -> &[NetId] {
+        &self.removed
+    }
+
+    pub fn apply_quant_range(
         world: &mut WorldReplicationRuntime,
         net_id: NetId,
         qmin: i32,
@@ -856,27 +907,63 @@ impl CeLootSpawner {
         safe_radius_m: f32,
         now_ms: u64,
     ) -> (usize, usize) {
+        self.restock_with_avoidance(
+            world,
+            player_positions,
+            safe_radius_m,
+            safe_radius_m,
+            now_ms,
+        )
+    }
+
+    pub fn restock_with_avoidance(
+        &mut self,
+        world: &mut WorldReplicationRuntime,
+        player_positions: &[[f32; 3]],
+        safe_radius_m: f32,
+        cleanup_radius_m: f32,
+        now_ms: u64,
+    ) -> (usize, usize) {
+        self.removed.clear();
+        let on_ground = |id, world: &WorldReplicationRuntime| {
+            world
+                .registry()
+                .get(id)
+                .is_some_and(|obj| obj.is_active() && obj.parent_net_id.is_none())
+        };
+        for blocked in &mut self.blocked_points {
+            if blocked.is_some_and(|id| !on_ground(id, world)) {
+                *blocked = None;
+            }
+        }
         let mut expired = 0usize;
         let mut i = 0usize;
         while i < self.active_items.len() {
             let item = &self.active_items[i];
-            let still_on_ground = world
-                .registry()
-                .get(item.net_id)
-                .is_some_and(|obj| obj.is_active() && obj.parent_net_id.is_none());
-            let past_lifetime =
-                still_on_ground && now_ms.saturating_sub(item.spawned_at_ms) >= item.lifetime_secs * 1000;
+            let still_on_ground = on_ground(item.net_id, world);
+            let past_lifetime = still_on_ground
+                && now_ms.saturating_sub(item.spawned_at_ms) >= item.lifetime_secs * 1000
+                && world.registry().get(item.net_id).is_some_and(|obj| {
+                    !player_positions.iter().any(|p| {
+                        let dx = p[0] - obj.position[0];
+                        let dz = p[2] - obj.position[2];
+                        dx * dx + dz * dz < cleanup_radius_m * cleanup_radius_m
+                    })
+                });
             if !still_on_ground || past_lifetime {
                 if past_lifetime {
-                    let _ = world.despawn_world_object(item.net_id);
+                    world.despawn_loot_tree(item.net_id, &mut self.removed);
                     expired += 1;
                 }
-                self.active_by_point[item.point_idx] = None;
+                if let Some(idx) = item.point_idx {
+                    self.active_by_point[idx] = None;
+                }
                 self.active_counts_by_type[item.type_idx] =
                     self.active_counts_by_type[item.type_idx].saturating_sub(1);
                 self.active_items.swap_remove(i);
-                if i < self.active_items.len() {
-                    let moved_pt = self.active_items[i].point_idx;
+                if i < self.active_items.len()
+                    && let Some(moved_pt) = self.active_items[i].point_idx
+                {
                     self.active_by_point[moved_pt] = Some(i);
                 }
             } else {
@@ -891,7 +978,10 @@ impl CeLootSpawner {
         let mut group_counts: HashMap<usize, usize> = HashMap::new();
         let mut container_counts: HashMap<usize, usize> = HashMap::new();
         for item in &self.active_items {
-            let pt = &self.points[item.point_idx];
+            let Some(index) = item.point_idx else {
+                continue;
+            };
+            let pt = &self.points[index];
             *group_counts.entry(pt.group_key).or_insert(0) += 1;
             *container_counts.entry(pt.container_key).or_insert(0) += 1;
         }
@@ -906,10 +996,17 @@ impl CeLootSpawner {
             0.0
         };
 
-        for t_idx in 0..type_len {
-            if self.active_items.len() >= self.max_total_items {
+        let start_type = self.restock_cursor;
+        let mut types_restocked = 0;
+        for step in 0..type_len {
+            if self.active_items.len() >= self.max_total_items
+                || restocked >= self.restock_limit
+                || types_restocked >= self.restock_type_limit
+            {
                 break;
             }
+            let t_idx = (start_type + step) % type_len;
+            self.restock_cursor = (t_idx + 1) % type_len;
             if self.active_counts_by_type[t_idx] >= self.types[t_idx].min {
                 continue;
             }
@@ -926,13 +1023,14 @@ impl CeLootSpawner {
             let probe_limit = n_pts.min(512);
             let stride = n_pts.div_ceil(probe_limit).max(1);
             for step in 0..probe_limit {
-                if self.active_counts_by_type[t_idx] >= target
+                if restocked >= self.restock_limit
+                    || self.active_counts_by_type[t_idx] >= target
                     || self.active_items.len() >= self.max_total_items
                 {
                     break;
                 }
                 let pt_idx = (start_pt + step * stride) % n_pts;
-                if self.active_by_point[pt_idx].is_some() || self.blocked_points[pt_idx] {
+                if self.active_by_point[pt_idx].is_some() || self.blocked_points[pt_idx].is_some() {
                     continue;
                 }
                 let rand_deg = (Self::step_rng(&mut self.rng_state) % 360) as f32;
@@ -961,37 +1059,8 @@ impl CeLootSpawner {
                 if !Self::item_matches_point(&self.types[t_idx], pt) {
                     continue;
                 }
-                let yaw = pt.building_yaw_rad + rand_deg.to_radians();
-                let (sin_y, cos_y) = yaw.sin_cos();
-                let spec = NetworkObjectSpec {
-                    kind: EntityKind::Item,
-                    shape: self.types[t_idx].name.clone(),
-                    position: pt.world_pos,
-                    orientation: [cos_y, 0.0, -sin_y, 0.0, 1.0, 0.0, sin_y, 0.0, cos_y],
-                    scale: 1.0,
-                    parent_net_id: None,
-                    local: false,
-                    initial_flags: 0,
-                };
-                if let Ok(net_id) = world.spawn_world_object(spec, now_ms) {
-                    Self::apply_quant_range(
-                        world,
-                        net_id,
-                        self.types[t_idx].quantmin,
-                        self.types[t_idx].quantmax,
-                        &mut self.rng_state,
-                        now_ms,
-                    );
-                    let active_idx = self.active_items.len();
-                    self.active_items.push(ActiveSpawnedLoot {
-                        net_id,
-                        type_idx: t_idx,
-                        point_idx: pt_idx,
-                        spawned_at_ms: now_ms,
-                        lifetime_secs: self.types[t_idx].lifetime_secs,
-                    });
-                    self.active_by_point[pt_idx] = Some(active_idx);
-                    self.active_counts_by_type[t_idx] += 1;
+                if self.spawn_at_point(world, pt_idx, t_idx, rand_deg, now_ms) {
+                    let pt = &self.points[pt_idx];
                     *group_counts.entry(pt.group_key).or_insert(0) += 1;
                     *container_counts.entry(pt.container_key).or_insert(0) += 1;
                     seen_groups.insert(pt.group_key);
@@ -1000,6 +1069,7 @@ impl CeLootSpawner {
                 }
             }
             if restocked_this_type {
+                types_restocked += 1;
                 self.last_restock_ms[t_idx] = Some(now_ms);
             }
         }

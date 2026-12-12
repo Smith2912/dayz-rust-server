@@ -6,6 +6,7 @@ use crate::admin_lists::{
 use crate::cli_compat::{
     CliError, DedicatedCliArgs, MAX_MAX_PLAYERS, MIN_MAX_PLAYERS, validate_cli_path,
 };
+use crate::mission_economy::MissionEconomy;
 use crate::economy_core::{CeFileType, EconomyCoreConfig, EconomyCoreXmlError};
 use crate::events_xml::{EventsConfig, EventsXmlError};
 use crate::messages_xml::{MessagesConfig, MessagesXmlError};
@@ -468,6 +469,7 @@ pub struct DedicatedServerConfig {
     anti_cheat: AntiCheatConfig,
     ops: OpsConfig,
     economy_core: EconomyCoreConfig,
+    mission_economy: MissionEconomy,
     spawnable_types: SpawnableTypesConfig,
     vpp_permissions: VppPermissionsConfig,
 }
@@ -605,6 +607,7 @@ impl DedicatedServerConfig {
             anti_cheat,
             ops,
             economy_core: EconomyCoreConfig::default(),
+            mission_economy: MissionEconomy::default(),
             spawnable_types: SpawnableTypesConfig::default(),
             vpp_permissions: VppPermissionsConfig::default(),
         })
@@ -818,19 +821,41 @@ impl DedicatedServerConfig {
             EventsConfig::default()
         };
 
+        let economy_core_path = mission_dir.join("cfgeconomycore.xml");
+        let economy_core = if economy_core_path.is_file() {
+            EconomyCoreConfig::from_file(&economy_core_path)?
+        } else {
+            EconomyCoreConfig::default()
+        };
+
+        let enabled = server_cfg
+            .root
+            .values
+            .get("enableCfgGameplayFile")
+            .map(|v| parse_cfg_bool("enableCfgGameplayFile", v))
+            .transpose()?
+            .unwrap_or(false);
+        let mission_economy = MissionEconomy::load(&mission_dir, &economy_core, enabled)?;
         let mut zombie_territories = TerritoriesConfig::default();
         let mut wildlife_territories = Vec::new();
         let env_dir = mission_dir.join("env");
-        if env_dir.is_dir() {
+        if env_dir.is_dir() || !mission_economy.territory_files.is_empty() {
             let mut entries = Vec::new();
-            for item in fs::read_dir(&env_dir).map_err(|e| io_err(&env_dir, e))? {
-                let entry = item.map_err(|e| io_err(&env_dir, e))?;
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && name.ends_with("_territories.xml")
-                    && path.is_file()
-                {
-                    entries.push((name.to_owned(), path));
+            if !mission_economy.territory_files.is_empty() {
+                for rel in &mission_economy.territory_files {
+                    let name = rel.file_name().unwrap().to_string_lossy().into_owned();
+                    entries.push((name, mission_dir.join(rel)));
+                }
+            } else {
+                for item in fs::read_dir(&env_dir).map_err(|e| io_err(&env_dir, e))? {
+                    let entry = item.map_err(|e| io_err(&env_dir, e))?;
+                    let path = entry.path();
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && name.ends_with("_territories.xml")
+                        && path.is_file()
+                    {
+                        entries.push((name.to_owned(), path));
+                    }
                 }
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -886,19 +911,11 @@ impl DedicatedServerConfig {
         let access_control =
             AccessControlLists::from_files(Some(ban_list_path.clone()), Some(whitelist_path.clone()))?;
 
-        let economy_core_path = mission_dir.join("cfgeconomycore.xml");
-        let economy_core = if economy_core_path.is_file() {
-            EconomyCoreConfig::from_file(&economy_core_path)?
-        } else {
-            EconomyCoreConfig::default()
-        };
-
         let mut events_config = events_config;
         for rel_overlay in economy_core.files_of_type(CeFileType::Events) {
             let overlay_path = mission_dir.join(&rel_overlay);
             let overlay_text = read_bounded_utf8(&overlay_path, MAX_EVENTS_XML_BYTES)?;
-            let overlay_events = EventsConfig::parse_and_validate(&overlay_text)?;
-            events_config.merge_overrides(&overlay_events);
+            events_config.merge_partial_xml(&overlay_text)?;
         }
 
         let spawnable_path = mission_dir.join("cfgspawnabletypes.xml");
@@ -911,11 +928,9 @@ impl DedicatedServerConfig {
         for rel_overlay in economy_core.files_of_type(CeFileType::SpawnableTypes) {
             let overlay_path = mission_dir.join(&rel_overlay);
             let overlay_text = read_bounded_utf8(&overlay_path, MAX_TYPES_XML_BYTES)?;
-            let overlay_spawnable = SpawnableTypesConfig::parse_str(&overlay_text)?;
-            spawnable_types.merge_overrides(&overlay_spawnable);
+            spawnable_types.merge_partial_xml(&overlay_text)?;
         }
 
-        let server_cfg_parsed = ServerDzConfig::parse(&cfg_text)?;
         let mut types_db = TypesDatabase::parse_and_validate(&types_xml_text)?;
         for rel_overlay in economy_core.files_of_type(CeFileType::Types) {
             let overlay_path = mission_dir.join(&rel_overlay);
@@ -923,6 +938,7 @@ impl DedicatedServerConfig {
             let partial_entries = TypesDatabase::parse_overlay(&overlay_text)?;
             types_db.merge_partial_overrides(&partial_entries);
         }
+        types_db.expand_user_lists(&mission_economy);
         types_db
             .validate()
             .map_err(BetaConfigError::TypesXmlValidation)?;
@@ -947,7 +963,7 @@ impl DedicatedServerConfig {
         let vpp_permissions = VppPermissionsConfig::discover_and_load(&vpp_candidates)?;
 
         let cfg = Self::from_sources_with_weather(
-            server_cfg_parsed,
+            server_cfg,
             cli,
             mpmissions_dir,
             types_db,
@@ -969,6 +985,7 @@ impl DedicatedServerConfig {
             Some(whitelist_path),
         )?;
         let mut cfg = cfg.with_economy_and_vpp(economy_core, vpp_permissions)?;
+        cfg.mission_economy = mission_economy;
         cfg.spawnable_types = spawnable_types;
         Ok(cfg)
     }
@@ -1163,6 +1180,10 @@ impl DedicatedServerConfig {
 
     pub fn economy_core(&self) -> &EconomyCoreConfig {
         &self.economy_core
+    }
+
+    pub fn mission_economy(&self) -> &MissionEconomy {
+        &self.mission_economy
     }
 
     pub fn spawnable_types(&self) -> &SpawnableTypesConfig {
@@ -1386,7 +1407,7 @@ fn parse_cfg_f32(field: &'static str, v: &CfgValue) -> Result<f32, BetaConfigErr
     Ok(val)
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, BetaConfigError> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, BetaConfigError> {
     let file = File::open(path).map_err(|e| io_err(path, e))?;
     let mut buf = Vec::new();
     let mut limited = file.take((max_bytes as u64).saturating_add(1));

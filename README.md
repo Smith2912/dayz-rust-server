@@ -76,7 +76,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 2 | Auth, PBO Signatures, Query & Anti-Cheat | ✅ Functional (LAN/Direct) | Steam auth, PBO SigVer, `A2S`, BERCon, and server-side AC work; public Steam Master & BattlEye open |
 | 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
 | 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
-| 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Core Live | Startup CE loot (~19k objects) & weather sync live; multi-hour CE soak, heli crashes & gas zones open |
+| 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
 | 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
 | 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
@@ -126,9 +126,11 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ✅ **DONE** — Startup CE loot placement from retail `mapgrouppos`/`mapgroupproto` + `types.xml` (`~19,382` world objects) with `cfgspawnabletypes` attachment/cargo slots and infected loot
 - ✅ **DONE** — CE restock/cleanup/safe-radius logic and dynamic event scheduler
 - ✅ **DONE** — Weather and server time synchronization (`Weather*` messages, `cfgweather.xml`)
-- 🟡 **PARTIAL / PLAYTEST** — Long-uptime (multi-hour) live CE restock/despawn lifecycle verification and `quantmin`/`quantmax`/item condition/wetness fidelity
-- ⏳ **TODO** — Full dynamic world events live verification: helicopter crashes (`deloot="1"`), convoys, trains, police cars, and static/dynamic contaminated gas zones / artillery strikes (`cfgEffectArea.json`, `cfgundergroundtriggers.json`)
-- ⏳ **TODO** — Remaining vanilla configs (`cfglimitsdefinition*.xml`, `cfgenvironment.xml`, `cfgeventspawns.xml`, `db/globals.xml`, `cfggameplay.json`) and full partial-XML `cfgeconomycore.xml` mod merges
+- ✅ **DONE** — Load vanilla limits and user lists, environment territories, event positions and groups, global variables and gameplay data. Merge partial types, events, spawnable types and globals in `cfgeconomycore.xml` order.
+- ✅ **DONE** — Apply quantity ranges for tracked classes, spawn damage, outdoor rain and drying. Persist item wetness. Clean up expired loot and nested cargo while preserving claimed items.
+- ✅ **DONE** — Schedule helicopter crashes with `deloot="1"` loot, convoys, trains and police cars. Apply static contamination, timed artillery warnings, gas exposure, underground shelter and safe login positions.
+- ✅ **TESTED** — Eight simulated hours at 19,382 items with 58,551 expirations and 58,551 replacements. See [Central Economy tests and LAN playtest](docs/CENTRAL_ECONOMY.md).
+- 🟡 **RETAIL PLAYTEST** — Verify multi-hour turnover with connected players, item quantity and condition display, wetness, event placement and audiovisual effects. Wetness currently runs server-side. Retail effect and timing parity remain unverified.
 
 ### 6. Player Movement, Inventory, Actions & Survival/Medical
 - ✅ **DONE** — Authoritative on-foot movement validation, 1 ms tick loop, terrain height tracking, and single-batch fall damage
@@ -189,7 +191,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 1. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
 2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
-3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and dynamic world events (heli crashes, gas zones).
+3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and verify loot turnover and dynamic events during an extended retail session.
 4. **Enforce VM & Modding Parity:** Expand `.c` compilation/runtime and `@CF`/`@VPPAdminTools` loopback coverage.
 5. **Multi-Map & Linux Support:** Parameterize terrain bounds for Livonia/Sakhalin/custom maps and port platform layers to Linux.
 

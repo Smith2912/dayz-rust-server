@@ -11,6 +11,7 @@ pub mod cli_compat;
 pub mod economy_core;
 pub mod events_xml;
 pub mod messages_xml;
+pub mod mission_economy;
 pub mod profile;
 mod reader;
 pub mod server_cfg;

@@ -684,6 +684,7 @@ pub(super) fn spawn_ce_world_objects(
 ) -> (usize, Option<CeLootSpawner>) {
     let res = spawn_ce_world_objects_with_restore(
         types_db,
+        None,
         terrain,
         world,
         world_store,
@@ -702,6 +703,7 @@ pub(super) fn spawn_ce_world_objects(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_ce_world_objects_with_restore(
     types_db: &TypesDatabase,
+    cfg: Option<&DedicatedServerConfig>,
     terrain: Option<&TerrainHeightfield>,
     world: &mut WorldReplicationRuntime,
     mut world_store: Option<&mut AsyncWorldObjectStore>,
@@ -879,6 +881,13 @@ pub(super) fn spawn_ce_world_objects_with_restore(
             for (idx, item) in plan.items.iter().enumerate() {
                 if let Ok(net_id) = world.spawn_world_object(item.to_object_spec(), now_ms) {
                     count += 1;
+                    if let Some(pct) = item.quantity_pct
+                        && let Some(q) = world.item_quantity(net_id)
+                    {
+                        let qty = q.quantity_min
+                            + (q.quantity_max - q.quantity_min) * (f32::from(pct) / 100.0);
+                        let _ = world.set_item_quantity(net_id, qty, now_ms);
+                    }
                     if idx < 48
                         && let Some(store) = world_store.as_deref_mut()
                         && let Some(obj) = world.registry().get(net_id)
@@ -902,10 +911,12 @@ pub(super) fn spawn_ce_world_objects_with_restore(
         }
     }
 
-    if live_mode && restored_vehicle_count == 0 {
-        let mission_dir = mapgrouppos_path.and_then(|p| p.parent());
+    if live_mode
+        && restored_vehicle_count == 0
+        && let Some(cfg) = cfg
+    {
         let veh_count = spawn_vanilla_vehicles_from_events(
-            mission_dir,
+            cfg,
             terrain,
             world,
             world_store.as_deref_mut(),
@@ -966,78 +977,38 @@ pub(super) fn spawn_ce_world_objects_with_restore(
 }
 
 pub(super) fn spawn_vanilla_vehicles_from_events(
-    mission_dir: Option<&Path>,
+    cfg: &DedicatedServerConfig,
     terrain: Option<&TerrainHeightfield>,
     world: &mut WorldReplicationRuntime,
     mut world_store: Option<&mut AsyncWorldObjectStore>,
     now_ms: u64,
 ) -> usize {
     let mut candidates: Vec<(String, [f32; 3], f32)> = Vec::new();
-    if let Some(mdir) = mission_dir {
-        let events_path = mdir.join("db").join("events.xml");
-        let spawns_path = mdir.join("cfgeventspawns.xml");
-        if let (Ok(events_xml), Ok(spawns_xml)) = (
-            std::fs::read_to_string(&events_path),
-            std::fs::read_to_string(&spawns_path),
-        ) {
-            let mut event_children: HashMap<String, Vec<String>> = HashMap::new();
-            let mut cur_event: Option<String> = None;
-            for line in events_xml.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("<event ")
-                    && let Some(name) = extract_xml_attr(rest, "name")
-                    && (name.starts_with("Vehicle") || name.contains("Boat"))
-                {
-                    cur_event = Some(name.to_owned());
-                } else if t.starts_with("</event>") {
-                    cur_event = None;
-                } else if let Some(ref ev_name) = cur_event
-                    && t.starts_with("<child ")
-                    && let Some(child_type) = extract_xml_attr(t, "type")
-                {
-                    event_children
-                        .entry(ev_name.clone())
-                        .or_default()
-                        .push(child_type.to_owned());
-                }
+    for ev in cfg.events_config().active_events() {
+        if !(ev.name.starts_with("Vehicle") || ev.name.contains("Boat")) || ev.children.is_empty() {
+            continue;
+        }
+        let Some(sites) = cfg.mission_economy().sites.get(&ev.name) else {
+            continue;
+        };
+        let mut taken = 0;
+        for site in sites {
+            if taken >= 2 || candidates.len() >= 16 {
+                break;
             }
-
-            let mut cur_spawn_ev: Option<String> = None;
-            let mut per_event_count: HashMap<String, usize> = HashMap::new();
-            for line in spawns_xml.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("<event ")
-                    && let Some(name) = extract_xml_attr(rest, "name")
-                    && event_children.contains_key(name)
-                {
-                    cur_spawn_ev = Some(name.to_owned());
-                } else if t.starts_with("</event>") {
-                    cur_spawn_ev = None;
-                } else if let Some(ref ev_name) = cur_spawn_ev
-                    && t.starts_with("<pos ")
-                    && let (Some(xs), Some(zs)) =
-                        (extract_xml_attr(t, "x"), extract_xml_attr(t, "z"))
-                    && let (Ok(x), Ok(z)) = (xs.parse::<f32>(), zs.parse::<f32>())
-                {
-                    let yaw_deg = extract_xml_attr(t, "a")
-                        .and_then(|s| s.parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let taken = per_event_count.entry(ev_name.clone()).or_insert(0);
-                    if *taken >= 2 || candidates.len() >= 16 {
-                        continue;
-                    }
-                    let children = &event_children[ev_name];
-                    if children.is_empty() {
-                        continue;
-                    }
-                    let cls = children[*taken % children.len()].clone();
-                    if candidates.iter().any(|(_, p, _)| (p[0] - x).hypot(p[2] - z) < 25.0) {
-                        continue;
-                    }
-                    candidates.push((cls, [x, 0.0, z], yaw_deg.to_radians()));
-                    *taken += 1;
-                }
+            if candidates
+                .iter()
+                .any(|(_, p, _)| (p[0] - site.x).hypot(p[2] - site.z) < 25.0)
+            {
+                continue;
             }
+            let cls = ev.children[taken % ev.children.len()].type_name.clone();
+            candidates.push((
+                cls,
+                [site.x, site.y.unwrap_or_default(), site.z],
+                site.angle_deg.to_radians(),
+            ));
+            taken += 1;
         }
     }
 
@@ -1086,14 +1057,6 @@ pub(super) fn spawn_vanilla_vehicles_from_events(
         }
     }
     spawned
-}
-
-#[inline]
-fn extract_xml_attr<'a>(fragment: &'a str, attr: &str) -> Option<&'a str> {
-    let key = format!("{attr}=\"");
-    let start = fragment.find(&key)? + key.len();
-    let end = fragment[start..].find('"')?;
-    Some(&fragment[start..start + end])
 }
 
 #[inline]

@@ -476,6 +476,22 @@ impl TypesDatabase {
         counts
     }
 
+    pub(crate) fn expand_user_lists(&mut self, mission: &crate::mission_economy::MissionEconomy) {
+        for item in &mut self.entries {
+            for (names, groups) in [
+                (&mut item.usages, &mission.usage_groups),
+                (&mut item.values, &mission.value_groups),
+            ] {
+                if names.iter().any(|n| groups.contains_key(n)) {
+                    *names = names
+                        .drain(..)
+                        .flat_map(|n| groups.get(&n).cloned().unwrap_or_else(|| vec![n]))
+                        .collect();
+                }
+            }
+        }
+    }
+
     /// Validate Central Economy invariants across all parsed `<type>` entries.
     pub fn validate(&self) -> Result<(), Vec<TypesValidationError>> {
         let mut errors = Vec::new();
@@ -673,7 +689,7 @@ fn parse_partial_type_entry_stream<'a>(
                         cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
                             validate_entities(raw)?;
                             match attr {
-                                "name" => raw_attr_name = Some(raw),
+                                "name" | "user" => raw_attr_name = Some(raw),
                                 "count_in_cargo" => flag_attrs[0] = Some(raw),
                                 "count_in_hoarder" => flag_attrs[1] = Some(raw),
                                 "count_in_map" => flag_attrs[2] = Some(raw),

@@ -6,7 +6,6 @@ use dayz_world::traversal::Feature;
 
 #[derive(Default, Debug)]
 pub(super) struct FieldState {
-    pub(super) wetness: HashMap<u64, f32>,
     pub(super) blood: HashMap<u64, BloodType>,
     pub(super) contaminated: HashSet<u64>,
     buried: HashMap<u64, u64>,
@@ -25,7 +24,6 @@ impl FieldState {
             || self.plots.contains_key(&oid)
     }
     pub(super) fn remove(&mut self, oid: u64) {
-        self.wetness.remove(&oid);
         self.blood.remove(&oid);
         self.contaminated.remove(&oid);
         self.buried.remove(&oid);
@@ -651,8 +649,13 @@ impl Stage4Coordinator {
                     }
                     self.set_volume(server, sid, n, q.quantity - 100., now)?;
                 }
-                let wet = self.field.wetness.entry(oid).or_default();
-                *wet = if id == 149 { wet.min(0.25) } else { 1.0 };
+                let nid = held.as_ref()?.0;
+                let wet = if id == 149 {
+                    self.world_runtime.item_wetness(nid).min(0.25)
+                } else {
+                    1.0
+                };
+                self.world_runtime.set_item_wetness(nid, wet);
             }
             139 if dig => {
                 let nid = other.as_ref()?.0;

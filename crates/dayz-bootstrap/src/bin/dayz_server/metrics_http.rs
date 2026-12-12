@@ -27,6 +27,11 @@ pub(super) struct LiveMetricsSnapshot {
     pub remote_players_replicated: u64,
     pub creatures_spawned: u64,
     pub world_objects_persisted: u64,
+    pub ce_active_loot: u64,
+    pub ce_expired_total: u64,
+    pub ce_restocked_total: u64,
+    pub ce_active_events: u64,
+    pub ce_events_expired_total: u64,
     pub verify_signatures: u32,
     pub pbo_verifications_passed: u64,
     pub pbo_verifications_rejected: u64,
@@ -280,6 +285,11 @@ fn handle_connection(
                      # TYPE dayz_tick_p95_us gauge\ndayz_tick_p95_us {}\n\
                      # TYPE dayz_creatures_spawned gauge\ndayz_creatures_spawned {}\n\
                      # TYPE dayz_world_objects_persisted gauge\ndayz_world_objects_persisted {}\n\
+                     # TYPE dayz_ce_active_loot gauge\ndayz_ce_active_loot {}\n\
+                     # TYPE dayz_ce_expired_total counter\ndayz_ce_expired_total {}\n\
+                     # TYPE dayz_ce_restocked_total counter\ndayz_ce_restocked_total {}\n\
+                     # TYPE dayz_ce_active_events gauge\ndayz_ce_active_events {}\n\
+                     # TYPE dayz_ce_events_expired_total counter\ndayz_ce_events_expired_total {}\n\
                      # TYPE dayz_rcon_commands_total counter\ndayz_rcon_commands_total {}\n\
                      # TYPE dayz_anticheat_violations_total counter\ndayz_anticheat_violations_total {}\n",
                     s.players_online,
@@ -287,6 +297,11 @@ fn handle_connection(
                     s.p95_tick_us,
                     s.creatures_spawned,
                     s.world_objects_persisted,
+                    s.ce_active_loot,
+                    s.ce_expired_total,
+                    s.ce_restocked_total,
+                    s.ce_active_events,
+                    s.ce_events_expired_total,
                     s.rcon_commands_handled,
                     s.anticheat_violations,
                 )

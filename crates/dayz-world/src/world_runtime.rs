@@ -490,6 +490,8 @@ pub struct WorldReplicationRuntime {
     building_doors: HashMap<NetId, Vec<BuildingDoorState>>,
     item_locations: HashMap<NetId, CreateLocation>,
     item_quantities: HashMap<NetId, ItemQuantityState>,
+    item_wetness: HashMap<NetId, f32>,
+    sheltered_loot: HashSet<NetId>,
     dirty_entities: Vec<NetId>,
     dirty_queued: HashSet<NetId>,
     dirty_transform: HashSet<NetId>,
@@ -523,6 +525,8 @@ impl WorldReplicationRuntime {
             building_doors: HashMap::new(),
             item_locations: HashMap::new(),
             item_quantities: HashMap::new(),
+            item_wetness: HashMap::new(),
+            sheltered_loot: HashSet::new(),
             dirty_entities: Vec::new(),
             dirty_queued: HashSet::new(),
             dirty_transform: HashSet::new(),
@@ -874,6 +878,7 @@ impl WorldReplicationRuntime {
             self.building_doors.remove(&child_net_id);
             self.item_locations.remove(&child_net_id);
             self.item_quantities.remove(&child_net_id);
+            self.item_wetness.remove(&child_net_id);
             self.dirty_transform.remove(&child_net_id);
             self.dirty_health.remove(&child_net_id);
             let _ = self.registry.delete_by_net_id(self.server_state, child_net_id);
@@ -890,6 +895,66 @@ impl WorldReplicationRuntime {
         let pkt = ReplicationMessage::DeleteObject(DeleteObjectMsg { id: object_id })
             .encode_framed()?;
         Ok(Some((net_id, pkt)))
+    }
+
+    /// Remove the current contents of a discarded CE object before deleting its root.
+    /// Items already transferred to another parent are outside this tree.
+    pub fn despawn_loot_tree(&mut self, root: NetId, removed: &mut Vec<NetId>) {
+        let children = self.collect_children_bfs(root, self.registry.active_count());
+        for id in children.into_iter().rev().chain([root]) {
+            if let Ok(Some(_)) = self.despawn_world_object(id) {
+                removed.push(id);
+            }
+        }
+    }
+
+    pub fn item_wetness(&self, id: NetId) -> f32 {
+        self.item_wetness.get(&id).copied().unwrap_or_default()
+    }
+
+    pub fn set_item_wetness(&mut self, id: NetId, value: f32) {
+        if value.is_finite() && self.registry.get(id).is_some_and(|o| o.is_active()) {
+            self.item_wetness.insert(id, value.clamp(0.0, 1.0));
+        }
+    }
+
+    pub(crate) fn shelter_loot(&mut self, id: NetId) {
+        self.sheltered_loot.insert(id);
+    }
+
+    /// Rain wets exposed objects. Sheltered objects dry at the survival simulation rate.
+    pub fn weather_ground_items(&mut self, rain: f32, elapsed_secs: f32) {
+        self.weather_ground_items_with_updates(rain, elapsed_secs, |_, _| {});
+    }
+
+    /// Report changed values during the weather pass so storage can update only affected items.
+    pub fn weather_ground_items_with_updates(
+        &mut self,
+        rain: f32,
+        elapsed_secs: f32,
+        mut changed: impl FnMut(NetId, f32),
+    ) {
+        if !rain.is_finite() || !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+            return;
+        }
+        let rain = rain.clamp(0.0, 1.0);
+        for (id, wet) in &mut self.item_wetness {
+            if let Some(obj) = self.registry.get(*id)
+                && obj.is_active()
+                && obj.parent_net_id.is_none()
+            {
+                let rate = if rain > 0.0 && !self.sheltered_loot.contains(id) {
+                    rain * 0.025
+                } else {
+                    -0.004
+                };
+                let next = (*wet + rate * elapsed_secs).clamp(0.0, 1.0);
+                if next != *wet {
+                    *wet = next;
+                    changed(*id, next);
+                }
+            }
+        }
     }
 
     /// Despawn a non-player world entity (creature, vehicle, item), removing it from `SpatialGrid`
@@ -909,6 +974,8 @@ impl WorldReplicationRuntime {
         self.building_doors.remove(&net_id);
         self.item_locations.remove(&net_id);
         self.item_quantities.remove(&net_id);
+        self.item_wetness.remove(&net_id);
+        self.sheltered_loot.remove(&net_id);
         self.dirty_transform.remove(&net_id);
         self.dirty_health.remove(&net_id);
         self.registry.delete_by_net_id(self.server_state, net_id)?;
@@ -1164,9 +1231,14 @@ impl WorldReplicationRuntime {
                 .map(|p| p.net_id)
         };
         self.registry.set_parent(item_net_id, new_parent, now_ms)?;
+        self.sheltered_loot.remove(&item_net_id);
         self.registry
             .update_transform(item_net_id, target_pos, None, now_ms)?;
         self.grid.upsert(item_net_id, target_pos)?;
+        if new_parent.is_none() {
+            // Player-created inventory items may have no prior ground weather state.
+            self.item_wetness.entry(item_net_id).or_default();
+        }
         self.item_locations.insert(item_net_id, new_location);
         self.mark_dirty(item_net_id);
 
@@ -1477,6 +1549,12 @@ fn process_single_client(
                 input_ts,
             )?;
             reliable_packets.push(pkt);
+            // Health dirtied before a peer entered the bubble would otherwise be lost.
+            if obj.kind == EntityKind::Item && (obj.global_health_level != 0 || obj.is_destroyed) {
+                let mut health = Vec::new();
+                encode_health_update_into(obj, None, &mut health)?;
+                reliable_packets.push(health);
+            }
             if obj.kind == EntityKind::DayZCreature {
                 let lod_pkt = ReplicationMessage::UpdateDayZCreature(
                     UpdateDayZCreatureMsg::health_and_lod_update(
@@ -1930,6 +2008,51 @@ mod tests {
         assert!(
             step2[0].unreliable_packets.is_empty(),
             "DayZCreature must not emit UpdatePositionVehicle(37)"
+        );
+    }
+
+    #[test]
+    fn damaged_loot_replicates_health_after_entering_a_new_bubble() {
+        let mut rt = setup_runtime();
+        let id = rt
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    shape: "Apple".into(),
+                    position: [2000.0, 10.0, 1000.0],
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        rt.set_entity_health(id, 2, false, 0).unwrap();
+        rt.tick_replication(1.0, true).unwrap();
+        assert_eq!(rt.pending_dirty_count(), 0);
+        rt.update_entity_transform(id, [1001.0, 10.0, 1000.0], None, 1100)
+            .unwrap();
+        let mut messages = Vec::new();
+        for step in 0..8 {
+            let batch = rt
+                .tick_replication(1.1 + f64::from(step) * 0.05, step == 0)
+                .unwrap();
+            messages.extend(
+                batch[0]
+                    .reliable_packets
+                    .iter()
+                    .map(|p| decode_framed(p).unwrap()),
+            );
+        }
+        let oid = rt.registry().get(id).unwrap().object_id;
+        let create = messages
+            .iter()
+            .position(|msg| {
+                matches!(msg,
+            ReplicationMessage::CreateEntityAi(m) if m.vehicle.object_id == oid)
+            })
+            .unwrap();
+        assert!(
+            matches!(&messages[create + 1], ReplicationMessage::UpdateInventoryItem(m)
+            if m.vehicle.global_health_level == Some(2) && m.vehicle.object_id == oid)
         );
     }
 

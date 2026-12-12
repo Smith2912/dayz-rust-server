@@ -29,4 +29,4 @@ Run the [Windows LAN server](../README.md#quick-start-windows-lan--direct-connec
 
 Water planes, ladder access and barriers use classified WRP objects and model bounds. Unclassified features can be missed. Bounds do not describe exact shorelines, ladder rungs or rotated fence geometry. Vaulting is inferred from movement across a low obstacle. Throw launch speed and elevation, crop and trap timers, disease doses and clothing coefficients are server estimates.
 
-Carried items with donor type, contaminated water or garment wetness use version 2 of the optional `INV3` section in `players.bin`. The reader also accepts version 1. Back up profiles before downgrading to a build that only reads version 1. Plots, trap timers and buried stash associations currently live in server memory.
+The optional `INV3` section of `players.bin` uses version 1 for dry inventories, version 2 for wetness and version 3 when donor type or contamination must be saved. The reader also accepts early Section 6 saves that used version 2 for medical data. Back up profiles before downgrading. Plots, trap timers and buried stash associations currently live in server memory.
