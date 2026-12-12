@@ -213,20 +213,6 @@ const CE_RESTOCK_INTERVAL_MS: u64 = 60_000;
 const CF_FRAMEWORK_RPC_ID: i32 = 10_042;
 const CF_NETWORKED_VARS_RPC_ID: i32 = 435_022;
 const VPP_FRAMEWORK_RPC_ID: i32 = 10_420;
-const VANILLA_BUILTIN_INIT_C: &str = r#"
-class CustomMission : MissionServer {
-    override void OnInit() {
-        GetGame().GetWorld().SetDate(2026, 10, 25, 9, 0);
-    }
-    override void StartingEquipSetup(PlayerBase player, bool clothesChosen) {
-        player.GetInventory().CreateInInventory("BandageDressing");
-    }
-    override void OnClientReady(PlayerIdentity identity, PlayerBase player) {
-    }
-    override void OnClientDisconnected(PlayerIdentity identity, PlayerBase player) {
-    }
-}
-"#;
 const SYNTHETIC_BASE_DPNID: u32 = 0x4000_0001;
 const SILENT_OPUS_DTX_FRAME: [u8; 3] = [0xF8, 0xFF, 0xFE];
 
@@ -882,8 +868,10 @@ impl Stage4Coordinator {
             mods_loaded: Vec::new(),
             client_mods_meta: Vec::new(),
             mod_cfg_patches_addons: Vec::new(),
-            enforce_program: CompiledScriptProgram::compile_mission_init(VANILLA_BUILTIN_INIT_C)
-                .expect("builtin init.c compiles"),
+            enforce_program: CompiledScriptProgram::compile_mission_init(
+                mod_loader::VANILLA_BUILTIN_INIT_C,
+            )
+            .expect("builtin init.c compiles"),
             enforce_vm: EnforceVmRuntime::new(DEFAULT_VM_MAX_STEPS),
             enforce_ctx: VmExecContext::default(),
             has_enforce_on_update: false,

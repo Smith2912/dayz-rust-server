@@ -1303,7 +1303,12 @@ fn write_atomic_vanilla_with_backups(
         if fs::hard_link(path, &bak1).is_err() {
             let bak_tmp = temp_path_for(&bak1);
             let copy_res = fs::copy(path, &bak_tmp)
-                .and_then(|_| File::open(&bak_tmp).and_then(|f| f.sync_all()))
+                .and_then(|_| {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&bak_tmp)
+                        .and_then(|f| f.sync_all())
+                })
                 .and_then(|()| fs::rename(&bak_tmp, &bak1));
             if let Err(e) = copy_res {
                 let _ = fs::remove_file(&bak_tmp);

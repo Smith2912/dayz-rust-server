@@ -672,14 +672,18 @@ pub fn extract_mod_scripts(
 pub const VANILLA_BUILTIN_INIT_C: &str = r#"
 class CustomMission : MissionServer {
     override void OnInit() {
+        super.OnInit();
         GetGame().GetWorld().SetDate(2026, 10, 25, 9, 0);
     }
     override void StartingEquipSetup(PlayerBase player, bool clothesChosen) {
+        super.StartingEquipSetup(player, clothesChosen);
         player.GetInventory().CreateInInventory("BandageDressing");
     }
     override void OnClientReady(PlayerIdentity identity, PlayerBase player) {
+        super.OnClientReady(identity, player);
     }
     override void OnClientDisconnected(PlayerIdentity identity, PlayerBase player) {
+        super.OnClientDisconnected(identity, player);
     }
 }
 "#;
@@ -1895,5 +1899,254 @@ Mission CreateCustomMission(string path) {
                 "tick@900",
             ]
         );
+    }
+
+    #[test]
+    fn builtin_init_c_chains_super_into_pbo_modded_mission_server_without_disk_init() {
+        use crate::synthetic_pbo::TEST_KEYPAIR_DAYZ;
+        use dayz_config::cli_compat::DedicatedCliArgs;
+        use dayz_enforce::script_vm::{DEFAULT_VM_MAX_STEPS, ModRpcDecision};
+
+        let root = unique_temp_dir("builtin_init_super_chain");
+        let persistence_dir = root.join("storage_1");
+        let mission_dir = root.join("mpmissions/dayzOffline.chernarusplus");
+        for d in [
+            root.join("dta"),
+            root.join("keys"),
+            root.join("@CF/addons"),
+            root.join("@CF/keys"),
+            persistence_dir.clone(),
+            mission_dir.clone(),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(root.join("dayz.gproj"), b"GameProject {}").unwrap();
+
+        let bin_pbo = SyntheticPboBuilder::new()
+            .with_prefix("bin")
+            .add_file("config.cpp", b"class CfgPatches { class DZ_Data {}; };")
+            .build();
+        let bin_sig = bin_pbo.sign_bisign(&TEST_KEYPAIR_DAYZ, "dayz", 3);
+        fs::write(root.join("dta/bin.pbo"), &bin_pbo.pbo_bytes).unwrap();
+        fs::write(
+            root.join("dta/bin.pbo.dayz.bisign"),
+            &bin_sig.bisign_bytes,
+        )
+        .unwrap();
+        fs::write(root.join("keys/dayz.bikey"), &bin_sig.bikey_bytes).unwrap();
+
+        // Mirror `multiclient_stage12_pbo_enforce_vm_add_rpc_and_call_queue` verbatim,
+        // without creating any `mpmissions/.../init.c` on disk.
+        let cf_pbo = SyntheticPboBuilder::new()
+            .with_prefix("JM\\CF\\Scripts")
+            .add_file("config.cpp", b"class CfgPatches { class JM_CF_Scripts {}; };")
+            .add_file("3_Game\\cf_tag.h", b"#define CF_STAGE12_TAG \"STAGE12_OK\"\n")
+            .add_file(
+                "5_Mission\\cf_stage12.c",
+                br#"
+#include "JM/CF/Scripts/3_Game/cf_tag.h"
+modded class MissionServer {
+    int m_TimerHits = 0;
+    override void OnInit() {
+        super.OnInit();
+        GetRPCManager().AddRPC("Stage12Mod", "EchoNote", this);
+        GetGame().GetCallQueue().CallLater(this.OnPulse, 100, false);
+        Print(CF_STAGE12_TAG);
+    }
+    void OnPulse() {
+        m_TimerHits++;
+        Print("STAGE12_PULSE_OK");
+    }
+    void EchoNote(CallType type, ParamsReadContext ctx, PlayerIdentity sender, Object target) {
+        Param1<string> msg;
+        if (ctx.Read(msg)) {
+            PrintFormat("STAGE12_RPC:%1", msg.param1);
+        }
+    }
+}
+"#,
+            )
+            .build();
+        let cf_sig = cf_pbo.sign_bisign(&TEST_KEYPAIR_CF, "cf_test", 3);
+        fs::write(root.join("@CF/meta.cpp"), "publishedid = 1559212036;\n").unwrap();
+        fs::write(root.join("@CF/addons/scripts.pbo"), &cf_pbo.pbo_bytes).unwrap();
+        fs::write(
+            root.join("@CF/addons/scripts.pbo.cf_test.bisign"),
+            &cf_sig.bisign_bytes,
+        )
+        .unwrap();
+        fs::write(root.join("@CF/keys/cf_test.bikey"), &cf_sig.bikey_bytes).unwrap();
+
+        fs::write(
+            mission_dir.join("cfgplayerspawnpoints.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<playerspawnpoints>
+  <fresh>
+    <spawn_params>
+      <min_dist_infected>30.0</min_dist_infected>
+      <max_dist_infected>70.0</max_dist_infected>
+      <min_dist_player>25.0</min_dist_player>
+      <max_dist_player>70.0</max_dist_player>
+      <min_dist_static>0.5</min_dist_static>
+      <max_dist_static>2.0</max_dist_static>
+    </spawn_params>
+    <generator_params>
+      <grid_density>4</grid_density>
+      <grid_width>40.0</grid_width>
+      <grid_height>40.0</grid_height>
+      <min_dist_static>0.5</min_dist_static>
+      <max_dist_static>2.0</max_dist_static>
+      <min_steepness>-45.0</min_steepness>
+      <max_steepness>45.0</max_steepness>
+    </generator_params>
+    <group_params>
+      <enablegroups>true</enablegroups>
+      <groups_as_regular>false</groups_as_regular>
+      <lifetime>360.0</lifetime>
+      <counter>-1</counter>
+    </group_params>
+    <generator_posbubbles>
+      <group name="Coast">
+        <pos x="13400.0" y="6.5" z="6200.0" />
+      </group>
+    </generator_posbubbles>
+  </fresh>
+</playerspawnpoints>"#,
+        )
+        .unwrap();
+        fs::write(
+            mission_dir.join("types.xml"),
+            r#"<types><type name="Apple"><nominal>4</nominal><lifetime>1800</lifetime><restock>0</restock><min>2</min><quantmin>-1</quantmin><quantmax>-1</quantmax><cost>100</cost><flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/></type></types>"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("serverDZ.cfg"),
+            "hostname=\"Stage12 Builtin Init\"; maxPlayers=8; verifySignatures=2; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+        )
+        .unwrap();
+
+        let cfg = DedicatedServerConfig::load_from_server_root(
+            &root,
+            DedicatedCliArgs {
+                config_path: Some(root.join("serverDZ.cfg")),
+                persistence_dir: Some(persistence_dir),
+                mods: vec!["@CF".to_owned()],
+                verify_signatures: Some(2),
+                no_file_patching: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let scan = scan_server_mods(&root, 2, cfg.mods(), cfg.server_mods());
+        let bundle = assemble_mod_script_bundle(
+            &cfg,
+            Some(&root),
+            &scan.loaded_mods,
+            &ScriptExtractLimits::default(),
+        );
+        assert!(
+            !bundle.has_disk_init_c,
+            "test must exercise VANILLA_BUILTIN_INIT_C fallback without disk init.c"
+        );
+        let (prog, used_disk_init) = compile_mod_script_bundle(&bundle);
+        assert!(!used_disk_init);
+
+        let mut vm = EnforceVmRuntime::new(DEFAULT_VM_MAX_STEPS);
+        let mut ctx = VmExecContext::default();
+        let mut router = build_mod_rpc_router(&cfg);
+        let executed = initialize_mod_vm(
+            &prog,
+            &mut vm,
+            &mut ctx,
+            &mut router,
+            "mpmissions\\dayzOffline.chernarusplus",
+        );
+        assert!(executed >= 1);
+        assert!(
+            ctx.print_log.iter().any(|l| l == "STAGE12_OK"),
+            "CustomMission::OnInit must chain super.OnInit() into modded MissionServer; log={:?}",
+            ctx.print_log
+        );
+        assert_eq!(ctx.world_date.year, 2026);
+        assert_eq!(ctx.world_date.month, 10);
+        assert_eq!(ctx.world_date.day, 25);
+        assert_eq!(ctx.world_date.hour, 9);
+        assert_eq!(ctx.world_date.minute, 0);
+        assert_eq!(vm.pending_call_queue_len(), 1);
+
+        let params = vec![ModParamValue::Str("hello-vm".into())];
+        let decision = router.dispatch("76561198000001000", "Stage12Mod", "EchoNote", &params);
+        assert_eq!(
+            decision,
+            ModRpcDecision::AllowedCfScript {
+                mod_name: "Stage12Mod".to_owned(),
+                func_name: "EchoNote".to_owned(),
+            }
+        );
+        let rpc_layers = dispatch_allowed_cf_rpc_to_vm(
+            &prog,
+            &mut vm,
+            &mut ctx,
+            "Stage12Mod",
+            "EchoNote",
+            "76561198000001000",
+            &params,
+        );
+        assert_eq!(rpc_layers, 1);
+        assert!(
+            ctx.print_log.iter().any(|l| l == "STAGE12_RPC:hello-vm"),
+            "print_log={:?}",
+            ctx.print_log
+        );
+
+        let tick_hits = tick_mod_vm(&prog, &mut vm, &mut ctx, 150, false);
+        assert_eq!(tick_hits, 1);
+        assert!(
+            ctx.print_log.iter().any(|l| l == "STAGE12_PULSE_OK"),
+            "print_log={:?}",
+            ctx.print_log
+        );
+
+        // Standalone VANILLA_BUILTIN_INIT_C with zero mods must also execute all super.* hooks cleanly.
+        let standalone_prog = CompiledScriptProgram::compile_mission_init(VANILLA_BUILTIN_INIT_C)
+            .expect("standalone builtin init.c compiles");
+        let mut standalone_vm = EnforceVmRuntime::new(DEFAULT_VM_MAX_STEPS);
+        let mut standalone_ctx = VmExecContext::default();
+        let mut standalone_router = ModRpcRouter::new(Vec::<String>::new());
+        let standalone_init = initialize_mod_vm(
+            &standalone_prog,
+            &mut standalone_vm,
+            &mut standalone_ctx,
+            &mut standalone_router,
+            "mpmissions\\dayzOffline.chernarusplus",
+        );
+        assert_eq!(standalone_init, 1);
+        assert_eq!(standalone_ctx.world_date.year, 2026);
+        assert_eq!(standalone_ctx.world_date.month, 10);
+        assert_eq!(standalone_ctx.world_date.day, 25);
+        assert_eq!(standalone_ctx.world_date.hour, 9);
+        assert_eq!(standalone_ctx.world_date.minute, 0);
+
+        standalone_ctx.player_uid = "76561198000009999".to_owned();
+        standalone_vm
+            .run_mission_hook(&standalone_prog, "StartingEquipSetup", &mut standalone_ctx)
+            .expect("StartingEquipSetup succeeds");
+        assert!(
+            standalone_ctx
+                .starting_inventory
+                .iter()
+                .any(|item| item == "BandageDressing"),
+            "starting_inventory={:?}",
+            standalone_ctx.starting_inventory
+        );
+        standalone_vm
+            .run_mission_hook(&standalone_prog, "OnClientReady", &mut standalone_ctx)
+            .expect("OnClientReady succeeds");
+        standalone_vm
+            .run_mission_hook(&standalone_prog, "OnClientDisconnected", &mut standalone_ctx)
+            .expect("OnClientDisconnected succeeds");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
