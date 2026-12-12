@@ -21,7 +21,7 @@ use super::{
         build_hud_and_stamina_sync_packets_with_medical, build_scheduler_from_config,
         build_server_time_msg, build_vitals_sync_packets, build_weather_init_msg,
         attach_spawnable_children_for_object, collect_zombie_territory_zones, compute_fall_damage,
-        encode_static_door_dr02_payload, environment_from_dedicated_config,
+        encode_static_door_dr03_payload, environment_from_dedicated_config,
         equip_vehicle_from_spawnable_types, hit_zone_from_combat,
         infected_classname_for_zone, input_window_steps, rewrite_creature_create_packets,
         seed_creatures_into_world, seed_wildlife_into_world, spawn_ce_world_objects_with_restore,
@@ -613,6 +613,8 @@ pub(super) struct Stage4Coordinator {
     pub creature_settle_until_ms: HashMap<u64, u64>,
     pub static_building_doors: StaticBuildingDoorIndex,
     pub static_building_colliders: StaticBuildingColliderIndex,
+    synced_doors: HashMap<SessionId, HashSet<u64>>,
+    next_door_sync_ms: u64,
     pub static_door_states: HashMap<u64, Vec<bool>>,
     pub closed_door_positions: HashMap<(u64, usize), [f32; 3]>,
     pub open_door_positions: HashMap<(u64, usize), [f32; 3]>,
@@ -937,6 +939,8 @@ impl Stage4Coordinator {
             static_building_doors: StaticBuildingDoorIndex::empty(),
             static_building_colliders: StaticBuildingColliderIndex::empty(),
             static_door_states: HashMap::new(),
+            synced_doors: HashMap::new(),
+            next_door_sync_ms: 0,
             closed_door_positions: HashMap::new(),
             open_door_positions: HashMap::new(),
             navmesh_loaded: false,
@@ -1139,9 +1143,26 @@ impl Stage4Coordinator {
         let terrain = server_root
             .and_then(|root| load_world_from_roots(&world_spec.world_name, std::iter::once(root)).ok())
             .map(|loaded| loaded.heightfield);
+        let mission_rel = if cfg.mission_template().is_empty() {
+            "dayzOffline.chernarusplus"
+        } else {
+            cfg.mission_template()
+        };
+        let mapgrouppos_path = server_root
+            .map(|root| root.join("mpmissions").join(mission_rel).join("mapgrouppos.xml"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = cfg.mission_dir().join("mapgrouppos.xml");
+                p.is_file().then_some(p)
+            });
         let (static_building_doors, static_building_colliders) = server_root
             .and_then(|root| {
-                StaticBuildingDoorIndex::load_for_world_with_colliders(root, &world_spec.world_name)
+                let groups = mapgrouppos_path.as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|xml| dayz_world::parse_mapgrouppos_xml(&xml))
+                    .unwrap_or_default();
+                StaticBuildingDoorIndex::load_with_placements(root, &world_spec.world_name, groups)
+                    .inspect_err(|e| eprintln!("[world] static placement load failed: {e}"))
                     .ok()
             })
             .unwrap_or_else(|| {
@@ -1280,18 +1301,6 @@ impl Stage4Coordinator {
                 ..Default::default()
             },
         );
-        let mission_rel = if cfg.mission_template().is_empty() {
-            "dayzOffline.chernarusplus"
-        } else {
-            cfg.mission_template()
-        };
-        let mapgrouppos_path = server_root
-            .map(|root| root.join("mpmissions").join(mission_rel).join("mapgrouppos.xml"))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let p = cfg.mission_dir().join("mapgrouppos.xml");
-                p.is_file().then_some(p)
-            });
         let restore_res = spawn_ce_world_objects_with_restore(
             cfg.types_db(),
             Some(cfg),
@@ -1306,15 +1315,16 @@ impl Stage4Coordinator {
             0,
         );
         coord.ce_loot_spawner = restore_res.ce_spawner;
-        for (oid, doors) in restore_res.restored_static_doors {
-            coord.static_door_states.insert(oid, doors);
-        }
-        if !restore_res.restored_open_door_positions.is_empty() {
-            coord.open_door_positions = restore_res.restored_open_door_positions;
-            coord
-                .creature_ai
-                .set_open_doors(coord.open_door_positions.values().copied().collect());
-        }
+        let restored = super::door_storage::restore_doors(
+            &coord.static_building_doors,
+            &coord.static_building_colliders,
+            restore_res.restored_static_doors,
+            &restore_res.restored_door_positions,
+        );
+        coord.static_door_states = restored.states;
+        coord.open_door_positions = restored.open;
+        coord.closed_door_positions = restored.closed;
+        coord.refresh_door_navigation();
         coord.restore_persisted_gameplay_states(&restore_res.persisted_to_live);
         coord.spawnable_types = cfg.spawnable_types().clone();
         coord.mission_economy = cfg.mission_economy().clone();
@@ -2289,7 +2299,8 @@ impl Stage4Coordinator {
             self.dispatch_replication_batches(server, &mut batches, 9, false);
         }
         self.replication_batches_buf = batches;
-        self.sync_open_static_doors_for_session(server, session);
+        self.synced_doors.remove(&session);
+        self.sync_static_doors_for_session(server, session);
     }
 
     fn select_spawn_coords(&self, steam_id: u64) -> ([f32; 3], f32) {
@@ -3232,6 +3243,7 @@ impl Stage4Coordinator {
         self.recent_firearm_shots.remove(&session);
         self.session_creature_lod.retain(|&(s, _), _| s != session);
         self.session_creature_synced.retain(|&(s, _)| s != session);
+        self.synced_doors.remove(&session);
         self.stop_cooking(session);
         let Some(sess) = self.sessions.remove(&session) else {
             return;
@@ -8655,6 +8667,9 @@ impl Stage4Coordinator {
             return None;
         };
 
+        if self.static_building_colliders.segment_intersects_static(origin, hit_pos) {
+            return None;
+        }
         let seed = self.combat_events ^ attacker_oid ^ hit_oid;
         let target_id = hit_net_id.raw().min(u32::MAX as u64) as u32;
         let req = if let Some(profile) = ballistic {
@@ -8854,6 +8869,14 @@ impl Stage4Coordinator {
     ) {
         let now_ms = self.elapsed_ms();
         self.tick_throws(now_ms);
+        if now_ms >= self.next_door_sync_ms && !self.static_door_states.is_empty() {
+            self.next_door_sync_ms = now_ms + 500;
+            let ready: Vec<_> = self.sessions.values().filter(|s| s.client_state >= 9)
+                .map(|s| s.session).collect();
+            for sid in ready {
+                self.sync_static_doors_for_session(server, sid);
+            }
+        }
         let now_secs = (now_ms as f64) / 1000.0;
 
         // 1. Fail-closed PBO verification timeouts (zero allocation in common idle case).
@@ -10769,6 +10792,7 @@ impl Stage4Coordinator {
                             target_oid,
                             payload.target_parent_oid,
                             component_idx,
+                            None,
                             payload.cursor_hit_pos,
                             want_open,
                             entry,
@@ -11783,19 +11807,22 @@ impl Stage4Coordinator {
         }
     }
 
+    fn refresh_door_navigation(&mut self) {
+        super::door_storage::refresh_navigation(
+            &self.static_building_doors,
+            &mut self.creature_ai,
+            &self.open_door_positions,
+            &self.closed_door_positions,
+        );
+    }
+
     fn encode_static_door_update_packet(
+        index: &StaticBuildingDoorIndex,
         object_id: u64,
         model: &dayz_world::StaticBuildingModel,
         doors: &[bool],
     ) -> Option<Vec<u8>> {
-        let mut anim_phases = vec![0.0f32; model.anim_count.max(doors.len())];
-        for (d_idx, &is_open) in doors.iter().enumerate() {
-            if let Some(&anim_idx) = model.door_to_anim.get(d_idx)
-                && anim_idx < anim_phases.len()
-            {
-                anim_phases[anim_idx] = if is_open { 1.0 } else { 0.0 };
-            }
-        }
+        let anim_phases = index.animation_phases(object_id, doors)?;
         let locked = vec![false; model.door_count.max(doors.len())];
         ReplicationMessage::UpdateBuilding(UpdateBuildingMsg::static_door_animation_update(
             object_id,
@@ -11806,13 +11833,13 @@ impl Stage4Coordinator {
         .ok()
     }
 
-    fn sync_open_static_doors_for_session<
+    fn sync_static_doors_for_session<
         I: DatagramIo,
         N: ControlNotifier,
         A: MissAdmissionPolicy,
         C: ProcessedServices,
     >(
-        &self,
+        &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
     ) {
@@ -11832,24 +11859,26 @@ impl Stage4Coordinator {
             LIVE_BUBBLE_RADIUS
         };
         let max_dist_sq = radius * radius;
+        let synced = self.synced_doors.entry(session).or_default();
         for (&object_id, doors) in &self.static_door_states {
-            if !doors.iter().any(|&open| open) {
-                continue;
-            }
             let Some((inst, model)) = self.static_building_doors.get_building(object_id) else {
                 continue;
             };
             let dx = inst.position[0] - player_pos[0];
             let dz = inst.position[2] - player_pos[2];
-            if dx * dx + dz * dz <= max_dist_sq
-                && let Some(pkt) = Self::encode_static_door_update_packet(object_id, model, doors)
+            if dx * dx + dz * dz > max_dist_sq {
+                synced.remove(&object_id);
+            } else if !synced.contains(&object_id)
+                && let Some(pkt) = Self::encode_static_door_update_packet(
+                    &self.static_building_doors, object_id, model, doors,
+                )
+                && server.send_reliable_game_message(session, &pkt).is_ok()
             {
-                let _ = server.send_reliable_game_message(session, &pkt);
+                synced.insert(object_id);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn handle_static_door_action<
         I: DatagramIo,
@@ -11863,6 +11892,7 @@ impl Stage4Coordinator {
         target_oid: u64,
         target_parent_oid: Option<u64>,
         component_idx: i32,
+        direct_index: Option<usize>,
         cursor_hit_pos: Option<[f32; 3]>,
         want_open: Option<bool>,
         raw_entry: &[u8],
@@ -11879,7 +11909,11 @@ impl Stage4Coordinator {
             hit.iter().all(|c| c.is_finite()) && (hit[0].abs() > 1.0 || hit[2].abs() > 1.0)
         });
 
-        let resolved = if target_oid != 0
+        let resolved = if let Some(idx) = direct_index {
+            self.static_building_doors.get_building(target_oid)
+                .filter(|(_, m)| idx < m.door_count)
+                .map(|(inst, model)| ((inst, model, idx), "direct_index"))
+        } else if target_oid != 0
             && let Some(hit) = self
                 .static_building_doors
                 .resolve_door(target_oid, component_idx)
@@ -11890,6 +11924,14 @@ impl Stage4Coordinator {
             && let Some(hit) = self.static_building_doors.resolve_door(parent, component_idx)
         {
             Some((hit, "exact_parent"))
+        } else if self.static_building_doors.get_building(target_oid).is_some()
+            || target_parent_oid.is_some_and(|id| self.static_building_doors.get_building(id).is_some())
+        {
+            valid_hit.and_then(|p| {
+                self.static_building_doors.resolve_at_hit(target_oid, p)
+                    .or_else(|| self.static_building_doors.resolve_at_hit(target_parent_oid?, p))
+                    .map(|res| (res, "geometry_hit"))
+            })
         } else if let Some(hit) = valid_hit
             && let Some(res) = self
                 .static_building_doors
@@ -11917,6 +11959,15 @@ impl Stage4Coordinator {
             return false;
         };
         let resolved_oid = inst.object_id;
+        let anchor = self.static_building_doors.anchor(resolved_oid, door_idx);
+        if anchor.is_some() && !player_pos.is_some_and(|player| {
+            self.static_building_doors.door_points(resolved_oid, door_idx).iter().any(|p| {
+                (0..3).map(|i| (p[i] - player[i]).powi(2)).sum::<f32>() <= 36.0
+            })
+        })
+        {
+            return false;
+        }
         let model = model.clone();
         let bldg_pos = inst.position;
 
@@ -11963,51 +12014,58 @@ impl Stage4Coordinator {
                 hex_prefix(raw_entry, 48),
             );
         }
-        let doors = self
-            .static_door_states
-            .entry(resolved_oid)
-            .or_insert_with(|| vec![false; model.door_count]);
-        if doors.len() < model.door_count {
-            doors.resize(model.door_count, false);
-        }
+        let mut doors = self.static_door_states.get(&resolved_oid).cloned().unwrap_or_default();
+        doors.resize(model.door_count, false);
         doors[door_idx] = effective_open;
-        let door_pos = cursor_hit_pos.unwrap_or(bldg_pos);
-        if effective_open {
-            self.open_door_positions
-                .insert((resolved_oid, door_idx), door_pos);
-            self.closed_door_positions.remove(&(resolved_oid, door_idx));
-        } else {
-            self.open_door_positions.remove(&(resolved_oid, door_idx));
-            if let Some(hit_pos) = cursor_hit_pos {
-                self.closed_door_positions
-                    .insert((resolved_oid, door_idx), hit_pos);
+        let Some(pkt) = Self::encode_static_door_update_packet(
+            &self.static_building_doors, resolved_oid, &model, &doors,
+        ) else {
+            return false;
+        };
+        let key = (resolved_oid, door_idx);
+        // Preserve the doorway location even if the user clicks a swung-out leaf.
+        let door_pos = anchor
+            .or_else(|| self.open_door_positions.get(&key).copied())
+            .or_else(|| self.closed_door_positions.get(&key).copied())
+            .or(valid_hit.filter(|_| hit_in_reach));
+        let old_open = self.open_door_positions.remove(&key);
+        let old_closed = self.closed_door_positions.remove(&key);
+        if let Some(pos) = door_pos {
+            if effective_open {
+                self.open_door_positions.insert(key, pos);
+            } else {
+                self.closed_door_positions.insert(key, pos);
             }
         }
-        self.creature_ai
-            .set_open_doors(self.open_door_positions.values().copied().collect());
-        self.creature_ai
-            .set_closed_doors(self.closed_door_positions.values().copied().collect());
         if let Some(store) = self.world_store.as_mut() {
             let door_oid = (0xD002_0000_0000_0000u64 ^ resolved_oid).max(1);
-            let _ = store.upsert(PersistedWorldObject {
+            if let Err(err) = store.upsert(PersistedWorldObject {
                 object_id: door_oid,
                 kind: WorldObjectKind::DoorState,
                 classname: model.class_name.clone(),
                 position: bldg_pos,
                 yaw: 0.0,
                 health01: 1.0,
-                state_flags: u32::from(effective_open),
-                payload: encode_static_door_dr02_payload(
+                state_flags: u32::from(doors.iter().any(|v| *v)),
+                payload: encode_static_door_dr03_payload(
                     resolved_oid,
-                    doors,
+                    &doors,
                     &self.open_door_positions,
+                    &self.closed_door_positions,
                 ),
-            });
+            }) {
+                self.open_door_positions.remove(&key);
+                self.closed_door_positions.remove(&key);
+                if let Some(p) = old_open { self.open_door_positions.insert(key, p); }
+                if let Some(p) = old_closed { self.closed_door_positions.insert(key, p); }
+                eprintln!("[world] door update failed for {resolved_oid:#x}: {err:?}");
+                return false;
+            }
             self.world_store_dirty = true;
         }
-        let Some(pkt) = Self::encode_static_door_update_packet(resolved_oid, &model, doors) else {
-            return false;
-        };
+        self.static_door_states.insert(resolved_oid, doors);
+        self.static_building_colliders.set_door_open(resolved_oid, door_idx, effective_open);
+        self.refresh_door_navigation();
         let radius = if self.synthetic_props_enabled {
             DEFAULT_BUBBLE_RADIUS
         } else {
@@ -12015,20 +12073,15 @@ impl Stage4Coordinator {
         };
         let max_dist_sq = radius * radius;
         for sess in self.sessions.values() {
-            if sess.session == requesting_session {
-                let _ = server.send_reliable_game_message(sess.session, &pkt);
-                continue;
-            }
-            if sess.client_state >= 9 {
-                let spos = self
-                    .enforce_mission
-                    .player_sim(&sess.uid)
-                    .map_or(sess.spawn_pos, |sim| [sim.position.x, sim.position.y, sim.position.z]);
-                let dx = bldg_pos[0] - spos[0];
-                let dz = bldg_pos[2] - spos[2];
-                if dx * dx + dz * dz <= max_dist_sq {
-                    let _ = server.send_reliable_game_message(sess.session, &pkt);
-                }
+            let synced = self.synced_doors.entry(sess.session).or_default();
+            synced.remove(&resolved_oid);
+            let pos = self.enforce_mission.player_sim(&sess.uid)
+                .map_or(sess.spawn_pos, |sim| [sim.position.x, sim.position.y, sim.position.z]);
+            let d2 = (bldg_pos[0] - pos[0]).powi(2) + (bldg_pos[2] - pos[2]).powi(2);
+            if (sess.session == requesting_session || (sess.client_state >= 9 && d2 <= max_dist_sq))
+                && server.send_reliable_game_message(sess.session, &pkt).is_ok()
+            {
+                synced.insert(resolved_oid);
             }
         }
         self.door_events_broadcast += 1;
@@ -13887,6 +13940,14 @@ impl Stage4Coordinator {
                     }
                 }
                 ReplicationMessage::InteractBuilding(ib) => {
+                    if ib.door < 0 { continue; }
+                    if self.static_building_doors.get_building(ib.building).is_some() {
+                        self.handle_static_door_action(
+                            server, session, ib.building, None, -1, Some(ib.door as usize),
+                            None, None, &[], source, journal,
+                        );
+                        continue;
+                    }
                     let Some(sess) = self.sessions.get(&session) else {
                         continue;
                     };
