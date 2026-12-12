@@ -8990,6 +8990,20 @@ fn task7247_vec3_unit_roundtrip_and_door_well_actions() {
     send_udt(&mut coord, &mut input, 20, close_door);
     assert_eq!(coord.door_events_broadcast, 2);
 
+    // The captured well is at a different location from the door. Supply the
+    // map placement normally loaded from the WRP and walk into reach.
+    let [x, y, z] = d51.cursor_hit_pos.expect("line 51 well position");
+    coord.static_building_colliders.features.insert(
+        dayz_world::traversal::Feature::Pump,
+        dayz_world::StaticBuildingCollider {
+            building_oid: d51.target_oid.unwrap(),
+            min: [x - 0.3, y - 1.0, z - 0.3],
+            max: [x + 0.3, y + 0.5, z + 0.3],
+        },
+    );
+    let player = coord.sessions.get_mut(&peers[0].session).unwrap();
+    player.spawn_pos = [x + 1.0, y - 0.8, z];
+
     // Well drink (line51, ack=5) + continuous tick + wash head (line52, ack=6)
     send_udt(&mut coord, &mut input, 30, line51.to_vec());
     coord.started_at -= std::time::Duration::from_millis(500);

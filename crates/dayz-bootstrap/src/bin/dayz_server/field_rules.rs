@@ -1,4 +1,34 @@
-//! Timed horticulture and liquid rules shared by server actions and portable tests.
+//! Gameplay rules shared by the Windows server and portable tests.
+use dayz_enforce::{mission_server::ItemSlot, player_sim::InventoryItemState};
+
+pub(crate) fn is_gas_mask(lowercase_class: &str) -> bool {
+    ["gasmask", "gp5", "airbornemask", "respirator"]
+        .iter()
+        .any(|tag| lowercase_class.contains(tag))
+}
+
+// The live attachment takes precedence, including when it is ruined.
+// Only apply wear to the simulation inventory if it is the source of protection.
+pub(crate) fn protected_from_gas(
+    world_mask: Option<bool>,
+    inventory: &mut [InventoryItemState],
+    dt_secs: f32,
+) -> bool {
+    if let Some(protected) = world_mask {
+        return protected;
+    }
+    let Some(mask) = inventory.iter_mut().find(|item| {
+        item.slot == ItemSlot::Mask
+            && item.parent_slot_idx.is_none()
+            && item.health01 > 0.0
+            && is_gas_mask(&item.classname.to_ascii_lowercase())
+    }) else {
+        return false;
+    };
+    mask.health01 = (mask.health01 - 0.003 * dt_secs).max(0.0);
+    true
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Crop {
     pub(crate) seed: &'static str,
@@ -51,6 +81,26 @@ pub(crate) fn transfer(source: f32, destination: f32, capacity: f32) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gas_protection_uses_equipped_mask_and_respects_live_condition() {
+        let mut inventory = [InventoryItemState::basic(
+            ItemSlot::Mask,
+            "GasMask".into(),
+            1.0,
+            None,
+        )];
+        assert!(!protected_from_gas(Some(false), &mut inventory, 1.0));
+        assert!(protected_from_gas(Some(true), &mut inventory, 1.0));
+        assert_eq!(inventory[0].health01, 1.0);
+        assert!(protected_from_gas(None, &mut inventory, 1.0));
+        assert!((inventory[0].health01 - 0.997).abs() < 1e-6);
+        inventory[0].slot = ItemSlot::Body;
+        assert!(!protected_from_gas(None, &mut inventory, 1.0));
+        inventory[0].slot = ItemSlot::Mask;
+        inventory[0].health01 = 0.0;
+        assert!(!protected_from_gas(None, &mut inventory, 1.0));
+    }
+
     #[test]
     fn cultivation_needs_water_and_time() {
         assert!(Crop::plant("tomato").is_none());

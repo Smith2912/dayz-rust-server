@@ -8,6 +8,7 @@ use super::{
         parse_action_end_request_command_id, parse_gesture_params, parse_inventory_udt,
         parse_melee_target_params,
     },
+    field_rules::{is_gas_mask, protected_from_gas},
     journal::{
         EVENT_LIMIT, Event, Journal, client_disconnect_event, manager_failure_event,
         matched_control_event, record, segmented_data_event,
@@ -8004,33 +8005,29 @@ impl Stage4Coordinator {
                 let dz = sess.spawn_pos[2] - zp[2];
                 dx * dx + dz * dz <= r * r
             });
-            let mut has_world_mask = false;
+            let mut world_mask = None;
             let mut insulation = 0.0f32;
             let mut condition = 0.0;
             let mut wetness = 0.0;
             let mut worn = 0;
             if let Some(player) = sess.world_net_id {
                 for &cid in self.world_runtime.registry().children_of(player) {
-                    if !matches!(
-                        self.world_runtime.item_location(cid),
-                        Some(CreateLocation::Attachment { .. })
-                    ) {
+                    let Some(CreateLocation::Attachment { slot_id, .. }) =
+                        self.world_runtime.item_location(cid)
+                    else {
                         continue;
-                    }
+                    };
                     let Some(item) = self.world_runtime.registry().get(cid) else {
                         continue;
                     };
                     let low = item.shape.to_ascii_lowercase();
                     let hp = self.item_health.entry(cid).or_insert(100.0);
                     let previous_level = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
-                    if *hp > 0.0
-                        && (low.contains("gasmask")
-                            || low.contains("gp5")
-                            || low.contains("airbornemask")
-                            || low.contains("respirator"))
-                    {
-                        has_world_mask = true;
-                        if in_gas_zone {
+                    let gas_mask = is_gas_mask(&low);
+                    if gas_mask || *slot_id == hash37_lower("Mask") as i32 {
+                        let protects = gas_mask && *hp > 0.0;
+                        world_mask = Some(protects);
+                        if protects && in_gas_zone {
                             *hp = (*hp - 0.3 * dt_secs).max(0.0);
                         }
                     }
@@ -8113,7 +8110,10 @@ impl Stage4Coordinator {
                     let _ = resolve_hit_against_player(&mut sim.vitals, &mut no_armor, &drown_req);
                 }
             }
-            if !god_mode && in_gas_zone && !has_world_mask {
+            if !god_mode
+                && in_gas_zone
+                && !protected_from_gas(world_mask, &mut sim.inventory, dt_secs)
+            {
                 let mut no_armor = ArmorProfile::none();
                 let chem_req = HitDamageRequest::from_melee(
                     None,
