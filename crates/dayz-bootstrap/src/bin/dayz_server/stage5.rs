@@ -1079,29 +1079,31 @@ pub(super) fn collect_zombie_territory_zones(
 
 pub(super) fn infer_wildlife_kind(name: &str) -> CreatureKind {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("wolf") {
+    if lower.contains("wolf") || lower.contains("canislupus") {
         CreatureKind::Wolf
-    } else if lower.contains("bear") {
+    } else if lower.contains("bear") || lower.contains("ursus") {
         CreatureKind::Bear
-    } else if lower.contains("pig") {
+    } else if lower.contains("pig") || lower.contains("susdomesticus") {
         CreatureKind::Pig
-    } else if lower.contains("boar") {
+    } else if lower.contains("boar") || lower.contains("susscrofa") {
         CreatureKind::Boar
     } else if lower.contains("cow") || lower.contains("bull") || lower.contains("bostaurus") {
         CreatureKind::Cow
-    } else if lower.contains("goat") {
+    } else if lower.contains("goat") || lower.contains("caprahircus") {
         CreatureKind::Goat
-    } else if lower.contains("sheep") || lower.contains("ram") {
+    } else if lower.contains("sheep") || lower.contains("ovisaries") || lower.contains("ram") {
         CreatureKind::Sheep
-    } else if lower.contains("roedeer") {
+    } else if lower.contains("roedeer") || lower.contains("capreolus") {
         CreatureKind::RoeDeer
-    } else if lower.contains("reindeer") {
+    } else if lower.contains("reindeer") || lower.contains("rangifer") {
         CreatureKind::Reindeer
-    } else if lower.contains("fox") {
+    } else if lower.contains("fox") || lower.contains("vulpes") {
         CreatureKind::Fox
-    } else if lower.contains("hare") || lower.contains("rabbit") {
+    } else if lower.contains("hare") || lower.contains("lepus") || lower.contains("rabbit") {
         CreatureKind::Hare
-    } else if lower.contains("hen") || lower.contains("chicken") || lower.contains("rooster") {
+    } else if lower.contains("hen") || lower.contains("gallus")
+        || lower.contains("chicken") || lower.contains("rooster")
+    {
         CreatureKind::Hen
     } else {
         CreatureKind::Deer

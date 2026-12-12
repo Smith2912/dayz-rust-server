@@ -603,6 +603,8 @@ pub(super) struct Stage4Coordinator {
     pub creature_by_object_id: HashMap<u64, u64>,
     pub creature_by_net_id: HashMap<NetId, u64>,
     pub creature_bindings: HashMap<u64, (NetId, u64)>,
+    creature_motion_cmd: HashMap<u64, InfectedAnimCommand>,
+    animal_last_state: HashMap<u64, AnimalUpdateState>,
     pub creature_last_anim_state: HashMap<u64, (f32, u64)>,
     pub creature_last_mind_state: HashMap<u64, i32>,
     pub creature_last_transform_sync: HashMap<u64, ([f32; 3], f32, u64)>,
@@ -928,6 +930,8 @@ impl Stage4Coordinator {
             creature_by_object_id: HashMap::new(),
             creature_by_net_id: HashMap::new(),
             creature_bindings: HashMap::new(),
+            creature_motion_cmd: HashMap::new(),
+            animal_last_state: HashMap::new(),
             creature_last_anim_state: HashMap::new(),
             creature_last_mind_state: HashMap::new(),
             creature_last_transform_sync: HashMap::new(),
@@ -3559,6 +3563,13 @@ impl Stage4Coordinator {
         net_id: NetId,
         extra_session: Option<SessionId>,
     ) {
+        if let Some(cid) = self.creature_by_net_id.remove(&net_id) {
+            self.clear_creature_sync_state(cid, false);
+            self.creature_ai.despawn_agent(cid);
+            if let Some((_, oid)) = self.creature_bindings.remove(&cid) {
+                self.creature_by_object_id.remove(&oid);
+            }
+        }
         if self
             .world_runtime
             .registry()
@@ -4460,7 +4471,7 @@ impl Stage4Coordinator {
                 };
                 self.broadcast_vehicle_netsync(server, veh_net_id, 0, Some(session));
                 if started {
-                    self.creature_ai.alert_noise(vpos, 45.0, Some(now_ms));
+                    self.creature_ai.alert_noise(vpos, 45.0, None);
                     self.persist_vehicle_state(veh_net_id);
                     "vehicle_engine_started"
                 } else {
@@ -4570,7 +4581,7 @@ impl Stage4Coordinator {
                     ppos
                 };
                 self.broadcast_vehicle_netsync(server, veh_net_id, 0, Some(session));
-                self.creature_ai.alert_noise(vpos, 65.0, Some(now_ms));
+                self.creature_ai.alert_noise(vpos, 65.0, None);
                 "vehicle_horn"
             }
             ResolvedActionKind::VehiclePush { .. } => {
@@ -4863,7 +4874,7 @@ impl Stage4Coordinator {
                 netsync_events.push((veh_net_id, outcome.crash_severity));
             }
             if engine_on && (now_ms % 500) < dt_ms {
-                self.creature_ai.alert_noise(new_pos, 45.0, Some(now_ms));
+                self.creature_ai.alert_noise(new_pos, 45.0, None);
             }
         }
 
@@ -6665,7 +6676,48 @@ impl Stage4Coordinator {
         sent
     }
 
+    // One portion travels with the carcass. Claimed items leave the hierarchy
+    // and thus survive corpse expiry. Skinning releases any remaining cargo.
+    fn mark_creature_dead(&mut self, cid: u64, nid: NetId, now: u64) {
+        let Some(body) = self.world_runtime.registry().get(nid) else {
+            return;
+        };
+        if body.is_destroyed {
+            return;
+        }
+        let oid = body.object_id;
+        let Some(agent) = self.creature_ai.agent(cid).filter(|a| !a.alive) else {
+            return;
+        };
+        let (kind, position) = (agent.kind, agent.position);
+        let _ = self.world_runtime.update_entity_transform(nid, position, None, now);
+        let _ = self.world_runtime.mark_entity_destroyed(nid, now);
+        self.clear_creature_sync_state(cid, true);
+        if kind == CreatureKind::Infected {
+            return;
+        }
+        let slot = self.world_runtime.registry().children_of(nid).len();
+        if let Ok(item) = self.world_runtime.spawn_world_object(NetworkObjectSpec {
+            kind: EntityKind::Item,
+            shape: creature_drop_classname(kind).to_owned(),
+            position,
+            parent_net_id: Some(nid),
+            ..Default::default()
+        }, now) {
+            self.world_runtime.set_item_location(item, CreateLocation::Cargo {
+                parent_net_id: oid,
+                cargo_idx: 0,
+                row: (slot / 4) as u8,
+                col: (slot % 4) as u8,
+                flip: false,
+            });
+            self.force_replication_refresh = true;
+        }
+    }
+
     fn clear_creature_sync_state(&mut self, creature_id: u64, keep_dead_mind: bool) {
+        self.creature_motion_cmd.remove(&creature_id);
+        self.animal_last_state.remove(&creature_id);
         self.creature_last_anim_state.remove(&creature_id);
         if keep_dead_mind {
             self.creature_last_mind_state
@@ -6729,12 +6781,10 @@ impl Stage4Coordinator {
             .map(|a| a.id)
             .collect();
         for cid in far_ids {
-            self.clear_creature_sync_state(cid, false);
-            let _ = self.creature_ai.despawn_agent(cid);
-            if let Some((net_id, oid)) = self.creature_bindings.remove(&cid) {
-                self.creature_by_net_id.remove(&net_id);
-                self.creature_by_object_id.remove(&oid);
+            if let Some(&(net_id, _)) = self.creature_bindings.get(&cid) {
                 self.despawn_and_broadcast_delete(server, net_id, None);
+            } else {
+                self.creature_ai.despawn_agent(cid);
             }
         }
 
@@ -6855,6 +6905,7 @@ impl Stage4Coordinator {
         }
 
         self.ai_targets_buf.clear();
+        let mut visibility = Vec::with_capacity(self.sessions.len());
         let ai_now_ms = self.elapsed_ms();
         for sess in self.sessions.values() {
             if sess.client_state < 9 || ai_now_ms < sess.spawn_protected_until_ms {
@@ -6873,6 +6924,7 @@ impl Stage4Coordinator {
                     PlayerStance::Crouch | PlayerStance::CrouchRaised => 0.6,
                     PlayerStance::Prone | PlayerStance::ProneRaised => 0.3,
                 };
+                visibility.push((sess.dpnid.max(1) as u64, stance_scale));
                 self.ai_targets_buf.push(AiPlayerTarget {
                     player_id: sess.dpnid.max(1) as u64,
                     position: [sim.position.x, sim.position.y, sim.position.z],
@@ -6881,6 +6933,7 @@ impl Stage4Coordinator {
             }
         }
 
+        self.creature_ai.set_player_visibility(visibility);
         let outcome = self.creature_ai.tick_ai_parallel(
             dt_secs,
             &self.ai_targets_buf,
@@ -6911,18 +6964,7 @@ impl Stage4Coordinator {
             f32,
             bool,
         )> = Vec::new();
-        let mut animal_pos_updates: Vec<(
-            u64,
-            NetId,
-            u64,
-            CreatureKind,
-            f32,
-            f32,
-            u8,
-            Option<u8>,
-            [f32; 3],
-            f32,
-        )> = Vec::new();
+        let mut animal_pos_updates = Vec::new();
         let agent_ids_and_states: Vec<(
             u64,
             NetId,
@@ -6973,7 +7015,10 @@ impl Stage4Coordinator {
         for (cid, net_id, object_id, alive, kind, brain, atk_seq, pos, yaw, vel, agr_speed, turn_delta_deg) in
             agent_ids_and_states
         {
-            if !alive || !pos.iter().all(|v| v.is_finite()) || !yaw.is_finite() {
+            if (!alive && kind == CreatureKind::Infected)
+                || !pos.iter().all(|v| v.is_finite())
+                || !yaw.is_finite()
+            {
                 continue;
             }
             let prev_xform = self.creature_last_transform_sync.get(&cid).copied();
@@ -7025,28 +7070,36 @@ impl Stage4Coordinator {
                 || lod_override.is_some()
                 || any_session_needs_init
                 || (self.ai_ticks.wrapping_add(cid)) % cadence_ticks == 0;
+            let Some(agent) = self.creature_ai.agent(cid) else {
+                continue;
+            };
             if kind != CreatureKind::Infected {
-                let animal_active = agr_speed > 0.0
-                    || turn_delta_deg.abs() > 5.0
-                    || matches!(brain, AiBrainState::Chase | AiBrainState::Attack | AiBrainState::Flee);
-                if (animal_active || pose_changed || any_session_needs_init) && cadence_due {
+                let state = agent.animal_update_state(lod_override);
+                let transition = self.animal_last_state.get(&cid).is_none_or(|prev| {
+                    (prev.speed == 0.) != (state.speed == 0.)
+                        || (prev.turn_deg == 0.) != (state.turn_deg == 0.)
+                        || prev.alert_level != state.alert_level
+                        || prev.injury_level != state.injury_level
+                });
+                let moving = state.speed > 0.0 || state.turn_deg != 0.0;
+                if transition || (cadence_due && (pose_changed || any_session_needs_init || moving))
+                {
                     animal_pos_updates.push((
-                        cid,
-                        net_id,
-                        object_id,
-                        kind,
-                        agr_speed,
-                        turn_delta_deg,
-                        desired_lod,
-                        lod_override,
-                        pos,
-                        yaw,
+                        cid, net_id, object_id, kind, state, desired_lod, pos, yaw, transition,
                     ));
                 }
                 continue;
             }
             let (mind_state, idle_state) = infected_mind_and_idle_state(brain);
             let mut commands = Vec::new();
+            let motion = agent.infected_motion();
+            if let Some(cmd) = motion {
+                if self.creature_motion_cmd.insert(cid, cmd) != Some(cmd) {
+                    commands.push(cmd);
+                }
+            } else {
+                self.creature_motion_cmd.remove(&cid);
+            }
             if attack_started_set.contains(&cid) {
                 let is_heavy = atk_seq % 3 == 0;
                 let int_param = if is_heavy {
@@ -7074,7 +7127,7 @@ impl Stage4Coordinator {
                 });
             }
             let turning_in_place = turn_delta_deg.abs() > 5.0;
-            if agr_speed == 0.0
+            if motion.is_none() && agr_speed == 0.0
                 && turn_delta_deg.abs() > 45.0
                 && self.creature_ai.try_consume_turn_cmd_cooldown(cid, 0.75)
             {
@@ -7149,22 +7202,16 @@ impl Stage4Coordinator {
             net_id,
             object_id,
             kind,
-            agr_speed,
-            turn_delta_deg,
+            state,
             desired_lod,
-            lod_override,
             pos,
             yaw,
+            transition,
         ) in animal_pos_updates
         {
             let Ok(base_update_state) = encode_animal_update_state_with_transform(
                 kind.agr_kind(),
-                &AnimalUpdateState {
-                    lod_override,
-                    speed: agr_speed,
-                    turn_deg: turn_delta_deg,
-                    ..Default::default()
-                },
+                &state,
                 Some(pos),
                 Some(yaw),
             ) else {
@@ -7197,15 +7244,13 @@ impl Stage4Coordinator {
                             !self.session_creature_synced.contains(&(sess.session, creature_id));
                         let sess_lod_override =
                             (desired_lod != sess_prev_lod).then_some(desired_lod);
-                        let pkt_to_send = if sess_lod_override == lod_override {
+                        let pkt_to_send = if sess_lod_override == state.lod_override {
                             base_pkt.clone()
                         } else if let Ok(us) = encode_animal_update_state_with_transform(
                             kind.agr_kind(),
                             &AnimalUpdateState {
                                 lod_override: sess_lod_override,
-                                speed: agr_speed,
-                                turn_deg: turn_delta_deg,
-                                ..Default::default()
+                                ..state.clone()
                             },
                             Some(pos),
                             Some(yaw),
@@ -7223,7 +7268,7 @@ impl Stage4Coordinator {
                         } else {
                             continue;
                         };
-                        let dst = if sess_first_sync || sess_lod_override.is_some() {
+                        let dst = if transition || sess_first_sync || sess_lod_override.is_some() {
                             per_session_reliable_pkts.entry(sess.session).or_default()
                         } else {
                             per_session_unreliable_pkts.entry(sess.session).or_default()
@@ -7240,7 +7285,8 @@ impl Stage4Coordinator {
                     self.session_creature_synced.insert((sid, creature_id));
                 }
                 self.creature_last_anim_state
-                    .insert(creature_id, (agr_speed, now_ms));
+                    .insert(creature_id, (state.speed, now_ms));
+                self.animal_last_state.insert(creature_id, state);
                 self.creature_last_transform_sync
                     .insert(creature_id, (pos, yaw, now_ms));
                 self.creature_last_lod.insert(creature_id, desired_lod);
@@ -7295,7 +7341,10 @@ impl Stage4Coordinator {
                             !self.session_creature_synced.contains(&(sess.session, creature_id));
                         let sess_lod_override =
                             (desired_lod != sess_prev_lod).then_some(desired_lod);
-                        let needs_tailored = sess_lod_override != state.lod_override
+                        let initial_motion = self.creature_motion_cmd.get(&creature_id)
+                            .filter(|&&cmd| sess_first_sync && !state.commands.contains(&cmd));
+                        let needs_tailored = initial_motion.is_some()
+                            || sess_lod_override != state.lod_override
                             || (sess_first_sync
                                 && (state.variations_stance.is_none()
                                     || state.idle_state.is_none()
@@ -7305,6 +7354,9 @@ impl Stage4Coordinator {
                         } else {
                             let mut sess_state = state.clone();
                             sess_state.lod_override = sess_lod_override;
+                            if let Some(&cmd) = initial_motion {
+                                sess_state.commands.push(cmd);
+                            }
                             if sess_first_sync {
                                 sess_state.variations_stance = Some((creature_id % 4) as i32);
                                 sess_state.idle_state = Some(idle_state);
@@ -7420,7 +7472,6 @@ impl Stage4Coordinator {
         for ev in outcome.events {
             match ev {
                 CreatureAiEvent::Died { creature_id, .. } => {
-                    self.clear_creature_sync_state(creature_id, true);
                     if let Some(&(net_id, object_id)) = self.creature_bindings.get(&creature_id) {
                         let (kind_opt, pos_opt, yaw_opt) = self
                             .creature_ai
@@ -7457,7 +7508,7 @@ impl Stage4Coordinator {
                                 true,
                             );
                         }
-                        let _ = self.world_runtime.mark_entity_destroyed(net_id, now_ms);
+                        self.mark_creature_dead(creature_id, net_id, now_ms);
                         self.broadcast_creature_health_update(
                             server,
                             net_id,
@@ -7468,10 +7519,7 @@ impl Stage4Coordinator {
                     }
                 }
                 CreatureAiEvent::Despawned { creature_id } => {
-                    self.clear_creature_sync_state(creature_id, false);
-                    if let Some((net_id, object_id)) = self.creature_bindings.remove(&creature_id) {
-                        self.creature_by_net_id.remove(&net_id);
-                        self.creature_by_object_id.remove(&object_id);
+                    if let Some(&(net_id, _)) = self.creature_bindings.get(&creature_id) {
                         self.despawn_and_broadcast_delete(server, net_id, None);
                     }
                 }
@@ -8031,16 +8079,19 @@ impl Stage4Coordinator {
             return;
         };
         let low = cls.to_ascii_lowercase();
-        // Only supported damaging item classes belong in the blast scheduler.
-        if !matches!(
-            low.as_str(),
-            "m67grenade"
-                | "rgd5grenade"
-                | "plastic_explosive"
-                | "claymoremine"
-                | "improvisedexplosive"
-                | "landmine"
-        ) {
+        // Smoke shares the item timer but is handled before any damage processing.
+        let smoke = is_smoke_item(&low);
+        if !smoke
+            && !matches!(
+                low.as_str(),
+                "m67grenade"
+                    | "rgd5grenade"
+                    | "plastic_explosive"
+                    | "claymoremine"
+                    | "improvisedexplosive"
+                    | "landmine"
+            )
+        {
             return;
         }
         let fuse_ms = if low.contains("plastic") || low.contains("claymore") {
@@ -8048,7 +8099,7 @@ impl Stage4Coordinator {
         } else {
             4_000
         };
-        let blast_radius_m = 10.0;
+        let blast_radius_m = if smoke { 0.0 } else { 10.0 };
         self.armed_explosives.insert(
             oid,
             (
@@ -8129,6 +8180,13 @@ impl Stage4Coordinator {
                     root_pos
                 });
             if !live_pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if is_smoke_item(&item.shape.to_ascii_lowercase()) {
+                self.creature_ai.add_smoke(live_pos);
+                self.despawn_and_broadcast_delete(server, exp_net_id, None);
+                self.forget_ce_item(exp_net_id);
+                self.db_dirty = true;
                 continue;
             }
             let blast_eye = [live_pos[0], live_pos[1] + 0.35, live_pos[2]];
@@ -8260,8 +8318,7 @@ impl Stage4Coordinator {
                 );
                 self.combat_events += 1;
                 if pve.killed {
-                    self.clear_creature_sync_state(cid, true);
-                    let _ = self.world_runtime.mark_entity_destroyed(cnid, now_ms);
+                    self.mark_creature_dead(cid, cnid, now_ms);
                     self.kills_recorded += 1;
                     self.emit_entity_kill_event(server, coid, owner_oid, exp_oid, false);
                 } else {
@@ -8522,7 +8579,7 @@ impl Stage4Coordinator {
         self.combat_hits_validated += 1;
         let is_headshot = hit_zone == HitZone::Head;
         if let Some(&creature_id) = self.creature_by_net_id.get(&target_net_id) {
-            let agent = self.creature_ai.agent(creature_id)?.clone();
+            let agent = self.creature_ai.agent(creature_id).filter(|a| a.alive)?.clone();
             let mut health = agent.health;
             let pve = self.gameplay_rpc.resolve_pve_hit(
                 creature_id,
@@ -8531,14 +8588,15 @@ impl Stage4Coordinator {
                 &ArmorProfile::none(),
                 req,
             );
-            let _ = self.creature_ai.apply_damage_with_attacker(
+            let _ = self.creature_ai.apply_localized_damage(
                 creature_id,
                 pve.damage.health_damage_applied,
                 Some(attacker_id),
+                matches!(hit_zone, HitZone::LeftLeg | HitZone::RightLeg),
             );
             let hit_dir_deg = relative_hit_dir_deg(attacker_pos, agent.position, agent.yaw_radians);
             if pve.killed {
-                self.clear_creature_sync_state(creature_id, true);
+                self.mark_creature_dead(creature_id, target_net_id, now_ms);
                 if agent.kind == CreatureKind::Infected {
                     // `Locomotion.agf` `CMD_DEATH`: `int_param` = `ANIM_DEATH_DEFAULT(0)` or
                     // `ANIM_DEATH_IMPULSE(1)`, `float_param` = relative hit direction degrees (`-180..=180`).
@@ -8606,9 +8664,6 @@ impl Stage4Coordinator {
             }
             self.combat_events += 1;
             if pve.killed {
-                let _ = self
-                    .world_runtime
-                    .mark_entity_destroyed(target_net_id, now_ms);
                 self.kills_recorded += 1;
             } else {
                 let _ = self.world_runtime.set_entity_health(
@@ -8628,7 +8683,8 @@ impl Stage4Coordinator {
             if pve.killed {
                 self.emit_entity_kill_event(server, target_oid, attacker_oid, attacker_oid, is_headshot);
                 let drop_classname = creature_drop_classname(agent.kind);
-                if pve.loot_drop_eligible
+                if agent.kind == CreatureKind::Infected
+                    && pve.loot_drop_eligible
                     && let Ok(drop_net_id) = self.world_runtime.spawn_world_object(
                         NetworkObjectSpec {
                             kind: EntityKind::Item,
@@ -10463,6 +10519,9 @@ impl Stage4Coordinator {
                 deterministic_seed: self.combat_events ^ attacker_oid ^ target_oid,
             };
             if let Some((creature_id, agent)) = agent {
+                if !agent.alive {
+                    return;
+                }
                 let agent = agent.clone();
                 let mut stamina_handler = self.session_stamina.remove(&session).unwrap_or_default();
                 let mut health = agent.health;
@@ -10484,10 +10543,11 @@ impl Stage4Coordinator {
                 {
                     self.combat_hits_validated += 1;
                     self.combat_events += 1;
-                    let apply_out = self.creature_ai.apply_damage_with_attacker(
+                    let apply_out = self.creature_ai.apply_localized_damage(
                         creature_id,
                         dmg.health_damage_applied,
                         Some(u64::from(dpnid)),
+                        matches!(hit_zone, HitZone::LeftLeg | HitZone::RightLeg),
                     );
                     let hp_after = apply_out.map_or(dmg.remaining_health, |(_, rem)| rem);
                     eprintln!(
@@ -10497,7 +10557,7 @@ impl Stage4Coordinator {
                     let hit_dir_deg =
                         relative_hit_dir_deg(sess.spawn_pos, agent.position, agent.yaw_radians);
                     if dmg.killed {
-                        self.clear_creature_sync_state(creature_id, true);
+                        self.mark_creature_dead(creature_id, target_net_id, now_ms);
                         if agent.kind == CreatureKind::Infected {
                             let death_anim_type = match (attack_kind, finisher_type) {
                                 (MeleeAttackKind::Finisher, 3) => 3,
@@ -10533,9 +10593,6 @@ impl Stage4Coordinator {
                                 true,
                             );
                         }
-                        let _ = self
-                            .world_runtime
-                            .mark_entity_destroyed(target_net_id, now_ms);
                         self.kills_recorded += 1;
                         self.emit_entity_kill_event(
                             server,
@@ -10544,33 +10601,6 @@ impl Stage4Coordinator {
                             attacker_oid,
                             hit_zone == HitZone::Head,
                         );
-                        if agent.kind != dayz_world::CreatureKind::Infected {
-                            let drop_cls = creature_drop_classname(agent.kind);
-                            if let Ok(drop_nid) = self.world_runtime.spawn_world_object(
-                                NetworkObjectSpec {
-                                    kind: EntityKind::Item,
-                                    shape: drop_cls.to_owned(),
-                                    position: agent.position,
-                                    orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                                    scale: 1.0,
-                                    parent_net_id: None,
-                                    local: false,
-                                    initial_flags: 0,
-                                },
-                                now_ms,
-                            ) {
-                                self.gameplay_rpc.register_ground_item(GroundItemEntry {
-                                    object_net_id: drop_nid.raw(),
-                                    classname: drop_cls.to_owned(),
-                                    position: Vec3::new(
-                                        agent.position[0],
-                                        agent.position[1],
-                                        agent.position[2],
-                                    ),
-                                    health01: 1.0,
-                                });
-                            }
-                        }
                     } else {
                         if let Some(hit_react) =
                             self.creature_ai.take_pending_hit_react(creature_id)
@@ -11475,7 +11505,7 @@ impl Stage4Coordinator {
                             continue;
                         }
                         if (!self.anti_cheat_enabled && !self.validate_vehicle_move(player_oid, player_pos, mv))
-                            || self.field_item_blocked(mv.item_oid)
+                            || self.field_item_blocked(mv.item_oid, player_pos)
                             || (inv_payload.hand_event_id == Some(4)
                                 && (self.session_hands_item.get(&session) != Some(&mv.item_oid)
                                     || !matches!(mv.dst, WireInventoryLocation::Ground { .. })))
@@ -12732,9 +12762,12 @@ impl Stage4Coordinator {
         if item_obj.kind != EntityKind::Item {
             return Err("non-item entity in inventory move");
         }
-        let Some((src_root_nid, _, src_root_pos)) = self.root_entity_of(item_obj.net_id) else {
+        let Some((src_root_nid, src_kind, src_root_pos)) = self.root_entity_of(item_obj.net_id) else {
             return Err("item missing root");
         };
+        if src_kind == EntityKind::DayZCreature && !self.can_loot_creature(src_root_nid, player_pos) {
+            return Err("creature must be dead and within reach");
+        }
         let mut acquired_take = None;
         if src_root_nid != player_nid {
             if self.is_living_conscious_player_net(src_root_nid) {
@@ -12814,7 +12847,7 @@ impl Stage4Coordinator {
                 }
                 return Err("cyclic inventory nesting rejected");
             }
-            let Some((dst_root_nid, _, dst_root_pos)) = self.root_entity_of(dst_parent_obj.net_id)
+            let Some((dst_root_nid, dst_kind, dst_root_pos)) = self.root_entity_of(dst_parent_obj.net_id)
             else {
                 if let Some(tid) = acquired_take {
                     self.gameplay_rpc.inventory_validator_mut().release_in_flight(tid);
@@ -12822,7 +12855,8 @@ impl Stage4Coordinator {
                 return Err("destination missing root");
             };
             if dst_root_nid != player_nid
-                && (self.is_living_conscious_player_net(dst_root_nid)
+                && (dst_kind == EntityKind::DayZCreature
+                    || self.is_living_conscious_player_net(dst_root_nid)
                     || self
                         .gameplay_rpc
                         .inventory_validator_mut()
@@ -15193,11 +15227,15 @@ impl Stage4Coordinator {
     }
 }
 
+fn is_smoke_item(lower: &str) -> bool {
+    lower.starts_with("m18smokegrenade") || lower.starts_with("rdg2smokegrenade")
+}
+
 fn creature_drop_classname(kind: CreatureKind) -> &'static str {
     match kind {
         CreatureKind::Infected => "TacticalBaconCan",
         CreatureKind::Hen => "ChickenBreastMeat",
-        CreatureKind::Hare => "RabbitLegMeat",
+        CreatureKind::Hare => "HareLegMeat",
         CreatureKind::Fox => "FoxSteakMeat",
         CreatureKind::Wolf => "WolfSteakMeat",
         CreatureKind::Bear => "BearSteakMeat",
