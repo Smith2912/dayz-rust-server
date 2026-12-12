@@ -217,6 +217,9 @@ impl Literal {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || results.iter().any(|x| x != first)
+            // Literal products always spawn at full health. Only -1 disables each rule.
+            || !matches!(first.set_health, Slot::Unwritten | Slot::Value(-1.0))
+            || !matches!(first.inherits_health, Slot::Unwritten | Slot::Value(-1))
             || matches!(first.inherits_color, Slot::Value(0..))
             || matches!(first.replaces_ingredient, Slot::Value(0..))
         {
@@ -308,6 +311,33 @@ impl Literal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_recipes_require_default_result_health() {
+        let parse = |rules: &str| {
+            let src = format!(
+                r#"class Weave : RecipeBase {{
+                    override void Init() {{
+                        InsertIngredient(0,"Fiber"); m_IngredientDestroy[0]=true;
+                        InsertIngredient(1,"Spool"); AddResult("Fabric");
+                        {rules}
+                    }}
+                }}"#
+            );
+            Literal::parse("Weave", &src)
+        };
+        assert!(parse("").is_some());
+        assert!(parse("m_ResultSetHealth[0]=-1; m_ResultInheritsHealth[0]=-1;").is_some());
+        for rule in [
+            "m_ResultSetHealth[0]=0;",
+            "m_ResultSetHealth[0]=40;",
+            "m_ResultInheritsHealth[0]=0;",
+            "m_ResultInheritsHealth[0]=1;",
+            "m_ResultInheritsHealth[0]=-2;",
+        ] {
+            assert!(parse(rule).is_none(), "accepted {rule}");
+        }
+    }
+
     #[test]
     fn installed_order_preserves_holes_and_rejects_scripted_effects() {
         let src = r#"class TestWeave : RecipeBase {

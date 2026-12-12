@@ -12577,6 +12577,31 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
 
     coord.dispatch_client_udt_entry(&mut input, sess, &open_bytes, p0.source, &journal);
     assert!(coord.base_structures.get(&fence_nid).unwrap().is_opened);
+
+    // Leave the returned lock on the ground and reload both sides of the transfer.
+    coord.shutdown_persistence();
+    let restored = super::stage4::Stage4Coordinator::from_dedicated_config_live(
+        &cfg,
+        Some(&root),
+        AsyncFilePlayersDb::open(&persistence_dir).unwrap(),
+        AsyncWorldObjectStore::open(&persistence_dir).unwrap(),
+        false,
+    );
+    let gate = restored
+        .base_structures
+        .values()
+        .find(|st| st.classname == "Fence" && st.position == pos)
+        .unwrap();
+    assert!(gate.combo_lock.is_none());
+    let mut locks = restored
+        .world_runtime
+        .registry()
+        .iter_active()
+        .filter(|obj| obj.shape == "CombinationLock4");
+    let loose = locks.next().expect("the returned lock must survive restart");
+    assert_eq!(loose.position, gate.position);
+    assert!(loose.parent_net_id.is_none());
+    assert!(locks.next().is_none(), "duplicate lock after restart");
 }
 
 #[test]

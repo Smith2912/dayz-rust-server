@@ -683,6 +683,31 @@ impl Stage4Coordinator {
         self.save_structure(nid);
     }
 
+    fn spawn_loose_lock(&mut self, name: &str, pos: [f32; 3]) -> Option<u64> {
+        let oid = self.spawn_product(name, pos, self.elapsed_ms())?;
+        if let Some(store) = self.world_store.as_mut() {
+            let nid = self.world_runtime.registry().get_by_object_id(oid)?.net_id;
+            let item = PersistedWorldObject {
+                object_id: oid,
+                kind: WorldObjectKind::DynamicLoot,
+                classname: name.to_owned(),
+                position: pos,
+                yaw: 0.,
+                health01: 1.,
+                state_flags: 0,
+                payload: encode_world_container_payload(0., None, &[]),
+            };
+            // Restored records can have different IDs from their live entities.
+            if store.get(oid).is_some() || store.upsert(item).is_err() {
+                let _ = self.world_runtime.despawn_world_object(nid);
+                return None;
+            }
+            self.ce_persisted_ids.insert(nid, oid);
+            self.world_store_dirty = true;
+        }
+        Some(oid)
+    }
+
     pub(super) fn handle_combo_lock_action<
         I: DatagramIo,
         N: ControlNotifier,
@@ -722,7 +747,8 @@ impl Stage4Coordinator {
         let Some(st) = self.base_structures.get_mut(&nid) else {
             return;
         };
-        let Some(lock) = st.combo_lock.as_mut() else {
+        // Keep the gate locked if the loose item cannot be spawned or saved.
+        let Some(mut lock) = st.combo_lock.clone() else {
             return;
         };
         if next {
@@ -730,23 +756,19 @@ impl Stage4Coordinator {
         } else if action == 203 {
             lock.dial_current_digit();
         }
-        if !lock.is_locked {
+        if lock.is_locked {
+            st.combo_lock = Some(lock);
+        } else {
             let name = if lock.digits_count == 4 {
                 "CombinationLock4"
             } else {
                 "CombinationLock"
             };
             let pos = st.position;
-            let Some(new_oid) = self.spawn_product(name, pos, self.elapsed_ms()) else {
+            let Some(new_oid) = self.spawn_loose_lock(name, pos) else {
                 return;
             };
-            let mut lock = self
-                .base_structures
-                .get_mut(&nid)
-                .unwrap()
-                .combo_lock
-                .take()
-                .unwrap();
+            self.base_structures.get_mut(&nid).unwrap().combo_lock = None;
             lock.object_oid = new_oid;
             self.field.codes.insert(new_oid, lock);
         }
