@@ -177,6 +177,9 @@ impl SpawnableTypesConfig {
             return Err(SpawnableTypesXmlError::Xml(XmlError::TrailingContent));
         }
 
+        for entry in &entries {
+            validate_damage(entry)?;
+        }
         entries.shrink_to_fit();
         Ok(Self { entries, index })
     }
@@ -195,6 +198,35 @@ impl SpawnableTypesConfig {
 
     pub fn get(&self, classname: &str) -> Option<&SpawnableTypeDef> {
         self.index.get(classname).map(|&idx| &self.entries[idx])
+    }
+
+    /// Preserve sections omitted by a partial CE file. An explicit empty group clears that list.
+    pub fn merge_partial_xml(&mut self, xml: &str) -> Result<usize, SpawnableTypesXmlError> {
+        let mut patch = Self::parse_str(xml)?;
+        for entry in &mut patch.entries {
+            if let Some(old) = self.get(&entry.name) {
+                entry.hoarder |= old.hoarder;
+                entry.damage_min = entry.damage_min.or(old.damage_min);
+                entry.damage_max = entry.damage_max.or(old.damage_max);
+                if entry.tags.is_empty() {
+                    entry.tags.clone_from(&old.tags);
+                }
+                if entry.cargo.is_empty() {
+                    entry.cargo.clone_from(&old.cargo);
+                }
+                if entry.attachments.is_empty() {
+                    entry.attachments.clone_from(&old.attachments);
+                }
+            }
+            validate_damage(entry)?;
+            entry
+                .attachments
+                .retain(|g| !g.items.is_empty() || g.preset.is_some());
+            entry
+                .cargo
+                .retain(|g| !g.items.is_empty() || g.preset.is_some());
+        }
+        Ok(self.merge_overrides(&patch))
     }
 
     /// Merge `overlay` into `self` with last-override-wins per item classname.
@@ -338,6 +370,7 @@ fn parse_spawnable_type_stream<'a>(
                 _ => {
                     let mut raw_attr_name: Option<&'a str> = None;
                     let mut raw_chance: Option<&'a str> = None;
+                    let mut raw_preset = None;
                     let mut raw_min: Option<&'a str> = None;
                     let mut raw_max: Option<&'a str> = None;
                     let (child_name, child_self_closing) =
@@ -346,6 +379,7 @@ fn parse_spawnable_type_stream<'a>(
                             match attr {
                                 "name" => raw_attr_name = Some(raw),
                                 "chance" => raw_chance = Some(raw),
+                                "preset" => raw_preset = Some(raw),
                                 "min" => raw_min = Some(raw),
                                 "max" => raw_max = Some(raw),
                                 _ => {}
@@ -389,7 +423,7 @@ fn parse_spawnable_type_stream<'a>(
                                 Some(raw) => parse_f32_attr(&name, group_tag, "chance", raw, scratch)?,
                                 None => 1.0,
                             };
-                            let group = if child_self_closing {
+                            let mut group = if child_self_closing {
                                 SpawnableItemGroup {
                                     chance: group_chance,
                                     preset: None,
@@ -405,6 +439,9 @@ fn parse_spawnable_type_stream<'a>(
                                     scratch,
                                 )?
                             };
+                            if let Some(raw) = raw_preset {
+                                group.preset = Some(unescape_entities(raw)?);
+                            }
                             if group_tag == "attachments" {
                                 def.attachments.push(group);
                             } else {
@@ -509,6 +546,20 @@ fn parse_spawnable_group_body<'a>(
     Ok(group)
 }
 
+fn validate_damage(entry: &SpawnableTypeDef) -> Result<(), SpawnableTypesXmlError> {
+    let lo = entry.damage_min.unwrap_or(0.0);
+    let hi = entry.damage_max.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&lo) || !(lo..=1.0).contains(&hi) {
+        return Err(SpawnableTypesXmlError::InvalidFloat {
+            type_name: entry.name.clone(),
+            element: "damage",
+            attr: "min/max",
+            value: format!("{lo}..{hi}"),
+        });
+    }
+    Ok(())
+}
+
 fn parse_f32_attr(
     type_name: &str,
     element: &'static str,
@@ -523,12 +574,16 @@ fn parse_f32_attr(
     } else {
         raw.trim()
     };
-    val_str.parse::<f32>().map_err(|_| SpawnableTypesXmlError::InvalidFloat {
-        type_name: type_name.to_owned(),
-        element,
-        attr,
-        value: val_str.to_owned(),
-    })
+    val_str
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| SpawnableTypesXmlError::InvalidFloat {
+            type_name: type_name.to_owned(),
+            element,
+            attr,
+            value: val_str.to_owned(),
+        })
 }
 
 #[cfg(test)]

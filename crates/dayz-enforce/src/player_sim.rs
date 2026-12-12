@@ -3,6 +3,7 @@
 
 use crate::{
     anti_cheat::{MovementCheckOutcome, MovementStance, MovementValidator},
+    fireplace::FoodStageType,
     mission_server::{
         CharacterRecord, DisconnectOutcome, DisconnectRequest, ItemSlot, ItemValidationError,
         ItemValidator, MissionError, MissionLifecycle, PlayerIdentity, PlayerLifecycleState,
@@ -29,6 +30,8 @@ const BLOB_MED2_MAGIC: [u8; 4] = *b"MED2";
 const BLOB_MED2_VERSION: u8 = 1;
 const BLOB_INV3_MAGIC: [u8; 4] = *b"INV3";
 const BLOB_INV3_VERSION: u8 = 1;
+const BLOB_INV3_WETNESS_VERSION: u8 = 2;
+const BLOB_INV3_MEDICAL_VERSION: u8 = 3;
 
 /// Ground elevation and slope sampled from terrain heightfield at `(x, z)`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -360,12 +363,20 @@ pub struct PersistedInventoryItem {
     pub classname: String,
     pub location: PersistedItemLocation,
     pub health01: f32,
+    #[serde(default)]
+    pub wetness01: f32,
     pub quantity: Option<f32>,
     pub ammo_count: Option<u16>,
     pub chambered: bool,
     pub is_jammed: bool,
     pub switched_on: bool,
     pub energy_remaining: Option<f32>,
+    #[serde(default)]
+    pub donor: Option<BloodType>,
+    #[serde(default)]
+    pub contaminated: bool,
+    #[serde(default)]
+    pub food_stage: Option<FoodStageType>,
 }
 
 /// Authoritative server-side simulation state for a connected/loaded survivor.
@@ -624,7 +635,11 @@ impl PlayerEntityState {
         } else {
             4.2
         };
-        let speed = base_speed * self.stance.speed_multiplier();
+        let speed = (base_speed * self.stance.speed_multiplier()).min(
+            self.medical
+                .movement_limit()
+                .unwrap_or(MAX_SPRINT_SPEED_MPS),
+        );
         let sin_y = self.yaw.sin();
         let cos_y = self.yaw.cos();
         let world_vx = (nx * cos_y + nz * sin_y) * speed;
@@ -636,7 +651,10 @@ impl PlayerEntityState {
             let dx = target_pos.x - self.position.x;
             let dz = target_pos.z - self.position.z;
             let dist = (dx * dx + dz * dz).sqrt();
-            let max_step = MAX_SPRINT_SPEED_MPS * dt_secs + MAX_STEP_TOLERANCE_M;
+            let max_step = self.medical.movement_limit().map_or(
+                MAX_SPRINT_SPEED_MPS * dt_secs + MAX_STEP_TOLERANCE_M,
+                |limit| limit * dt_secs,
+            );
             if dist > max_step {
                 return Err(PlayerSimError::TeleportRejected);
             }
@@ -956,6 +974,26 @@ impl PlayerEntityState {
                 }
             }
 
+            if let Some(limit) = self.medical.movement_limit() {
+                let dx = self.position.x - pre_window_pos.x;
+                let dz = self.position.z - pre_window_pos.z;
+                let distance = dx.hypot(dz);
+                let allowed = limit * total_dt_secs;
+                if distance > allowed {
+                    self.position.x = pre_window_pos.x + dx * allowed / distance;
+                    self.position.z = pre_window_pos.z + dz * allowed / distance;
+                    self.position.y = pre_window_pos.y;
+                    if let Some(mv) = validator {
+                        mv.register_player(
+                            player_id,
+                            [self.position.x, self.position.y, self.position.z],
+                        );
+                    }
+                    reconciled_latest_move = false;
+                    clamped_or_rejected = true;
+                    clamp_reason = Some("fracture movement limit");
+                }
+            }
             final_outcome.position = self.position;
             final_outcome.accepted_latest_move = reconciled_latest_move;
         }
@@ -1202,7 +1240,18 @@ impl PlayerEntityState {
                 });
             }
             payload.extend_from_slice(&BLOB_INV3_MAGIC);
-            payload.push(BLOB_INV3_VERSION);
+            // Use the oldest layout that can represent all item state.
+            let medical = self.persisted_inventory.iter().any(|i| {
+                i.donor.is_some() || i.contaminated || i.food_stage.is_some()
+            });
+            let wet = medical || self.persisted_inventory.iter().any(|i| i.wetness01 != 0.0);
+            payload.push(if medical {
+                BLOB_INV3_MEDICAL_VERSION
+            } else if wet {
+                BLOB_INV3_WETNESS_VERSION
+            } else {
+                BLOB_INV3_VERSION
+            });
             payload.extend_from_slice(&(self.persisted_inventory.len() as u16).to_le_bytes());
             for item in &self.persisted_inventory {
                 payload.extend_from_slice(&item.local_id.to_le_bytes());
@@ -1248,6 +1297,20 @@ impl PlayerEntityState {
                 payload.push(u8::from(item.is_jammed));
                 payload.push(u8::from(item.switched_on));
                 payload.extend_from_slice(&item.energy_remaining.unwrap_or(-1.0).to_le_bytes());
+                if medical {
+                    payload.push(item.donor.map_or(u8::MAX, BloodType::as_u8));
+                    // Bit 0 is contamination. Bits 1..3 encode the food stage.
+                    let stage = item.food_stage.unwrap_or(FoodStageType::None) as u8;
+                    payload.push((stage << 1) | u8::from(item.contaminated));
+                }
+                if wet {
+                    if !(0.0..=1.0).contains(&item.wetness01) {
+                        return Err(PlayerSimError::InvalidBlobPayload(
+                            "invalid inventory wetness",
+                        ));
+                    }
+                    payload.extend_from_slice(&item.wetness01.to_le_bytes());
+                }
             }
         }
         Ok(CharacterBlobV2::new(script_version, payload)?)
@@ -1370,70 +1433,22 @@ impl PlayerEntityState {
                 }
                 pos += 4;
                 let inv3_ver = read_u8(buf, &mut pos)?;
-                if inv3_ver != BLOB_INV3_VERSION {
+                if !(BLOB_INV3_VERSION..=BLOB_INV3_MEDICAL_VERSION).contains(&inv3_ver) {
                     return Err(PlayerSimError::InvalidBlobPayload("unsupported INV3 version"));
                 }
                 let inv3_count = usize::from(read_u16(buf, &mut pos)?);
                 if inv3_count > MAX_INVENTORY_ITEMS {
                     return Err(PlayerSimError::InvalidBlobPayload("INV3 inventory count overflow"));
                 }
-                persisted_inventory.reserve(inv3_count);
-                for _ in 0..inv3_count {
-                    let local_id = read_u32(buf, &mut pos)?;
-                    let parent_raw = read_u32(buf, &mut pos)?;
-                    let parent_local_id = (parent_raw != 0).then_some(parent_raw);
-                    let classname = read_str(buf, &mut pos)?;
-                    let loc_kind = read_u8(buf, &mut pos)?;
-                    let location = match loc_kind {
-                        0 => PersistedItemLocation::Attachment {
-                            slot_id: read_u32(buf, &mut pos)? as i32,
-                        },
-                        1 => PersistedItemLocation::Cargo {
-                            cargo_idx: read_u8(buf, &mut pos)?,
-                            row: read_u8(buf, &mut pos)?,
-                            col: read_u8(buf, &mut pos)?,
-                            flip: read_u8(buf, &mut pos)? != 0,
-                        },
-                        2 => PersistedItemLocation::ProxyCargo {
-                            cargo_idx: read_u8(buf, &mut pos)?,
-                            row: read_u8(buf, &mut pos)?,
-                            col: read_u8(buf, &mut pos)?,
-                            flip: read_u8(buf, &mut pos)? != 0,
-                        },
-                        3 => PersistedItemLocation::Hands,
-                        _ => {
-                            return Err(PlayerSimError::InvalidBlobPayload(
-                                "invalid INV3 item location",
-                            ));
-                        }
-                    };
-                    let health01 = read_f32(buf, &mut pos)?;
-                    let qty_raw = read_f32(buf, &mut pos)?;
-                    let quantity = (qty_raw >= 0.0).then_some(qty_raw);
-                    let ammo_raw = read_u16(buf, &mut pos)?;
-                    let ammo_count = (ammo_raw != u16::MAX).then_some(ammo_raw);
-                    let chambered = read_u8(buf, &mut pos)? != 0;
-                    let is_jammed = read_u8(buf, &mut pos)? != 0;
-                    let switched_on = read_u8(buf, &mut pos)? != 0;
-                    let energy_raw = read_f32(buf, &mut pos)?;
-                    let energy_remaining = (energy_raw >= 0.0).then_some(energy_raw);
-                    persisted_inventory.push(PersistedInventoryItem {
-                        local_id,
-                        parent_local_id,
-                        classname,
-                        location,
-                        health01,
-                        quantity,
-                        ammo_count,
-                        chambered,
-                        is_jammed,
-                        switched_on,
-                        energy_remaining,
-                    });
-                }
-                if pos != buf.len() {
-                    return Err(PlayerSimError::InvalidBlobPayload("trailing INV3 bytes"));
-                }
+                // Early player-system builds also used v2 for the longer medical
+                // layout. Prefer main's wetness layout and require a complete read.
+                persisted_inventory = match read_inv3_items(buf, pos, inv3_count, inv3_ver) {
+                    Err(err) if inv3_ver == BLOB_INV3_WETNESS_VERSION => {
+                        read_inv3_items(buf, pos, inv3_count, BLOB_INV3_MEDICAL_VERSION)
+                            .map_err(|_| err)?
+                    }
+                    result => result?,
+                };
             }
         }
 
@@ -1883,6 +1898,110 @@ fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), PlayerSimError> {
     Ok(())
 }
 
+fn read_inv3_items(
+    buf: &[u8],
+    mut pos: usize,
+    inv3_count: usize,
+    inv3_ver: u8,
+) -> Result<Vec<PersistedInventoryItem>, PlayerSimError> {
+    let mut persisted_inventory = Vec::with_capacity(inv3_count);
+    for _ in 0..inv3_count {
+        let local_id = read_u32(buf, &mut pos)?;
+        let parent_raw = read_u32(buf, &mut pos)?;
+        let parent_local_id = (parent_raw != 0).then_some(parent_raw);
+        let classname = read_str(buf, &mut pos)?;
+        let loc_kind = read_u8(buf, &mut pos)?;
+        let location = match loc_kind {
+            0 => PersistedItemLocation::Attachment {
+                slot_id: read_u32(buf, &mut pos)? as i32,
+            },
+            1 => PersistedItemLocation::Cargo {
+                cargo_idx: read_u8(buf, &mut pos)?,
+                row: read_u8(buf, &mut pos)?,
+                col: read_u8(buf, &mut pos)?,
+                flip: read_u8(buf, &mut pos)? != 0,
+            },
+            2 => PersistedItemLocation::ProxyCargo {
+                cargo_idx: read_u8(buf, &mut pos)?,
+                row: read_u8(buf, &mut pos)?,
+                col: read_u8(buf, &mut pos)?,
+                flip: read_u8(buf, &mut pos)? != 0,
+            },
+            3 => PersistedItemLocation::Hands,
+            _ => {
+                return Err(PlayerSimError::InvalidBlobPayload(
+                    "invalid INV3 item location",
+                ));
+            }
+        };
+        let health01 = read_f32(buf, &mut pos)?;
+        let qty_raw = read_f32(buf, &mut pos)?;
+        let quantity = (qty_raw >= 0.0).then_some(qty_raw);
+        let ammo_raw = read_u16(buf, &mut pos)?;
+        let ammo_count = (ammo_raw != u16::MAX).then_some(ammo_raw);
+        let chambered = read_u8(buf, &mut pos)? != 0;
+        let is_jammed = read_u8(buf, &mut pos)? != 0;
+        let switched_on = read_u8(buf, &mut pos)? != 0;
+        let energy_raw = read_f32(buf, &mut pos)?;
+        let energy_remaining = (energy_raw >= 0.0).then_some(energy_raw);
+        let (donor, contaminated, food_stage) = if inv3_ver == BLOB_INV3_MEDICAL_VERSION {
+            let donor = match read_u8(buf, &mut pos)? {
+                u8::MAX => None,
+                n => Some(
+                    BloodType::from_u8(n)
+                        .ok_or(PlayerSimError::InvalidBlobPayload("invalid donor"))?,
+                ),
+            };
+            let flags = read_u8(buf, &mut pos)?;
+            let food_stage = match flags >> 1 {
+                0 => None,
+                1 => Some(FoodStageType::Raw),
+                2 => Some(FoodStageType::Baked),
+                3 => Some(FoodStageType::Boiled),
+                4 => Some(FoodStageType::Dried),
+                5 => Some(FoodStageType::Burned),
+                6 => Some(FoodStageType::Rotten),
+                _ => return Err(PlayerSimError::InvalidBlobPayload("invalid food stage")),
+            };
+            (donor, flags & 1 != 0, food_stage)
+        } else {
+            (None, false, None)
+        };
+        let wetness01 = if inv3_ver >= BLOB_INV3_WETNESS_VERSION {
+            let wet = read_f32(buf, &mut pos)?;
+            if !(0.0..=1.0).contains(&wet) {
+                return Err(PlayerSimError::InvalidBlobPayload(
+                    "invalid inventory wetness",
+                ));
+            }
+            wet
+        } else {
+            0.0
+        };
+        persisted_inventory.push(PersistedInventoryItem {
+            donor,
+            contaminated,
+            food_stage,
+            wetness01,
+            local_id,
+            parent_local_id,
+            classname,
+            location,
+            health01,
+            quantity,
+            ammo_count,
+            chambered,
+            is_jammed,
+            switched_on,
+            energy_remaining,
+        });
+    }
+    if pos != buf.len() {
+        return Err(PlayerSimError::InvalidBlobPayload("trailing INV3 bytes"));
+    }
+    Ok(persisted_inventory)
+}
+
 fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, PlayerSimError> {
     let b = *buf
         .get(*pos)
@@ -1949,6 +2068,30 @@ mod tests {
             .unwrap();
         mission.on_client_ready(&identity).unwrap();
         mission.player_sim(&identity.uid).unwrap().clone()
+    }
+
+    #[test]
+    fn broken_legs_limit_input_and_authoritative_reconciliation() {
+        let mut sim = make_test_player();
+        sim.medical.inflict_leg_fracture();
+        let mut frame = PlayerInputFrame::idle(1);
+        frame.sprint = true;
+        frame.forward = 1.0;
+        let start = sim.position;
+        let out = sim
+            .apply_input_chunks_with_terrain(
+                &[(0.2, frame)],
+                Some(Vec3::new(start.x + 1.0, start.y, start.z)),
+                None,
+                1,
+                |_, _| None,
+            )
+            .unwrap();
+        assert!(out.clamped_or_rejected);
+        assert!((sim.position.x - start.x).abs() < 0.15);
+        assert!(sim.velocity.z <= 0.7);
+        assert!(sim.medical.apply_splint());
+        assert_eq!(sim.medical.movement_limit(), Some(2.0));
     }
 
     #[test]
@@ -2410,6 +2553,10 @@ mod tests {
         let mut sim = make_test_player();
         sim.persisted_inventory = vec![
             PersistedInventoryItem {
+                donor: None,
+                contaminated: false,
+                food_stage: None,
+                wetness01: 0.0,
                 local_id: 1,
                 parent_local_id: None,
                 classname: "TacticalShirt_Black".to_owned(),
@@ -2423,6 +2570,10 @@ mod tests {
                 energy_remaining: None,
             },
             PersistedInventoryItem {
+                donor: None,
+                contaminated: false,
+                food_stage: None,
+                wetness01: 0.0,
                 local_id: 2,
                 parent_local_id: Some(1),
                 classname: "M4A1".to_owned(),
@@ -2441,6 +2592,10 @@ mod tests {
                 energy_remaining: None,
             },
             PersistedInventoryItem {
+                donor: None,
+                contaminated: false,
+                food_stage: None,
+                wetness01: 0.0,
                 local_id: 3,
                 parent_local_id: Some(2),
                 classname: "Mag_STANAG_30Rnd".to_owned(),
@@ -2454,6 +2609,10 @@ mod tests {
                 energy_remaining: None,
             },
             PersistedInventoryItem {
+                donor: None,
+                contaminated: false,
+                food_stage: None,
+                wetness01: 0.0,
                 local_id: 4,
                 parent_local_id: None,
                 classname: "Roadflare".to_owned(),
@@ -2478,6 +2637,45 @@ mod tests {
         let decoded = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &blob)
             .expect("decode MED2+INV3 blob");
         assert_eq!(decoded.persisted_inventory, sim.persisted_inventory);
+
+        assert_eq!(blob.payload[inv3_pos + 4], BLOB_INV3_VERSION);
+        sim.persisted_inventory[0].wetness01 = 0.625;
+        let wet_blob = sim.to_blob_v2(0x6A).unwrap();
+        assert_eq!(wet_blob.payload[inv3_pos + 4], BLOB_INV3_WETNESS_VERSION);
+        let wet = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &wet_blob).unwrap();
+        assert_eq!(wet.persisted_inventory, sim.persisted_inventory);
+
+        sim.persisted_inventory[1].classname = "BloodBagFull".into();
+        sim.persisted_inventory[1].donor = Some(BloodType::BNeg);
+        sim.persisted_inventory[3].classname = "Canteen".into();
+        sim.persisted_inventory[3].contaminated = true;
+        let extended = sim.to_blob_v2(0x6A).unwrap();
+        assert_eq!(extended.payload[inv3_pos + 4], BLOB_INV3_MEDICAL_VERSION);
+        let loaded = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &extended).unwrap();
+        assert_eq!(loaded.persisted_inventory, sim.persisted_inventory);
+
+        let mut early_payload = extended.payload.clone();
+        early_payload[inv3_pos + 4] = BLOB_INV3_WETNESS_VERSION;
+        let early = CharacterBlobV2::new(0x6A, early_payload).unwrap();
+        let loaded = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &early).unwrap();
+        assert_eq!(loaded.persisted_inventory, sim.persisted_inventory);
+
+        // Cooking alone must select the extended layout, even when dry.
+        let mut cooked = decoded;
+        cooked.persisted_inventory[0].classname = "ChickenBreastMeat".into();
+        for stage in [
+            FoodStageType::Raw,
+            FoodStageType::Baked,
+            FoodStageType::Boiled,
+            FoodStageType::Dried,
+            FoodStageType::Burned,
+            FoodStageType::Rotten,
+        ] {
+            cooked.persisted_inventory[0].food_stage = Some(stage);
+            let saved = cooked.to_blob_v2(0x6A).unwrap();
+            let restored = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &saved).unwrap();
+            assert_eq!(restored.persisted_inventory, cooked.persisted_inventory);
+        }
 
         // Slicing off INV3 yields a valid legacy MED2-only blob with empty persisted_inventory.
         let med2_only = CharacterBlobV2::new(0x6A, blob.payload[..inv3_pos].to_vec())

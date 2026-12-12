@@ -1,6 +1,7 @@
 mod action_manager;
 mod cli;
 mod dedicated;
+mod field_rules;
 mod journal;
 mod metrics_http;
 mod observe;

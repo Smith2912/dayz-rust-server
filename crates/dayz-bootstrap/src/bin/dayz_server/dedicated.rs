@@ -779,6 +779,14 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             remote_players_replicated: stage4.remote_players_replicated,
             creatures_spawned: stage4.creatures_spawned,
             world_objects_persisted: stage4.world_objects_persisted,
+            ce_active_loot: stage4
+                .ce_loot_spawner
+                .as_ref()
+                .map_or(0, |s| s.active_item_count()) as u64,
+            ce_expired_total: stage4.ce_expired_total,
+            ce_restocked_total: stage4.ce_restocked_total,
+            ce_active_events: stage4.dynamic_events.len() as u64,
+            ce_events_expired_total: stage4.dynamic_events.expired_total,
             verify_signatures: cfg.verify_signatures(),
             pbo_verifications_passed: stage4.pbo_verifications_passed,
             pbo_verifications_rejected: stage4.pbo_verifications_rejected,
@@ -1120,6 +1128,15 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     snap.remote_players_replicated = remote_players_replicated;
                     snap.creatures_spawned = creatures_spawned;
                     snap.world_objects_persisted = world_objects_persisted;
+                    snap.ce_active_loot = stage4
+                        .ce_loot_spawner
+                        .as_ref()
+                        .map_or(0, |s| s.active_item_count())
+                        as u64;
+                    snap.ce_expired_total = stage4.ce_expired_total;
+                    snap.ce_restocked_total = stage4.ce_restocked_total;
+                    snap.ce_active_events = stage4.dynamic_events.len() as u64;
+                    snap.ce_events_expired_total = stage4.dynamic_events.expired_total;
                     snap.verify_signatures = verify_signatures;
                     snap.pbo_verifications_passed = pbo_verifications_passed;
                     snap.pbo_verifications_rejected = pbo_verifications_rejected;
@@ -1243,6 +1260,13 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         "anticheat_violations": stage4.total_anticheat_violations(),
     });
     if let Some(obj) = stopped_value.as_object_mut() {
+        obj.insert("central_economy".to_owned(), serde_json::json!({
+            "ce_active_loot": stage4.ce_loot_spawner.as_ref().map_or(0, |s| s.active_item_count()) as u64,
+            "ce_expired_total": stage4.ce_expired_total,
+            "ce_restocked_total": stage4.ce_restocked_total,
+            "ce_active_events": stage4.dynamic_events.len() as u64,
+            "ce_events_expired_total": stage4.dynamic_events.expired_total,
+        }));
         obj.insert(
             "enforce_hooks_executed".to_owned(),
             serde_json::json!(stage4.enforce_hooks_executed),
