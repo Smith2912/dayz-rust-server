@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="DayZ Rust Dedicated Server Icon" width="128" />
+</p>
+
 # DayZ Rust Dedicated Server (`1.30.164446`)
 
 Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_x64.exe` / `DayZLauncher.exe`).
