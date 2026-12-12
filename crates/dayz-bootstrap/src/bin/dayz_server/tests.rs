@@ -12617,7 +12617,7 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         let (_rag_nid, rag_oid) = spawn_item(&mut coord, "Rag", pos);
         let mut pw_rag = ParamsWriter::new();
         pw_rag.write_int(1);
-        pw_rag.write_int(137); // ActionBandageSelf
+        pw_rag.write_int(118); // ActionBandageSelf
         pw_rag.write_network_id(rag_oid);
         pw_rag.write_int(2);
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_rag.into_bytes(), p0.source, &journal);
@@ -12630,7 +12630,7 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         let (_alc_nid, alc_oid) = spawn_item(&mut coord, "DisinfectantAlcohol", pos);
         let mut pw_alc = ParamsWriter::new();
         pw_alc.write_int(1);
-        pw_alc.write_int(139); // ActionDisinfectSelf
+        pw_alc.write_int(6); // ActionDisinfectSelf
         pw_alc.write_network_id(alc_oid);
         pw_alc.write_int(3);
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_alc.into_bytes(), p0.source, &journal);
@@ -14087,7 +14087,7 @@ fn p1_wave1_ladder_ac_stack_ops_wildlife_and_death_lifecycle() {
     let p0_nid = coord.sessions.get(&sess0).unwrap().world_net_id.unwrap();
     let now_ms = coord.elapsed_ms();
 
-    // 1. Ladder AC (#15): EnterLadder in open field is rejected; near building collider is accepted and cleared on ExitLadder.
+    // 1. Ladder AC (#15): Require a classified ladder even when an unrelated building is nearby.
     let mut pw_ladder = ParamsWriter::new();
     pw_ladder.write_int(1); // INPUT_UDT_STANDARD_ACTION_START
     pw_ladder.write_int(266); // ActionEnterLadder
@@ -14111,6 +14111,16 @@ fn p1_wave1_ladder_ac_stack_ops_wildlife_and_death_lifecycle() {
             max: [p0_pos[0] + 4.0, p0_pos[1] + 12.0, p0_pos[2] + 4.0],
         },
     ]);
+    coord.dispatch_client_udt_entry(&mut input, sess0, &enter_ladder_bytes, src0, &journal);
+    assert!(!coord.sessions[&sess0].climbing_ladder);
+    coord.static_building_colliders.features.insert(
+        dayz_world::traversal::Feature::Ladder,
+        StaticBuildingCollider {
+            building_oid: 990_002,
+            min: p0_pos,
+            max: [p0_pos[0] + 0.5, p0_pos[1] + 12.0, p0_pos[2] + 0.5],
+        },
+    );
     coord.dispatch_client_udt_entry(&mut input, sess0, &enter_ladder_bytes, src0, &journal);
     assert!(coord.sessions.get(&sess0).unwrap().climbing_ladder);
     assert!(coord.sessions.get(&sess0).unwrap().ladder_anchor_pos.is_some());
@@ -17532,3 +17542,194 @@ fn stage4_dead_player_suppresses_backtracking_and_client_sim_ready() {
     }
 }
 
+#[test]
+fn water_and_treatment_actions_bind_source_item_and_patient() {
+    use dayz_enforce::BloodType;
+    use dayz_world::{
+        StaticBuildingCollider, TerrainHeightfield,
+        entity::{EntityKind, NetworkObjectSpec},
+        traversal::Feature,
+        wire_codec::ParamsWriter,
+    };
+    let mut coord = Stage4Coordinator::new(
+        None,
+        PlayerSpawnPointsConfig::parse(FALLBACK_CHERNARUS_SPAWN_XML).unwrap(),
+        None,
+    );
+    coord.sig_ver_required = 0;
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_addr, mut input, _sp, _tx, peers) =
+        spawn_paired_multi_peers(2, 38410, &mut coord, &journal);
+    let actor = peers[0].session;
+    let patient = peers[1].session;
+    let pos = coord.sessions[&actor].spawn_pos;
+    let other = coord.sessions[&patient].world_object_id.unwrap();
+    coord.sessions.get_mut(&patient).unwrap().spawn_pos = pos;
+    let create = |c: &mut Stage4Coordinator, shape: &str| {
+        let nid = c
+            .world_runtime
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    shape: shape.to_owned(),
+                    position: pos,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        (nid, c.world_runtime.registry().get(nid).unwrap().object_id)
+    };
+    let find = |c: &Stage4Coordinator, name: &str| {
+        c.world_runtime
+            .registry()
+            .iter_active()
+            .find(|o| o.shape == name)
+            .unwrap()
+            .object_id
+    };
+    let start = |id, item, target| {
+        let mut w = ParamsWriter::new();
+        w.write_int(1);
+        w.write_int(id);
+        w.write_network_id(item);
+        if super::action_manager::lookup_action_meta(id)
+            .unwrap()
+            .has_target
+        {
+            w.write_network_id(target);
+            w.write_network_id(0);
+            w.write_int(0);
+            w.write_vec3(pos).unwrap();
+        }
+        w.write_int(1);
+        if id == 64 {
+            w.write_int(78);
+        }
+        w.into_bytes()
+    };
+    let mut run = |c: &mut Stage4Coordinator, id, item, target, move_away| {
+        let data = start(id, item, target);
+        c.dispatch_client_udt_entry(&mut input, actor, &data, peers[0].source, &journal);
+        if move_away {
+            c.sessions.get_mut(&patient).unwrap().spawn_pos[0] += 10.0;
+        }
+        c.tick_continuous_actions(&mut input, c.elapsed_ms() + 12_000);
+        c.sessions.get_mut(&patient).unwrap().spawn_pos = pos;
+    };
+
+    let donor = coord.enforce_mission.player_sim_mut(&peers[0].uid).unwrap();
+    donor.medical.blood_type = BloodType::ABPos;
+    donor.vitals.blood = 5000.0;
+    let recipient = coord.enforce_mission.player_sim_mut(&peers[1].uid).unwrap();
+    recipient.medical.blood_type = BloodType::ONeg;
+    recipient.vitals.blood = 4000.0;
+    let (_, bag) = create(&mut coord, "BloodBagEmpty");
+    run(&mut coord, 100, bag, 0, false);
+    assert_eq!(
+        coord
+            .enforce_mission
+            .player_sim(&peers[0].uid)
+            .unwrap()
+            .vitals
+            .blood,
+        4500.0
+    );
+    let full = find(&coord, "BloodBagFull");
+    let (_, kit) = create(&mut coord, "StartKitIV");
+    run(&mut coord, 64, kit, full, false);
+    assert!(
+        coord
+            .world_runtime
+            .registry()
+            .get_by_object_id(full)
+            .is_none()
+    );
+    let iv = find(&coord, "BloodBagIV");
+    run(&mut coord, 97, iv, other, true);
+    assert_eq!(
+        coord
+            .enforce_mission
+            .player_sim(&peers[1].uid)
+            .unwrap()
+            .vitals
+            .blood,
+        4000.0
+    );
+    run(&mut coord, 97, iv, other, false);
+    assert_eq!(
+        coord
+            .enforce_mission
+            .player_sim(&peers[1].uid)
+            .unwrap()
+            .vitals
+            .blood,
+        3600.0
+    );
+    assert!(
+        coord
+            .world_runtime
+            .registry()
+            .get_by_object_id(iv)
+            .is_none()
+    );
+
+    let (bottle_nid, bottle) = create(&mut coord, "WaterBottle");
+    let (pot_nid, pot) = create(&mut coord, "Pot");
+    run(&mut coord, 195, pot, 0, false);
+    run(&mut coord, 188, bottle, pot, false);
+    assert_eq!(
+        coord.world_runtime.item_quantity(pot_nid).unwrap().quantity,
+        1000.0
+    );
+    assert_eq!(
+        coord
+            .world_runtime
+            .item_quantity(bottle_nid)
+            .unwrap()
+            .quantity,
+        0.0
+    );
+    run(&mut coord, 110, pot, 0, false);
+    assert_eq!(
+        coord.world_runtime.item_quantity(pot_nid).unwrap().quantity,
+        1000.0
+    );
+    run(&mut coord, 110, pot, other, false);
+    assert!(coord.session_stomach[&patient].stomach_water > 0.0);
+    assert_eq!(
+        coord.world_runtime.item_quantity(pot_nid).unwrap().quantity,
+        0.0
+    );
+
+    coord.terrain =
+        Some(TerrainHeightfield::from_heights(2, 2, 20000., vec![pos[1] - 2.; 4]).unwrap());
+    run(&mut coord, 159, 0, 0, false);
+    assert_eq!(
+        coord
+            .enforce_mission
+            .player_sim(&peers[0].uid)
+            .unwrap()
+            .medical
+            .cholera_level,
+        0.
+    );
+    coord.static_building_colliders.features.insert(
+        Feature::Pond,
+        StaticBuildingCollider {
+            building_oid: 123,
+            min: [pos[0] - 1., pos[1] - 2., pos[2] - 1.],
+            max: [pos[0] + 1., pos[1], pos[2] + 1.],
+        },
+    );
+    run(&mut coord, 159, 0, 0, false);
+    assert!(
+        coord
+            .enforce_mission
+            .player_sim(&peers[0].uid)
+            .unwrap()
+            .medical
+            .cholera_level
+            > 0.
+    );
+}

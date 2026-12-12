@@ -1,0 +1,310 @@
+//! Queries shared by movement, gathering and water actions. Bounds come from
+//! operator-supplied WRP placements, never from the client's cursor alone.
+use crate::wrp_doors::StaticBuildingCollider;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    Pond,
+    Pump,
+    Ladder,
+    Barrier,
+    Tree,
+    Bush,
+    Rock,
+}
+
+impl Feature {
+    pub(crate) fn classify(name: &str) -> Option<Self> {
+        let has = |tags: &[&str]| tags.iter().any(|s| name.contains(s));
+        Some(if has(&["pond", "lake_", "freshwater", "river_"]) {
+            Self::Pond
+        } else if has(&[
+            "waterpump",
+            "water_pump",
+            "waterwell",
+            "water_well",
+            "waterthrough",
+            "water_trough",
+            "well_pump",
+            "wellpump",
+            "watertrough",
+        ]) {
+            Self::Pump
+        } else if has(&[
+            "ladder",
+            "watertower",
+            "water_tower",
+            "watchtower",
+            "radiotower",
+            "huntingstand",
+            "deerstand",
+            "guardtower",
+        ]) {
+            Self::Ladder
+        } else if has(&["fence", "wall_", "barrier", "railings"]) {
+            Self::Barrier
+        } else if has(&["bush", "shrubs"]) {
+            Self::Bush
+        } else if has(&["tree_", "trees\\"]) {
+            Self::Tree
+        } else if has(&["rock_", "rocks\\", "boulder"]) {
+            Self::Rock
+        } else {
+            return None;
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Features {
+    cells: HashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>,
+}
+
+impl Features {
+    pub fn insert(&mut self, kind: Feature, bounds: StaticBuildingCollider) {
+        if !(0..3).all(|i| {
+            bounds.min[i].is_finite()
+                && bounds.max[i].is_finite()
+                && (0.0..=512.0).contains(&(bounds.max[i] - bounds.min[i]))
+        }) {
+            return;
+        }
+        for x in cell(bounds.min[0] - 4.0)..=cell(bounds.max[0] + 4.0) {
+            for z in cell(bounds.min[2] - 4.0)..=cell(bounds.max[2] + 4.0) {
+                self.cells
+                    .entry((x, z))
+                    .or_default()
+                    .push((kind, bounds.clone()));
+            }
+        }
+    }
+
+    pub fn at(
+        &self,
+        kind: Feature,
+        p: [f32; 3],
+        oid: Option<u64>,
+        radius: f32,
+    ) -> Option<&StaticBuildingCollider> {
+        if !p.iter().all(|x| x.is_finite()) || !(0.0..=4.0).contains(&radius) {
+            return None;
+        }
+        self.cells
+            .get(&(cell(p[0]), cell(p[2])))?
+            .iter()
+            .find_map(|(k, b)| {
+                (*k == kind
+                    && oid.is_none_or(|id| id == 0 || id == b.building_oid)
+                    && (0..3).all(|i| p[i] >= b.min[i] - radius && p[i] <= b.max[i] + radius))
+                .then_some(b)
+            })
+    }
+
+    /// Return the local water plane only where the bed is below it.
+    pub fn water(&self, p: [f32; 3], bed: f32) -> Option<Water> {
+        if !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let pond = self
+            .cells
+            .get(&(cell(p[0]), cell(p[2])))
+            .into_iter()
+            .flatten()
+            .filter(|(kind, b)| {
+                *kind == Feature::Pond
+                    && [0, 2]
+                        .iter()
+                        .all(|&i| (b.min[i]..=b.max[i]).contains(&p[i]))
+            })
+            .map(|(_, b)| b)
+            .max_by(|a, b| a.max[1].total_cmp(&b.max[1]));
+        let level = pond.map_or(0.0, |b| b.max[1]);
+        (bed.is_finite() && bed < level).then_some(Water {
+            level,
+            depth: level - bed,
+            fresh: pond.is_some(),
+        })
+    }
+
+    pub fn barrier_crossed(&self, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+        self.cells
+            .get(&(cell(a[0]), cell(a[2])))?
+            .iter()
+            .find_map(|(k, wall)| {
+                if *k != Feature::Barrier || wall.min[1] > a[1] + 1.6 || wall.max[1] <= a[1] + 0.25
+                {
+                    return None;
+                }
+                let i = if wall.max[0] - wall.min[0] < wall.max[2] - wall.min[2] {
+                    0
+                } else {
+                    2
+                };
+                let mid = (wall.min[i] + wall.max[i]) * 0.5;
+                if (a[i] < mid) == (b[i] < mid) {
+                    return None;
+                }
+                let j = 2 - i;
+                let along = a[j] + (b[j] - a[j]) * (mid - a[i]) / (b[i] - a[i]);
+                (wall.min[j]..=wall.max[j])
+                    .contains(&along)
+                    .then_some(wall.max[1] - a[1])
+            })
+    }
+}
+fn cell(x: f32) -> i32 {
+    (x / 32.0).floor() as i32
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Water {
+    pub level: f32,
+    pub depth: f32,
+    pub fresh: bool,
+}
+impl Water {
+    pub fn swimming(self, y: f32) -> bool {
+        self.depth >= 1.25 && y < self.level + 0.25
+    }
+    pub fn swim_height(self, y: f32, requested: f32, exhausted: bool, dt: f32) -> f32 {
+        let target = if exhausted {
+            self.level - 1.65
+        } else if requested < y - 0.05 {
+            requested
+        } else {
+            self.level - 0.95
+        };
+        let step = 1.5 * dt.clamp(0., 0.5);
+        target
+            .clamp(y - step, y + step)
+            .max(self.level - self.depth)
+    }
+
+    pub fn submerged(self, y: f32, unconscious: bool) -> bool {
+        self.level - y > if unconscious { 0.25 } else { 1.45 }
+    }
+}
+
+/// Return only the fraction of this tick spent out of breath.
+pub fn step_breath(seconds: &mut f32, submerged: bool, dt: f32) -> f32 {
+    if !dt.is_finite() || dt <= 0.0 {
+        return 0.0;
+    }
+    if submerged {
+        let damage_time = (dt - *seconds).max(0.0);
+        *seconds = (*seconds - dt).max(0.0);
+        damage_time
+    } else {
+        *seconds = (*seconds + 5.0 * dt).min(25.0);
+        0.0
+    }
+}
+
+/// Ballistic integration in short, swept steps. Stop at last clear position on
+/// a wall hit, then drop vertically so items cannot pass through a building.
+#[derive(Debug, Clone, Copy)]
+pub struct Toss {
+    pub position: [f32; 3],
+    velocity: [f32; 3],
+    pub last_ms: u64,
+}
+impl Toss {
+    pub fn new(mut p: [f32; 3], yaw: f32, now: u64) -> Self {
+        p[1] += 1.35;
+        let (s, c) = yaw.sin_cos();
+        Self {
+            position: p,
+            velocity: [10.0 * s, 5.0, 10.0 * c],
+            last_ms: now,
+        }
+    }
+    pub fn advance(
+        &mut self,
+        now: u64,
+        ground: impl Fn(f32, f32) -> Option<f32>,
+        blocked: impl Fn([f32; 3], [f32; 3]) -> bool,
+    ) -> bool {
+        let mut ms = now.saturating_sub(self.last_ms).min(10000);
+        self.last_ms = now;
+        while ms > 0 {
+            let step = ms.min(20);
+            ms -= step;
+            let dt = step as f32 / 1000.0;
+            let mut next = std::array::from_fn(|i| self.position[i] + self.velocity[i] * dt);
+            next[1] -= 4.905 * dt * dt;
+            self.velocity[1] -= 9.81 * dt;
+            if (self.velocity[0] != 0.0 || self.velocity[2] != 0.0) && blocked(self.position, next)
+            {
+                self.velocity = [0.0, self.velocity[1].min(0.0), 0.0];
+                continue;
+            }
+            let Some(y) = ground(next[0], next[2]).filter(|v| v.is_finite()) else {
+                return true;
+            };
+            if next[1] <= y {
+                self.position = [next[0], y, next[2]];
+                return true;
+            }
+            self.position = next;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn swimmer_floats_sinks_and_recovers_breath() {
+        let w = Water {
+            level: 20.0,
+            depth: 4.0,
+            fresh: true,
+        };
+        let y = w.swim_height(19., 19., false, 0.5);
+        assert!((y - 19.05).abs() < 0.001);
+        assert!(w.submerged(w.swim_height(y, y, true, 0.5), false));
+        let mut breath = 25.0;
+        assert_eq!(step_breath(&mut breath, true, 24.75), 0.0);
+        assert_eq!(step_breath(&mut breath, true, 0.5), 0.25);
+        assert_eq!(step_breath(&mut breath, false, 1.), 0.0);
+        assert_eq!(breath, 5.0);
+        step_breath(&mut breath, false, 10.);
+        assert_eq!(breath, 25.0);
+    }
+    #[test]
+    fn water_and_traversal_require_matching_placements() {
+        let mut map = Features::default();
+        let b = StaticBuildingCollider {
+            building_oid: 42,
+            min: [30., 9., 0.],
+            max: [40., 10., 1.],
+        };
+        map.insert(Feature::Pond, b.clone());
+        let p = [35., 9., 0.5];
+        let water = map.water(p, 7.).unwrap();
+        assert!(water.fresh && water.swimming(p[1]) && !water.submerged(p[1], false));
+        assert!(water.submerged(p[1], true) && water.submerged(8., false));
+        assert!(map.water(p, 11.).is_none() && map.water([35., 9., 2.], 7.).is_none());
+        assert!(!map.water([5., 0., 5.], -3.).unwrap().fresh);
+        assert!(map.at(Feature::Ladder, p, None, 1.).is_none());
+        map.insert(Feature::Ladder, b.clone());
+        assert!(map.at(Feature::Ladder, p, Some(99), 1.).is_none());
+        assert!(map.at(Feature::Ladder, p, Some(42), 1.).is_some());
+        map.insert(Feature::Barrier, b);
+        assert_eq!(map.barrier_crossed([35., 9., -1.], [35., 9., 2.]), Some(1.));
+        assert_eq!(map.barrier_crossed([45., 9., -1.], [45., 9., 2.]), None);
+    }
+    #[test]
+    fn toss_rises_lands_and_stops_at_obstacles() {
+        let mut item = Toss::new([0.; 3], 0., 0);
+        assert!(!item.advance(400, |_, _| Some(0.), |_, _| false));
+        assert!(item.position[1] > 2.);
+        let mut wall = item;
+        assert!(item.advance(3000, |_, _| Some(0.), |_, _| false));
+        assert!(item.position[2] > 12. && item.position[1] == 0.);
+        assert!(wall.advance(3000, |_, _| Some(0.), |_, p| p[2] >= 5.));
+        assert!(wall.position[2] < 5. && wall.position[1] == 0.);
+    }
+}

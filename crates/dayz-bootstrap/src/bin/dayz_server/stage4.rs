@@ -1,3 +1,5 @@
+mod field;
+mod mobility;
 use super::{
     action_manager::{
         CMD_ACTIONINT_INTERRUPT, DecodedUdt, PlayerActionState, ResolvedActionKind,
@@ -137,6 +139,7 @@ use dayz_session::{
     },
 };
 use dayz_world::{
+    traversal::Toss,
     AiBrainState, AiPlayerTarget, CeLootSpawner, CreatureAiEvent, CreatureAiWorld, CreatureKind,
     DetourNavMesh, MeleeHit, NetId, PlayerSpawnRequest, RayHit, StaticBuildingColliderIndex,
     StaticBuildingDoorIndex, TerrainHeightfield, WorldReplicationRuntime,
@@ -674,6 +677,8 @@ pub(super) struct Stage4Coordinator {
     pub session_hands_item: HashMap<SessionId, u64>,
     pub weapon_states: HashMap<NetId, WeaponRuntimeState>,
     pub magazine_ammo: HashMap<NetId, u16>,
+    throws: HashMap<NetId, (Toss, f32)>,
+    field: field::FieldState,
     pub item_health: HashMap<NetId, f32>,
     pub active_energy_items: HashMap<NetId, ActiveEnergyItemState>,
     pub fireplaces: HashMap<NetId, FireplaceState>,
@@ -843,6 +848,14 @@ fn update_session_rolling_speed(
     sess.measured_h_speed
 }
 
+fn consumption_rate(effect: ConsumableEffect, capacity: f32) -> f32 {
+    match effect {
+        ConsumableEffect::Drink { .. } => 100.0,
+        ConsumableEffect::Eat { .. } if capacity >= 300.0 => 50.0,
+        _ => 25.0,
+    }
+}
+
 impl Stage4Coordinator {
     pub(super) fn new(
         pbo_engine: Option<PboVerificationEngine>,
@@ -979,6 +992,8 @@ impl Stage4Coordinator {
             session_hands_item: HashMap::new(),
             weapon_states: HashMap::new(),
             magazine_ammo: HashMap::new(),
+            throws: HashMap::new(),
+            field: Default::default(),
             item_health: HashMap::new(),
             active_energy_items: HashMap::new(),
             fireplaces: HashMap::new(),
@@ -2743,6 +2758,15 @@ impl Stage4Coordinator {
                             }
                         };
                         self.world_runtime.set_item_location(item_net_id, loc);
+                        if let Some(donor) = item.donor {
+                            self.field.blood.insert(live_oid, donor);
+                        }
+                        if item.contaminated {
+                            self.field.contaminated.insert(live_oid);
+                        }
+                        if item.wetness01 > 0.0 {
+                            self.field.wetness.insert(live_oid, item.wetness01);
+                        }
                         let hp100 = (item.health01 * 100.0).clamp(0.0, 100.0);
                         self.item_health.insert(item_net_id, hp100);
                         if item.health01 < 0.999 {
@@ -3243,6 +3267,14 @@ impl Stage4Coordinator {
                     (false, None)
                 };
             tree.push(PersistedInventoryItem {
+                donor: self.field.blood.get(&obj.object_id).copied(),
+                contaminated: self.field.contaminated.contains(&obj.object_id),
+                wetness01: self
+                    .field
+                    .wetness
+                    .get(&obj.object_id)
+                    .copied()
+                    .unwrap_or_default(),
                 local_id,
                 parent_local_id,
                 classname: obj.shape.clone(),
@@ -3559,6 +3591,8 @@ impl Stage4Coordinator {
     ) {
         let despawned_oid = self.world_runtime.registry().get(net_id).map(|o| o.object_id);
         if let Some(oid) = despawned_oid {
+            self.field.remove(oid);
+            self.throws.remove(&net_id);
             self.session_hands_item
                 .retain(|_, &mut held_oid| held_oid != oid);
         }
@@ -3891,7 +3925,7 @@ impl Stage4Coordinator {
                 s.fall_descending_ticks = 0;
             }
             let raw_height = (peak_y - pos[1]).max(0.0);
-            let eff_height = if pos[1] <= 0.1 && terrain_h <= 0.1 {
+            let eff_height = if self.water_at(pos).is_some_and(|w| w.swimming(pos[1])) {
                 raw_height * 0.5
             } else {
                 raw_height
@@ -4734,6 +4768,7 @@ impl Stage4Coordinator {
             return;
         };
 
+        self.db_dirty = true;
         let mut should_delete = consume_all;
         if consume_qty > 0.0
             && !consume_all
@@ -4757,11 +4792,10 @@ impl Stage4Coordinator {
         if !should_delete && damage_hp > 0.0 {
             let hp = self.item_health.entry(item_net_id).or_insert(100.0);
             *hp = (*hp - damage_hp).max(0.0);
-            if *hp <= 0.0 {
-                let _ = self
-                    .world_runtime
-                    .mark_entity_destroyed(item_net_id, now_ms);
-            }
+            let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
+            let _ = self
+                .world_runtime
+                .set_entity_health(item_net_id, level, ruined, now_ms);
         }
 
         if should_delete {
@@ -4818,18 +4852,60 @@ impl Stage4Coordinator {
         let a_entry = to_input(main_item_oid);
         let b_entry = to_input(target_oid);
 
+        // The actor may supply either order. Keep the donor on the bag through
+        // IV assembly and consume the whole filled bag, not one ml of blood.
+        let mut donor = None;
+        if let (Some((a, first)), Some((b, second))) = (&a_entry, &b_entry) {
+            if a == b || self.accessible(sid, *a).is_none() || self.accessible(sid, *b).is_none() {
+                return;
+            }
+            for (oid, input, other_oid, other) in [(*a, first, *b, second), (*b, second, *a, first)]
+            {
+                if input.classname.eq_ignore_ascii_case("PurificationTablets")
+                    && field::vessel(&other.classname)
+                {
+                    if input.quantity.unwrap_or(0.0) >= 1.0
+                        && self.field.contaminated.remove(&other_oid)
+                    {
+                        self.apply_item_wear_or_consume(server, sid, oid, 1.0, false, 0.0, now_ms);
+                        self.db_dirty = true;
+                    }
+                    return;
+                }
+                if other.classname.eq_ignore_ascii_case("StartKitIV")
+                    && input.classname.eq_ignore_ascii_case("BloodBagFull")
+                    && input.quantity == Some(500.0)
+                {
+                    donor = self.field.blood.get(&oid).copied();
+                }
+            }
+        }
         let (out_cls, out_cnt, out_qty_override) = if let Some(outcome) = execute_crafting(
             recipe_id,
             a_entry.as_ref().map(|(_, i)| i),
             b_entry.as_ref().map(|(_, i)| i),
         ) {
+            if outcome.recipe_id == 78 && donor.is_none() {
+                return;
+            }
+            if outcome.recipe_id == 75 {
+                let has = |cls: &str| {
+                    [&a_entry, &b_entry]
+                        .into_iter()
+                        .flatten()
+                        .any(|(_, item)| item.classname.eq_ignore_ascii_case(cls))
+                };
+                if !has("SalineBag") || !has("StartKitIV") {
+                    return;
+                }
+            }
             if let Some((a_oid, _)) = &a_entry {
                 self.apply_item_wear_or_consume(
                     server,
                     sid,
                     *a_oid,
                     outcome.consume_a_qty,
-                    outcome.consume_all_a,
+                    outcome.consume_all_a || matches!(outcome.recipe_id, 75 | 78),
                     outcome.damage_a_hp,
                     now_ms,
                 );
@@ -4840,7 +4916,7 @@ impl Stage4Coordinator {
                     sid,
                     *b_oid,
                     outcome.consume_b_qty,
-                    outcome.consume_all_b,
+                    outcome.consume_all_b || matches!(outcome.recipe_id, 75 | 78),
                     outcome.damage_b_hp,
                     now_ms,
                 );
@@ -4876,6 +4952,11 @@ impl Stage4Coordinator {
                     self.world_runtime.register_item_quantity(new_net_id, q_state);
                 }
                 if let Some(obj) = self.world_runtime.registry().get(new_net_id) {
+                    if out_cls.eq_ignore_ascii_case("BloodBagIV")
+                        && let Some(bt) = donor
+                    {
+                        self.field.blood.insert(obj.object_id, bt);
+                    }
                     if let Some(store) = self.world_store.as_mut() {
                         let _ = store.upsert(PersistedWorldObject {
                             object_id: obj.object_id,
@@ -4885,7 +4966,11 @@ impl Stage4Coordinator {
                             yaw,
                             health01: 1.0,
                             state_flags: 0,
-                            payload: Vec::new(),
+                            payload: self
+                                .field
+                                .blood
+                                .get(&obj.object_id)
+                                .map_or_else(Vec::new, |bt| vec![b'I', b'V', 1, bt.as_u8()]),
                         });
                         self.world_store_dirty = true;
                     }
@@ -4905,32 +4990,6 @@ impl Stage4Coordinator {
         }
         self.force_replication_refresh = true;
         self.db_dirty = true;
-    }
-
-    fn is_near_ladder_structure(&self, pos: [f32; 3], target_oid: Option<u64>) -> bool {
-        if let Some(oid) = target_oid.filter(|&o| o != 0) {
-            if let Some((inst, _)) = self.static_building_doors.get_building(oid) {
-                let d2 = (inst.position[0] - pos[0]).powi(2)
-                    + (inst.position[2] - pos[2]).powi(2);
-                if d2 <= 25.0 * 25.0 {
-                    return true;
-                }
-            }
-            if let Some(obj) = self.world_runtime.registry().get_by_object_id(oid) {
-                let d2 = (obj.position[0] - pos[0]).powi(2)
-                    + (obj.position[2] - pos[2]).powi(2);
-                if d2 <= 25.0 * 25.0 {
-                    return true;
-                }
-            }
-        }
-        if self.static_building_colliders.has_collider_near(pos, 12.0) {
-            return true;
-        }
-        self.base_structures.values().any(|st| {
-            let d2 = (st.position[0] - pos[0]).powi(2) + (st.position[2] - pos[2]).powi(2);
-            d2 <= 12.0 * 12.0
-        })
     }
 
     fn set_climbing_ladder(&mut self, session: SessionId, climbing: bool, anchor: Option<[f32; 3]>) {
@@ -5070,6 +5129,10 @@ impl Stage4Coordinator {
         }
         let hp = self.item_health.entry(target_net_id).or_insert(50.0);
         *hp = (*hp + 35.0).clamp(0.0, 100.0);
+        let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
+        let _ = self
+            .world_runtime
+            .set_entity_health(target_net_id, level, ruined, now_ms);
         self.db_dirty = true;
     }
 
@@ -5090,116 +5153,76 @@ impl Stage4Coordinator {
         finished_by_time: bool,
         now_ms: u64,
     ) {
-        let resolved_item = main_item_oid
-            .or_else(|| self.session_hands_item.get(&actor_sid).copied())
-            .and_then(|oid| {
-                self.world_runtime
-                    .registry()
-                    .get_by_object_id(oid)
-                    .map(|obj| (obj.net_id, oid))
-            });
+        let Some(item_oid) = main_item_oid else {
+            return;
+        };
+        let Some(obj) = self.world_runtime.registry().get_by_object_id(item_oid) else {
+            return;
+        };
+        let item_net_id = obj.net_id;
+        let vessel = field::vessel(&obj.shape);
+        let qty = self.world_runtime.item_quantity(item_net_id);
         let is_bandage = matches!(eff, ConsumableEffect::Medical(MedicalAction::Bandage { .. }));
-        if let Some((item_net_id, item_oid)) = resolved_item
-            && let Some(qty_state) = self.world_runtime.item_quantity(item_net_id)
-        {
-            let units_per_sec = match eff {
-                ConsumableEffect::Eat { .. } => {
-                    if qty_state.quantity_max >= 300.0 {
-                        50.0
-                    } else {
-                        25.0
-                    }
-                }
-                ConsumableEffect::Drink { .. } => 100.0,
-                ConsumableEffect::Medical(MedicalAction::Bandage { .. }) => {
-                    if qty_state.quantity_max <= 10.0 {
-                        0.4
-                    } else {
-                        50.0
-                    }
-                }
-                _ => 25.0,
-            };
-            let drain = (units_per_sec * dt_secs).min(qty_state.quantity);
-            let frac = if qty_state.quantity_max > 0.0 {
-                (drain / qty_state.quantity_max).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if let Ok((remaining_qty, upd_pkt_opt)) = self
-                .world_runtime
-                .consume_item_quantity(item_net_id, drain, now_ms)
-            {
-                match eff {
-                    ConsumableEffect::Eat {
-                        energy,
-                        water,
-                        blood,
-                    } => {
-                        let _ = self.apply_player_consumable(
-                            server,
-                            target_sid,
-                            ConsumableEffect::Eat {
-                                energy: energy * frac,
-                                water: water * frac,
-                                blood: blood * frac,
-                            },
-                        );
-                    }
-                    ConsumableEffect::Drink { water } => {
-                        let _ = self.apply_player_consumable(
-                            server,
-                            target_sid,
-                            ConsumableEffect::Drink {
-                                water: water * frac,
-                            },
-                        );
-                    }
-                    other if remaining_qty <= 0.01 || finished_by_time => {
-                        self.apply_consumed_item_medical_effects(
-                            target_sid,
-                            Some(item_oid),
-                            is_bandage,
-                        );
-                        let _ = self.apply_player_consumable(server, target_sid, other);
-                    }
-                    _ => {}
-                }
-                if remaining_qty <= 0.01 {
-                    if remaining_qty > 0.0 {
-                        let _ = self.world_runtime.set_item_quantity(item_net_id, 0.0, now_ms);
-                    }
-                    if let Some(sess) = self.sessions.get_mut(&actor_sid) {
-                        sess.action_state = PlayerActionState::Idle;
-                    }
-                    if self.session_hands_item.get(&actor_sid) == Some(&item_oid) {
-                        self.session_hands_item.remove(&actor_sid);
-                    }
-                    if let Ok(sj_pkt) =
-                        ReplicationMessage::SyncJuncture(SyncJunctureMsg::delete_item(item_oid))
-                            .encode_framed()
-                    {
-                        let _ = server.send_reliable_game_message(actor_sid, &sj_pkt);
-                    }
-                    self.despawn_and_broadcast_delete(server, item_net_id, Some(actor_sid));
-                    if let Some(store) = self.world_store.as_mut()
-                        && store.remove(item_oid).is_some()
-                    {
-                        self.world_store_dirty = true;
-                    }
-                    self.db_dirty = true;
-                } else if let Some(upd_pkt) = upd_pkt_opt {
-                    self.broadcast_bubble_reliable_for_net_id(
-                        server,
-                        item_net_id,
-                        Some(actor_sid),
-                        &upd_pkt,
-                    );
-                }
+        if is_bandage || qty.is_none() {
+            if finished_by_time {
+                self.apply_consumed_item_medical_effects(target_sid, item_oid, is_bandage, 1.0);
+                let _ = self.apply_player_consumable(server, target_sid, eff);
+                self.apply_item_wear_or_consume(
+                    server,
+                    actor_sid,
+                    item_oid,
+                    1.0,
+                    qty.is_none(),
+                    0.0,
+                    now_ms,
+                );
             }
-        } else if finished_by_time {
-            self.apply_consumed_item_medical_effects(target_sid, main_item_oid, is_bandage);
-            let _ = self.apply_player_consumable(server, target_sid, eff);
+            return;
+        }
+        let Some(qty) = qty else { return };
+        let rate = consumption_rate(eff, qty.quantity_max);
+        let drain = (rate * dt_secs).min(qty.quantity);
+        if drain <= 0.0 || qty.quantity_max <= 0.0 {
+            return;
+        }
+        let fraction = drain / qty.quantity_max;
+        let portion = match eff {
+            ConsumableEffect::Eat {
+                energy,
+                water,
+                blood,
+            } => ConsumableEffect::Eat {
+                energy: energy * fraction,
+                water: water * fraction,
+                blood: blood * fraction,
+            },
+            ConsumableEffect::Drink { water } => ConsumableEffect::Drink {
+                water: water * fraction,
+            },
+            _ => return,
+        };
+        let Ok((remaining, packet)) =
+            self.world_runtime
+                .consume_item_quantity(item_net_id, drain, now_ms)
+        else {
+            return;
+        };
+        self.apply_consumed_item_medical_effects(target_sid, item_oid, false, fraction);
+        let _ = self.apply_player_consumable(server, target_sid, portion);
+        if remaining <= 0.01 {
+            if let Some(s) = self.sessions.get_mut(&actor_sid) {
+                s.action_state = PlayerActionState::Idle;
+            }
+            if !vessel {
+                self.apply_item_wear_or_consume(
+                    server, actor_sid, item_oid, 0.0, true, 0.0, now_ms,
+                );
+                return;
+            }
+            self.field.contaminated.remove(&item_oid);
+        }
+        if let Some(pkt) = packet {
+            self.broadcast_bubble_reliable_for_net_id(server, item_net_id, Some(actor_sid), &pkt);
         }
     }
 
@@ -5414,9 +5437,18 @@ impl Stage4Coordinator {
                             l
                         });
                     }
+                    if bs.kind == BaseStructureKind::Tent && bs.has_base {
+                        self.field.deployed.insert(live_oid);
+                    }
                     self.base_structures.insert(net_id, bs);
                 }
                 WorldObjectKind::DynamicLoot => {
+                    if persisted.classname.eq_ignore_ascii_case("BloodBagIV")
+                        && let [b'I', b'V', 1, donor] = persisted.payload.as_slice()
+                        && let Some(donor) = BloodType::from_u8(*donor)
+                    {
+                        self.field.blood.insert(live_oid, donor);
+                    }
                     if let Some((chambered, is_jammed, mode_idx, hp, ammo, mag_oid)) =
                         decode_world_weapon_payload(&persisted.payload)
                     {
@@ -5502,23 +5534,6 @@ impl Stage4Coordinator {
         }
     }
 
-    fn resolve_target_player_session(
-        &self,
-        fallback_session: SessionId,
-        target_oid: Option<u64>,
-    ) -> SessionId {
-        if let Some(toid) = target_oid.filter(|&o| o != 0)
-            && let Some(target_sess) = self
-                .sessions
-                .values()
-                .find(|s| s.world_object_id == Some(toid))
-                .map(|s| s.session)
-        {
-            return target_sess;
-        }
-        fallback_session
-    }
-
     fn execute_medical_action<
         I: DatagramIo,
         N: ControlNotifier,
@@ -5528,13 +5543,16 @@ impl Stage4Coordinator {
         &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         actor_session: SessionId,
+        action_id: i32,
         kind: ResolvedActionKind,
         main_item_oid: Option<u64>,
         target_oid: Option<u64>,
         now_ms: u64,
         journal: Option<&Journal>,
     ) {
-        let target_sess = self.resolve_target_player_session(actor_session, target_oid);
+        let Some(target_sess) = self.patient(actor_session, action_id, target_oid) else {
+            return;
+        };
         let item_oid = main_item_oid
             .filter(|&o| o != 0)
             .or_else(|| self.session_hands_item.get(&actor_session).copied());
@@ -5549,11 +5567,51 @@ impl Stage4Coordinator {
         };
 
         let mut consume_used_item = false;
+        let mut dose = 0.0;
+        let mut collected = None;
         let mut emit_broken_legs: Option<u8> = None;
         let mut pulse_feedback: Option<String> = None;
 
         if let Some(sim) = self.enforce_mission.player_sim_mut(&target_uid) {
             match kind {
+                ResolvedActionKind::Treatment => match action_id {
+                    4 | 5 => {
+                        pulse_feedback =
+                            Some(format!("Temperature {:.1} °C", sim.vitals.temperature_c))
+                    }
+                    94 | 95 => {
+                        pulse_feedback =
+                            Some(format!("Blood type {}", sim.medical.blood_type.label()));
+                        consume_used_item = true;
+                    }
+                    100 | 101 => {
+                        collected = sim.medical.collect_blood(&mut sim.vitals);
+                        consume_used_item = collected.is_some();
+                    }
+                    102 | 103 => {
+                        pulse_feedback = Some(format!(
+                            "Sample blood type {}",
+                            sim.medical.blood_type.label()
+                        ));
+                        consume_used_item = true;
+                    }
+                    92 | 93 | 158 if sim.is_unconscious => {
+                        let reduction = if action_id == 158 { 25.0 } else { 60.0 };
+                        sim.vitals.shock = (sim.vitals.shock - reduction).max(0.0);
+                    }
+                    _ if sim.medical.apply_medicine(&mut sim.vitals, &item_cls) => {
+                        if matches!(action_id, 29..=34) {
+                            consume_used_item = true;
+                        } else {
+                            dose = if matches!(action_id, 6 | 7) {
+                                10.0
+                            } else {
+                                1.0
+                            };
+                        }
+                    }
+                    _ => {}
+                },
                 ResolvedActionKind::Splint => {
                     if sim.medical.apply_splint() {
                         consume_used_item = true;
@@ -5568,6 +5626,7 @@ impl Stage4Coordinator {
                     };
                     sim.medical.apply_restraint(&cls);
                     sim.is_restrained = true;
+                    consume_used_item = true;
                 }
                 ResolvedActionKind::Unrestrain => {
                     if sim.medical.struggle_or_unrestrain(1.0, true) {
@@ -5579,7 +5638,11 @@ impl Stage4Coordinator {
                     if low.contains("saline") {
                         sim.medical.apply_transfusion(&mut sim.vitals, None, 500.0);
                     } else {
-                        let donor_bt = BloodType::from_uid_deterministic(&target_uid);
+                        let Some(donor_bt) =
+                            item_oid.and_then(|oid| self.field.blood.get(&oid).copied())
+                        else {
+                            return;
+                        };
                         sim.medical
                             .apply_transfusion(&mut sim.vitals, Some(donor_bt), 500.0);
                     }
@@ -5615,6 +5678,35 @@ impl Stage4Coordinator {
                 }
                 _ => {}
             }
+        }
+        if let Some(donor) = collected {
+            let pos = self.sessions[&actor_session].spawn_pos;
+            let Some(oid) = self.spawn_product("BloodBagFull", pos, now_ms) else {
+                if let Some(sim) = self.enforce_mission.player_sim_mut(&target_uid) {
+                    sim.vitals.blood += 500.0;
+                }
+                return;
+            };
+            self.field.blood.insert(oid, donor);
+        }
+        if dose > 0.0
+            && let Some(oid) = item_oid
+        {
+            let tracked = self
+                .world_runtime
+                .registry()
+                .get_by_object_id(oid)
+                .and_then(|obj| self.world_runtime.item_quantity(obj.net_id))
+                .is_some();
+            self.apply_item_wear_or_consume(
+                server,
+                actor_session,
+                oid,
+                dose,
+                !tracked,
+                0.0,
+                now_ms,
+            );
         }
         if let Some(msg_text) = pulse_feedback {
             let msg = ChatMessage {
@@ -5652,38 +5744,38 @@ impl Stage4Coordinator {
     fn apply_consumed_item_medical_effects(
         &mut self,
         session: SessionId,
-        item_oid_opt: Option<u64>,
+        item_oid: u64,
         is_bandage: bool,
+        fraction: f32,
     ) {
         let Some(uid) = self.sessions.get(&session).map(|s| s.uid.clone()) else {
             return;
         };
-        let item_oid = item_oid_opt
-            .filter(|&o| o != 0)
-            .or_else(|| self.session_hands_item.get(&session).copied());
-        let item_cls = item_oid
-            .and_then(|oid| self.world_runtime.registry().get_by_object_id(oid))
-            .map(|o| o.shape.clone())
-            .unwrap_or_default();
-        if item_cls.is_empty() {
+        let Some(item) = self.world_runtime.registry().get_by_object_id(item_oid) else {
             return;
-        }
-        let low = item_cls.to_ascii_lowercase();
+        };
+        let low = item.shape.to_ascii_lowercase();
         let Some(sim) = self.enforce_mission.player_sim_mut(&uid) else {
             return;
         };
-        let _ = sim.medical.apply_medicine(&mut sim.vitals, &item_cls);
         if is_bandage && (low == "rag" || low.starts_with("rag_")) {
-            // Unsterilized rags carry wound infection risk when bandaging bleeding wounds.
             sim.medical.trigger_disease(DiseaseKind::WoundInfection, 0.35);
-        } else if (low.ends_with("steakmeat")
-            || low.ends_with("filletmeat")
-            || low == "chickenbreastmeat")
-            && !low.contains("baked")
-            && !low.contains("boiled")
-            && !low.contains("dried")
-        {
-            sim.medical.trigger_disease(DiseaseKind::Salmonella, 0.35);
+        } else if !is_bandage {
+            use dayz_enforce::fireplace::FoodStageType;
+            let cooked = self
+                .fireplaces
+                .values()
+                .flat_map(|fp| &fp.cooking_slots)
+                .any(|slot| {
+                    slot.item_oid == item_oid
+                        && matches!(
+                            slot.stage,
+                            FoodStageType::Baked | FoodStageType::Boiled | FoodStageType::Dried
+                        )
+                });
+            let name = if cooked { format!("{low}_cooked") } else { low };
+            sim.medical
+                .ingest(&name, self.field.contaminated.contains(&item_oid), fraction);
         }
     }
 
@@ -7848,9 +7940,6 @@ impl Stage4Coordinator {
                 st.last_sync_ms = now_ms;
                 dirty_energy_syncs.push((item_net_id, st.clone()));
             }
-            if !st.switched_on {
-                finished_energy_items.push(item_net_id);
-            }
         }
         for net_id in finished_energy_items {
             self.active_energy_items.remove(&net_id);
@@ -7858,6 +7947,7 @@ impl Stage4Coordinator {
 
         let mut sync_sessions = Vec::new();
         let mut killed_sessions = Vec::new();
+        let mut garment_updates = Vec::new();
         let mut unconscious_driver_oids = Vec::new();
         let mut medical_junctures: Vec<(SessionId, Vec<u8>)> = Vec::new();
         let gas_zones: Vec<([f32; 3], f32)> = self
@@ -7903,29 +7993,74 @@ impl Stage4Coordinator {
             if sess.near_heat_source && !near_heat {
                 sess.near_heat_source = false;
             }
-            let submerged = sess.seated_vehicle_oid.is_none()
-                && sess.spawn_pos[1] < -0.5
-                && terrain_ref
-                    .and_then(|tf| tf.height_at(sess.spawn_pos[0], sess.spawn_pos[2]).ok())
-                    .is_some_and(|h| h < -1.2);
+            let p = sess.spawn_pos;
+            let water = terrain_ref
+                .filter(|_| sess.seated_vehicle_oid.is_none())
+                .and_then(|tf| tf.height_at(p[0], p[2]).ok())
+                .and_then(|bed| self.static_building_colliders.features.water(p, bed));
+            let swimming = water.is_some_and(|w| w.swimming(p[1]));
             let in_gas_zone = gas_zones.iter().any(|&(zp, r)| {
                 let dx = sess.spawn_pos[0] - zp[0];
                 let dz = sess.spawn_pos[2] - zp[2];
                 dx * dx + dz * dz <= r * r
             });
-            let has_world_mask = sess.world_net_id.is_some_and(|pnid| {
-                self.world_runtime
-                    .registry()
-                    .children_of(pnid)
-                    .iter()
-                    .filter_map(|&cid| self.world_runtime.registry().get(cid))
-                    .any(|o| {
-                        let low = o.shape.to_ascii_lowercase();
-                        low.contains("gasmask")
+            let mut has_world_mask = false;
+            let mut insulation = 0.0f32;
+            let mut condition = 0.0;
+            let mut wetness = 0.0;
+            let mut worn = 0;
+            if let Some(player) = sess.world_net_id {
+                for &cid in self.world_runtime.registry().children_of(player) {
+                    if !matches!(
+                        self.world_runtime.item_location(cid),
+                        Some(CreateLocation::Attachment { .. })
+                    ) {
+                        continue;
+                    }
+                    let Some(item) = self.world_runtime.registry().get(cid) else {
+                        continue;
+                    };
+                    let low = item.shape.to_ascii_lowercase();
+                    let hp = self.item_health.entry(cid).or_insert(100.0);
+                    let previous_level = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
+                    if *hp > 0.0
+                        && (low.contains("gasmask")
                             || low.contains("gp5")
                             || low.contains("airbornemask")
-                    })
-            });
+                            || low.contains("respirator"))
+                    {
+                        has_world_mask = true;
+                        if in_gas_zone {
+                            *hp = (*hp - 0.3 * dt_secs).max(0.0);
+                        }
+                    }
+                    if sess.measured_h_speed > 0.5
+                        && (low.contains("boots") || low.contains("shoes"))
+                    {
+                        *hp = (*hp - 0.002 * sess.measured_h_speed * dt_secs).max(0.0);
+                    }
+                    let current_level = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
+                    if current_level != previous_level {
+                        garment_updates.push((cid, current_level));
+                    }
+                    let Some(warmth) = field::warmth(&low) else {
+                        continue;
+                    };
+                    let wet = self.field.wetness.entry(item.object_id).or_default();
+                    *wet = dayz_enforce::survival::garment_wetness(
+                        *wet,
+                        swimming,
+                        near_heat,
+                        fp_drying_rate,
+                        rain_01,
+                        dt_secs,
+                    );
+                    wetness += *wet;
+                    insulation += warmth;
+                    condition += *hp / 100.0;
+                    worn += 1;
+                }
+            }
             let god_mode = sess.god_mode;
             let Some(sim) = self.enforce_mission.player_sim_mut(&sess.uid) else {
                 continue;
@@ -7933,15 +8068,34 @@ impl Stage4Coordinator {
             if !sim.vitals.is_alive() {
                 continue;
             }
+            sim.medical.clothing_insulation = insulation.min(1.0);
+            sim.medical.clothing_durability01 = condition / worn.max(1) as f32;
+            let submerged = water.is_some_and(|w| w.submerged(p[1], sim.is_unconscious));
+            if worn > 0 {
+                sim.medical.clothing_wetness01 = wetness / worn as f32;
+            } else {
+                sim.medical.clothing_wetness01 = dayz_enforce::survival::garment_wetness(
+                    sim.medical.clothing_wetness01,
+                    swimming,
+                    near_heat,
+                    fp_drying_rate,
+                    rain_01,
+                    dt_secs,
+                );
+            }
             if god_mode {
                 sim.vitals.health = 100.0;
                 sim.vitals.blood = 5000.0;
                 sim.vitals.shock = 0.0;
                 sim.vitals.bleeding_sources = 0;
                 sim.is_unconscious = false;
-            } else if submerged {
-                sess.breath_remaining_secs = (sess.breath_remaining_secs - dt_secs).max(0.0);
-                if sess.breath_remaining_secs <= 0.0 {
+            } else {
+                let drowning = dayz_world::traversal::step_breath(
+                    &mut sess.breath_remaining_secs,
+                    submerged,
+                    dt_secs,
+                );
+                if drowning > 0.0 {
                     let mut no_armor = ArmorProfile::none();
                     let drown_req = HitDamageRequest::from_melee(
                         None,
@@ -7949,49 +8103,34 @@ impl Stage4Coordinator {
                         HitZone::Torso,
                         DamageType::Drowning,
                         MeleeProfile {
-                            health_damage: 10.0 * dt_secs,
+                            health_damage: 10.0 * drowning,
                             blood_damage: 0.0,
-                            shock_damage: 4.0 * dt_secs,
+                            shock_damage: 4.0 * drowning,
                             bleed_probability: 0.0,
                         },
                         self.ai_ticks,
                     );
                     let _ = resolve_hit_against_player(&mut sim.vitals, &mut no_armor, &drown_req);
                 }
-            } else if sess.spawn_pos[1] >= -0.3 {
-                sess.breath_remaining_secs = (sess.breath_remaining_secs + 5.0 * dt_secs).min(25.0);
             }
-            if !god_mode && in_gas_zone {
-                let has_sim_mask = has_world_mask
-                    || sim.inventory.iter().any(|item| {
-                        if item.slot != ItemSlot::Mask {
-                            return false;
-                        }
-                        let low = item.classname.to_ascii_lowercase();
-                        low.contains("gasmask")
-                            || low.contains("gp5")
-                            || low.contains("airbornemask")
-                            || low.contains("respirator")
-                    });
-                if !has_sim_mask {
-                    let mut no_armor = ArmorProfile::none();
-                    let chem_req = HitDamageRequest::from_melee(
-                        None,
-                        sess.dpnid.max(1) as u32,
-                        HitZone::Torso,
-                        DamageType::Chemical,
-                        MeleeProfile {
-                            health_damage: 3.5 * dt_secs,
-                            blood_damage: 15.0 * dt_secs,
-                            shock_damage: 2.0 * dt_secs,
-                            bleed_probability: 0.0,
-                        },
-                        self.ai_ticks ^ 0x4741_5300,
-                    );
-                    let _ = resolve_hit_against_player(&mut sim.vitals, &mut no_armor, &chem_req);
-                    sim.medical
-                        .trigger_disease(DiseaseKind::ChemicalPoisoning, 0.25);
-                }
+            if !god_mode && in_gas_zone && !has_world_mask {
+                let mut no_armor = ArmorProfile::none();
+                let chem_req = HitDamageRequest::from_melee(
+                    None,
+                    sess.dpnid.max(1) as u32,
+                    HitZone::Torso,
+                    DamageType::Chemical,
+                    MeleeProfile {
+                        health_damage: 3.5 * dt_secs,
+                        blood_damage: 15.0 * dt_secs,
+                        shock_damage: 2.0 * dt_secs,
+                        bleed_probability: 0.0,
+                    },
+                    self.ai_ticks ^ 0x4741_5300,
+                );
+                let _ = resolve_hit_against_player(&mut sim.vitals, &mut no_armor, &chem_req);
+                sim.medical
+                    .trigger_disease(DiseaseKind::ChemicalPoisoning, 0.25 * dt_secs);
             }
             let stamina_handler = self.session_stamina.entry(sess.session).or_default();
             let stomach = self.session_stomach.entry(sess.session).or_default();
@@ -8001,22 +8140,27 @@ impl Stage4Coordinator {
                 stamina_handler,
                 stomach,
                 &self.environment,
-                sess.activity,
+                if swimming && sess.measured_h_speed > 0.35 {
+                    ActivityLevel::Sprint
+                } else {
+                    sess.activity
+                },
                 aiming,
                 near_heat,
                 dt_secs,
             );
-            let med_outcome = sim.medical.step(
-                &mut sim.vitals,
-                rain_01,
-                near_heat,
-                fp_drying_rate,
-                dt_secs,
-            );
+            let med_outcome =
+                sim.medical
+                    .step_with_worn_clothing(&mut sim.vitals, rain_01, near_heat, dt_secs);
             sim.is_restrained = sim.medical.restraint_classname.is_some();
             sess.stamina = outcome.base.stamina;
             sim.is_unconscious =
-                outcome.base.alive && (outcome.base.unconscious || sim.vitals.shock >= 75.0);
+                !god_mode && sim.medical.unconscious(&sim.vitals, sim.is_unconscious);
+            if sim.is_unconscious {
+                sess.action_state = PlayerActionState::Idle;
+                sess.climbing_ladder = false;
+                sess.ladder_anchor_pos = None;
+            }
 
             if sim.is_unconscious != sess.last_synced_unconscious {
                 sess.last_synced_unconscious = sim.is_unconscious;
@@ -8051,6 +8195,11 @@ impl Stage4Coordinator {
                 }
             }
             sess.last_synced_modifier_mask = med_outcome.modifier_sync_mask;
+            if med_outcome.triggered_symptom == Some(SymptomEventKind::Vomit) {
+                stomach.stomach_energy *= 0.25;
+                stomach.stomach_water *= 0.25;
+                stomach.stomach_volume *= 0.25;
+            }
             if let Some(sym) = med_outcome.triggered_symptom
                 && let Some(oid) = sess.world_object_id
             {
@@ -8078,6 +8227,11 @@ impl Stage4Coordinator {
                     killed_sessions.push((sess.session, sess.dpnid, oid));
                 }
             }
+        }
+        for (nid, (level, ruined)) in garment_updates {
+            let _ = self
+                .world_runtime
+                .set_entity_health(nid, level, ruined, now_ms);
         }
         for (sess_id, pkt) in medical_junctures {
             let _ = server.send_reliable_game_message(sess_id, &pkt);
@@ -9175,6 +9329,7 @@ impl Stage4Coordinator {
         journal: &Journal,
     ) {
         let now_ms = self.elapsed_ms();
+        self.tick_throws(now_ms);
         let now_secs = (now_ms as f64) / 1000.0;
 
         // 1. Fail-closed PBO verification timeouts (zero allocation in common idle case).
@@ -9298,6 +9453,7 @@ impl Stage4Coordinator {
             let surv_dt_secs = ((surv_dt_ms as f32) / 1000.0).clamp(0.05, 1.0);
             self.last_survival_tick_ms = now_ms;
             self.step_survival(server, now_ms, surv_dt_secs, journal);
+            self.tick_field(now_ms);
             self.tick_continuous_actions(server, now_ms);
             self.tick_armed_explosives(server, now_ms, journal);
         }
@@ -10137,67 +10293,47 @@ impl Stage4Coordinator {
         server: &mut ServerInputRuntime<I, N, A, C>,
         now_ms: u64,
     ) {
-        let sessions: Vec<SessionId> = self.sessions.keys().copied().collect();
-        let mut ready: Vec<(
-            SessionId,
-            i32,
-            ResolvedActionKind,
-            Option<u64>,
-            Option<u64>,
-            Option<i32>,
-            Option<String>,
-            f32,
-            bool,
-        )> = Vec::new();
-        for sid in sessions {
-            let Some(sess) = self.sessions.get_mut(&sid) else {
-                continue;
-            };
-            let PlayerActionState::Active(ref mut active) = sess.action_state else {
-                continue;
-            };
-            let dt_ms = now_ms.saturating_sub(active.last_tick_ms);
-            let finished_by_time = now_ms.saturating_sub(active.started_ms) >= active.duration_ms;
-            if dt_ms < 200 && !finished_by_time {
-                continue;
-            }
-            active.last_tick_ms = now_ms;
-            let dt_secs = (dt_ms.max(1) as f32 / 1000.0).clamp(0.05, 5.0);
+        let ready: Vec<_> = self
+            .sessions
+            .iter_mut()
+            .filter_map(|(&sid, sess)| sess.action_state.advance(now_ms).map(|step| (sid, step)))
+            .collect();
+        for (sid, (active, dt_secs, finished_by_time)) in ready {
             let action_id = active.action_id;
             let kind = active.kind;
             let main_item_oid = active.main_item_oid.filter(|&o| o != 0);
             let target_oid = active.target_oid.filter(|&o| o != 0);
             let recipe_id = active.recipe_id;
-            let part_type = active.part_type.clone();
-            let is_tracked_quantity_consumable = matches!(
-                kind,
-                ResolvedActionKind::Consumable(_)
-                    | ResolvedActionKind::ForceFeedTarget(_)
-                    | ResolvedActionKind::BandageTarget
-            ) && main_item_oid
-                .and_then(|oid| self.world_runtime.registry().get_by_object_id(oid))
-                .and_then(|obj| self.world_runtime.item_quantity(obj.net_id))
-                .is_some();
-            if finished_by_time && !is_tracked_quantity_consumable {
-                sess.action_state = PlayerActionState::Idle;
-            }
-            ready.push((
+            let part_type = active.part_type;
+            if !self.validate_use(
                 sid,
                 action_id,
                 kind,
                 main_item_oid,
                 target_oid,
-                recipe_id,
-                part_type,
-                dt_secs,
-                finished_by_time,
-            ));
-        }
-
-        for (sid, action_id, kind, main_item_oid, target_oid, recipe_id, part_type, dt_secs, finished_by_time) in
-            ready
-        {
+                active.cursor_hit_pos,
+            ) {
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.action_state = PlayerActionState::Idle;
+                }
+                if kind == ResolvedActionKind::EnterLadder {
+                    self.set_climbing_ladder(sid, false, None);
+                }
+                continue;
+            }
             match kind {
+                ResolvedActionKind::Field if finished_by_time => {
+                    self.finish_field(
+                        server,
+                        sid,
+                        action_id,
+                        main_item_oid,
+                        target_oid,
+                        active.cursor_hit_pos,
+                        active.component_idx,
+                        now_ms,
+                    );
+                }
                 ResolvedActionKind::Consumable(eff) => {
                     self.step_consumable_action(
                         server,
@@ -10211,7 +10347,9 @@ impl Stage4Coordinator {
                     );
                 }
                 ResolvedActionKind::ForceFeedTarget(eff) => {
-                    let target_sid = self.resolve_target_player_session(sid, target_oid);
+                    let Some(target_sid) = self.patient(sid, action_id, target_oid) else {
+                        continue;
+                    };
                     self.step_consumable_action(
                         server,
                         sid,
@@ -10224,7 +10362,9 @@ impl Stage4Coordinator {
                     );
                 }
                 ResolvedActionKind::BandageTarget => {
-                    let target_sid = self.resolve_target_player_session(sid, target_oid);
+                    let Some(target_sid) = self.patient(sid, action_id, target_oid) else {
+                        continue;
+                    };
                     self.step_consumable_action(
                         server,
                         sid,
@@ -10248,7 +10388,8 @@ impl Stage4Coordinator {
                         && let Some(uid) = self.sessions.get(&sid).map(|s| s.uid.clone())
                         && let Some(sim) = self.enforce_mission.player_sim_mut(&uid)
                     {
-                        sim.medical.trigger_disease(DiseaseKind::Cholera, 0.20);
+                        sim.medical
+                            .trigger_disease(DiseaseKind::Cholera, 0.10 * dt_secs);
                     }
                 }
                 ResolvedActionKind::WashHands => {
@@ -10304,7 +10445,8 @@ impl Stage4Coordinator {
                 ResolvedActionKind::ArmExplosive if finished_by_time => {
                     self.execute_arm_explosive(sid, main_item_oid, target_oid, now_ms);
                 }
-                ResolvedActionKind::Splint
+                ResolvedActionKind::Treatment
+                | ResolvedActionKind::Splint
                 | ResolvedActionKind::Restrain
                 | ResolvedActionKind::Unrestrain
                 | ResolvedActionKind::GiveBloodOrSaline
@@ -10313,6 +10455,7 @@ impl Stage4Coordinator {
                     self.execute_medical_action(
                         server,
                         sid,
+                        action_id,
                         kind,
                         main_item_oid,
                         target_oid,
@@ -10885,15 +11028,6 @@ impl Stage4Coordinator {
         let resolved_desc;
         match &decoded {
             DecodedUdt::StandardActionStart(payload) => {
-                if let Some(ack_id) = payload.ack_id
-                    && let Ok(ack_pkt) = ReplicationMessage::SyncJuncture(SyncJunctureMsg {
-                        juncture_id: SJ_ACTION_ACK_ACCEPT,
-                        params: encode_ack_accept(ack_id),
-                    })
-                    .encode_framed()
-                {
-                    let _ = server.send_reliable_game_message(session, &ack_pkt);
-                }
                 let effective_main_oid = payload
                     .main_item_oid
                     .filter(|&oid| oid != 0)
@@ -10910,22 +11044,54 @@ impl Stage4Coordinator {
                 let tracked_qty = effective_main_oid
                     .and_then(|oid| self.world_runtime.registry().get_by_object_id(oid))
                     .and_then(|obj| self.world_runtime.item_quantity(obj.net_id));
-                let ladder_near = self
-                    .sessions
-                    .get(&session)
-                    .map(|s| (s.spawn_pos, self.is_near_ladder_structure(s.spawn_pos, payload.target_oid)));
-
+                let mut next = PlayerActionState::Idle;
+                let k = next.resolve_start(
+                    payload,
+                    main_item_classname.as_deref(),
+                    target_classname.as_deref(),
+                    now_ms,
+                );
+                let allowed = self.validate_use(
+                    session,
+                    payload.action_id,
+                    k,
+                    effective_main_oid,
+                    payload.target_oid,
+                    payload.cursor_hit_pos,
+                );
+                if let Some(ack_id) = payload.ack_id
+                    && let Ok(ack_pkt) = ReplicationMessage::SyncJuncture(SyncJunctureMsg {
+                        juncture_id: if allowed {
+                            SJ_ACTION_ACK_ACCEPT
+                        } else {
+                            dayz_world::replication_wire::SJ_ACTION_ACK_REJECT
+                        },
+                        params: encode_ack_accept(ack_id),
+                    })
+                    .encode_framed()
+                {
+                    let _ = server.send_reliable_game_message(session, &ack_pkt);
+                }
+                if !allowed {
+                    return;
+                }
                 let (kind, is_active_continuous) = {
                     let Some(sess) = self.sessions.get_mut(&session) else {
                         return;
                     };
-                    let k = sess.action_state.resolve_start(
-                        payload,
-                        main_item_classname.as_deref(),
-                        target_classname.as_deref(),
-                        now_ms,
-                    );
+                    sess.action_state = next;
                     if let PlayerActionState::Active(ref mut active) = sess.action_state {
+                        if matches!(
+                            active.kind,
+                            ResolvedActionKind::Treatment
+                                | ResolvedActionKind::Field
+                                | ResolvedActionKind::GiveBloodOrSaline
+                                | ResolvedActionKind::Splint
+                                | ResolvedActionKind::RepairItem
+                                | ResolvedActionKind::Restrain
+                        ) {
+                            active.main_item_oid = effective_main_oid;
+                        }
                         let consumable_eff = match active.kind {
                             ResolvedActionKind::Consumable(eff)
                             | ResolvedActionKind::ForceFeedTarget(eff)
@@ -10942,25 +11108,10 @@ impl Stage4Coordinator {
                             if active.main_item_oid.is_none() || active.main_item_oid == Some(0) {
                                 active.main_item_oid = effective_main_oid;
                             }
-                            if let Some(q) = tracked_qty {
-                                let rate = match eff {
-                                    ConsumableEffect::Eat { .. } => {
-                                        if q.quantity_max >= 300.0 {
-                                            50.0
-                                        } else {
-                                            25.0
-                                        }
-                                    }
-                                    ConsumableEffect::Drink { .. } => 100.0,
-                                    ConsumableEffect::Medical(MedicalAction::Bandage { .. }) => {
-                                        if q.quantity_max <= 10.0 {
-                                            0.4
-                                        } else {
-                                            50.0
-                                        }
-                                    }
-                                    _ => 25.0,
-                                };
+                            if let Some(q) = tracked_qty
+                                && !matches!(eff, ConsumableEffect::Medical(_))
+                            {
+                                let rate = consumption_rate(eff, q.quantity_max);
                                 active.duration_ms = ((q.quantity.max(1.0) / rate) * 1000.0)
                                     .ceil()
                                     .clamp(1_000.0, 30_000.0)
@@ -10975,19 +11126,8 @@ impl Stage4Coordinator {
                             active.duration_ms = 60_000;
                         }
                     }
-                    if matches!(k, ResolvedActionKind::EnterLadder) {
-                        if let Some((anchor, true)) = ladder_near {
-                            sess.climbing_ladder = true;
-                            sess.ladder_anchor_pos = Some(anchor);
-                        } else {
-                            sess.climbing_ladder = false;
-                            sess.ladder_anchor_pos = None;
-                            sess.action_state = PlayerActionState::Idle;
-                        }
-                    } else if matches!(k, ResolvedActionKind::ExitLadder) {
-                        sess.climbing_ladder = false;
-                        sess.ladder_anchor_pos = None;
-                    }
+                    sess.climbing_ladder = matches!(k, ResolvedActionKind::EnterLadder);
+                    sess.ladder_anchor_pos = sess.climbing_ladder.then_some(sess.spawn_pos);
                     let active = matches!(sess.action_state, PlayerActionState::Active(_));
                     (k, active)
                 };
@@ -11071,46 +11211,50 @@ impl Stage4Coordinator {
                     ResolvedActionKind::ExitLadder => {
                         resolved_desc = "ladder_exit";
                     }
-                    ResolvedActionKind::Consumable(eff) => {
-                        if !is_active_continuous {
-                            self.apply_consumed_item_medical_effects(
+                    ResolvedActionKind::Field => {
+                        resolved_desc = if is_active_continuous {
+                            "field_started"
+                        } else if self
+                            .finish_field(
+                                server,
                                 session,
-                                payload.main_item_oid,
-                                matches!(
-                                    eff,
-                                    ConsumableEffect::Medical(MedicalAction::Bandage { .. })
-                                ),
+                                payload.action_id,
+                                effective_main_oid,
+                                payload.target_oid,
+                                payload.cursor_hit_pos,
+                                payload.component_idx,
+                                now_ms,
+                            )
+                            .is_some()
+                        {
+                            "field_completed"
+                        } else {
+                            "field_rejected"
+                        };
+                    }
+                    ResolvedActionKind::Consumable(eff)
+                    | ResolvedActionKind::ForceFeedTarget(eff) => {
+                        if !is_active_continuous {
+                            let Some(patient) =
+                                self.patient(session, payload.action_id, payload.target_oid)
+                            else {
+                                return;
+                            };
+                            self.step_consumable_action(
+                                server,
+                                session,
+                                patient,
+                                eff,
+                                effective_main_oid,
+                                1.0,
+                                true,
+                                now_ms,
                             );
-                            let _ = self.apply_player_consumable(server, session, eff);
                         }
                         resolved_desc = "consumable_started";
                     }
                     ResolvedActionKind::BandageTarget => {
-                        if !is_active_continuous {
-                            let target_sid =
-                                self.resolve_target_player_session(session, payload.target_oid);
-                            let eff = ConsumableEffect::medical_bandage();
-                            self.apply_consumed_item_medical_effects(
-                                target_sid,
-                                payload.main_item_oid,
-                                true,
-                            );
-                            let _ = self.apply_player_consumable(server, target_sid, eff);
-                        }
                         resolved_desc = "bandage_target";
-                    }
-                    ResolvedActionKind::ForceFeedTarget(eff) => {
-                        if !is_active_continuous {
-                            let target_sid =
-                                self.resolve_target_player_session(session, payload.target_oid);
-                            self.apply_consumed_item_medical_effects(
-                                target_sid,
-                                payload.main_item_oid,
-                                false,
-                            );
-                            let _ = self.apply_player_consumable(server, target_sid, eff);
-                        }
-                        resolved_desc = "force_feed_target";
                     }
                     ResolvedActionKind::DrinkWaterSource => {
                         let _ = self.apply_player_consumable(
@@ -11266,7 +11410,8 @@ impl Stage4Coordinator {
                     ResolvedActionKind::FirearmAction => {
                         resolved_desc = "firearm_action_started";
                     }
-                    ResolvedActionKind::Splint
+                    ResolvedActionKind::Treatment
+                    | ResolvedActionKind::Splint
                     | ResolvedActionKind::Restrain
                     | ResolvedActionKind::Unrestrain
                     | ResolvedActionKind::GiveBloodOrSaline
@@ -11275,8 +11420,9 @@ impl Stage4Coordinator {
                             self.execute_medical_action(
                                 server,
                                 session,
+                                payload.action_id,
                                 kind,
-                                payload.main_item_oid,
+                                effective_main_oid,
                                 payload.target_oid,
                                 now_ms,
                                 Some(journal),
@@ -11472,7 +11618,11 @@ impl Stage4Coordinator {
                         if mv.item_oid == 0 {
                             continue;
                         }
-                        if self.anti_cheat_enabled
+                        if self.field_item_blocked(mv.item_oid)
+                            || (inv_payload.hand_event_id == Some(4)
+                                && (self.session_hands_item.get(&session) != Some(&mv.item_oid)
+                                    || !matches!(mv.dst, WireInventoryLocation::Ground { .. })))
+                            || self.anti_cheat_enabled
                             && self
                                 .validate_inventory_udt_move(
                                     &player_uid,
@@ -11669,37 +11819,13 @@ impl Stage4Coordinator {
                                 player_yaw,
                             )
                         {
-                            if inv_payload.hand_event_id == Some(4)
-                                && let CreateLocation::Ground {
-                                    ref mut position, ..
-                                } = loc
-                            {
-                                let (sin_y, cos_y) = player_yaw.sin_cos();
-                                let mut cand = [
-                                    player_pos[0] + sin_y * 12.0,
-                                    player_pos[1],
-                                    player_pos[2] + cos_y * 12.0,
-                                ];
-                                let p_eye = [player_pos[0], player_pos[1] + 1.2, player_pos[2]];
-                                if self.static_building_colliders.segment_intersects_static(
-                                    p_eye,
-                                    [cand[0], cand[1] + 1.2, cand[2]],
-                                ) {
-                                    cand = [
-                                        player_pos[0] + sin_y * 4.0,
-                                        player_pos[1],
-                                        player_pos[2] + cos_y * 4.0,
-                                    ];
-                                }
-                                if let Some(tf) = self.terrain.as_ref()
-                                    && let Ok(h) = tf.height_at(cand[0], cand[2])
-                                {
-                                    cand[1] = h;
-                                }
-                                *position = cand;
-                                if let Some(entry) = self.armed_explosives.get_mut(&mv.item_oid) {
-                                    entry.1 = cand;
-                                }
+                            if inv_payload.hand_event_id == Some(4) {
+                                let flight = Toss::new(player_pos, player_yaw, now_ms);
+                                loc = CreateLocation::Ground {
+                                    position: flight.position,
+                                    quat: quat_from_yaw(player_yaw),
+                                };
+                                self.throws.insert(item_net_id, (flight, player_pos[1]));
                             }
                             let _ = self
                                 .world_runtime
@@ -11744,6 +11870,8 @@ impl Stage4Coordinator {
                     && src_oid != 0
                     && dst_oid != 0
                     && src_oid != dst_oid
+                    && self.accessible(session, src_oid).is_some()
+                    && self.accessible(session, dst_oid).is_some()
                 {
                     let src_info = self
                         .world_runtime
@@ -11768,6 +11896,8 @@ impl Stage4Coordinator {
                         Some((dst_net_id, dst_shape, dst_qty)),
                     ) = (src_info, dst_info)
                         && src_shape.eq_ignore_ascii_case(&dst_shape)
+                        && !field::vessel(&src_shape)
+                        && !src_shape.eq_ignore_ascii_case("BloodBagFull")
                     {
                         let avail = (dst_qty.quantity_max - dst_qty.quantity).max(0.0);
                         let delta = src_qty.quantity.min(avail);
@@ -13753,7 +13883,14 @@ impl Stage4Coordinator {
                                 move_out.final_outcome.position.y,
                                 move_out.final_outcome.position.z,
                             ];
-                            let clamped = move_out.clamped_or_rejected;
+                            let proposed = pos;
+                            let pos =
+                                self.constrain_step(session, proposed, move_out.total_dt_secs);
+                            let clamped = move_out.clamped_or_rejected || proposed != pos;
+                            if proposed != pos {
+                                self.movement_validator
+                                    .register_player(u64::from(dpnid_u32), pos);
+                            }
                             let effective_yaw = latest_move_yaw.unwrap_or(move_out.final_outcome.yaw);
                             if climbing_ladder && (pos[1] - prev_pos[1]).abs() <= 6.0 {
                                 self.movement_validator
@@ -13912,6 +14049,7 @@ impl Stage4Coordinator {
                                         || (p[0] - prev_pos[0]).hypot(p[2] - prev_pos[2]) <= 50.0)
                             })
                     {
+                        let bit400_pos = self.constrain_step(session, bit400_pos, 0.05);
                         let cur_stance = self
                             .enforce_mission
                             .player_sim(&uid)
@@ -14117,7 +14255,9 @@ impl Stage4Coordinator {
                     } else {
                         ((now_ms.saturating_sub(last_ms) as f32) / 1000.0).clamp(0.02, 0.5)
                     };
-                    let mut clamped = false;
+                    let proposed = pos;
+                    pos = self.constrain_step(session, proposed, dt_secs);
+                    let mut clamped = proposed != pos;
                     if climbing_ladder
                         && let Some(anchor) = ladder_anchor
                         && (pos[0] - anchor[0]).hypot(pos[2] - anchor[2]) > 2.5
