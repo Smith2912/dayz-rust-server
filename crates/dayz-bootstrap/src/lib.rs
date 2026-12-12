@@ -5,9 +5,11 @@ pub mod alpha_mission;
 pub mod ce_events;
 pub mod horticulture;
 pub mod lifespan;
+pub mod mod_loader;
 pub mod owned_lifecycle;
 #[cfg(windows)]
 pub mod server_runtime_windows;
+pub mod synthetic_pbo;
 use dayz_config::{ConfigPackage, DeclaredValue, QueryLimits};
 use dayz_enforce::dispatcher::{
     self, CallerCreationPlan, CallerProfile, DispatcherPlan, DispatcherRef, DispatcherSession,

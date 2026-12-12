@@ -60,6 +60,7 @@ use dayz_bootstrap::{
 };
 use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
 use dayz_enforce::{
+    players_db::migration::VanillaStorageMigrator,
     storage_file::{AsyncFilePlayersDb, FilePlayersDb},
     world_storage::{AsyncWorldObjectStore, WorldObjectStore},
 };
@@ -1401,6 +1402,52 @@ pub(super) fn run_import_json(
         "in_json": in_json_path,
         "players_imported": players_imported,
         "world_objects_imported": world_objects_imported,
+    }))?)?;
+    Ok(())
+}
+
+pub(super) fn run_import_vanilla(
+    vanilla_storage_dir: &Path,
+    rust_storage_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report =
+        VanillaStorageMigrator::import_vanilla_storage(vanilla_storage_dir, rust_storage_dir)?;
+    emit(&diagnostic_record(&serde_json::json!({
+        "mode": "import_vanilla",
+        "vanilla_storage_dir": vanilla_storage_dir,
+        "rust_storage_dir": rust_storage_dir,
+        "players_migrated": report.players_migrated,
+        "legacy_uids_normalized": report.legacy_uids_normalized,
+        "type_entries_migrated": report.type_entries_migrated,
+        "world_items_migrated": report.world_items_migrated,
+        "containers_migrated": report.containers_migrated,
+        "vehicles_migrated": report.vehicles_migrated,
+        "players_db_present": report.players_db_present,
+        "types_bin_present": report.types_bin_present,
+        "vehicles_bin_present": report.vehicles_bin_present,
+    }))?)?;
+    Ok(())
+}
+
+pub(super) fn run_export_vanilla(
+    rust_storage_dir: &Path,
+    vanilla_storage_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report =
+        VanillaStorageMigrator::export_vanilla_storage(rust_storage_dir, vanilla_storage_dir)?;
+    emit(&diagnostic_record(&serde_json::json!({
+        "mode": "export_vanilla",
+        "rust_storage_dir": rust_storage_dir,
+        "vanilla_storage_dir": vanilla_storage_dir,
+        "players_migrated": report.players_migrated,
+        "legacy_uids_normalized": report.legacy_uids_normalized,
+        "type_entries_migrated": report.type_entries_migrated,
+        "world_items_migrated": report.world_items_migrated,
+        "containers_migrated": report.containers_migrated,
+        "vehicles_migrated": report.vehicles_migrated,
+        "players_db_present": report.players_db_present,
+        "types_bin_present": report.types_bin_present,
+        "vehicles_bin_present": report.vehicles_bin_present,
     }))?)?;
     Ok(())
 }

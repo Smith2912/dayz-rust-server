@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4|ipv6>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
+pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | import-vanilla <vanilla-storage-dir> <rust-storage-dir> | export-vanilla <rust-storage-dir> <vanilla-storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4|ipv6>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunCliArgs {
@@ -74,6 +74,8 @@ pub(super) enum Mode {
     Observe(PathBuf, u64, PathBuf, Option<PathBuf>, bool),
     ExportJson(PathBuf, PathBuf),
     ImportJson(PathBuf, PathBuf),
+    ImportVanilla(PathBuf, PathBuf),
+    ExportVanilla(PathBuf, PathBuf),
     Run(RunCliArgs),
 }
 
@@ -119,6 +121,24 @@ pub(super) fn parse(args: &[OsString]) -> Result<Mode, String> {
                 return Err(USAGE.to_owned());
             }
             Ok(Mode::ImportJson(in_json.into(), storage_dir.into()))
+        }
+        [mode, vanilla_storage_dir, rust_storage_dir] if mode == "import-vanilla" => {
+            if vanilla_storage_dir.is_empty() || rust_storage_dir.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+            Ok(Mode::ImportVanilla(
+                vanilla_storage_dir.into(),
+                rust_storage_dir.into(),
+            ))
+        }
+        [mode, rust_storage_dir, vanilla_storage_dir] if mode == "export-vanilla" => {
+            if rust_storage_dir.is_empty() || vanilla_storage_dir.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+            Ok(Mode::ExportVanilla(
+                rust_storage_dir.into(),
+                vanilla_storage_dir.into(),
+            ))
         }
         [mode, rest @ ..] if mode == "run" => parse_run(rest).map(Mode::Run),
         _ => Err(USAGE.to_owned()),

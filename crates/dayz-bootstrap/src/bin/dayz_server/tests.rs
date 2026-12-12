@@ -1230,6 +1230,26 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
     );
     assert!(parse(&os(&["export-json", "", "out.json"])).is_err());
     assert!(parse(&os(&["import-json", "in.json", ""])).is_err());
+    assert_eq!(
+        parse(&os(&["import-vanilla", "vanilla_storage", "rust_storage"])).unwrap(),
+        Mode::ImportVanilla(
+            PathBuf::from("vanilla_storage"),
+            PathBuf::from("rust_storage")
+        )
+    );
+    assert_eq!(
+        parse(&os(&["export-vanilla", "rust_storage", "vanilla_storage"])).unwrap(),
+        Mode::ExportVanilla(
+            PathBuf::from("rust_storage"),
+            PathBuf::from("vanilla_storage")
+        )
+    );
+    assert!(parse(&os(&["import-vanilla", "", "rust_storage"])).is_err());
+    assert!(parse(&os(&["import-vanilla", "vanilla_storage", ""])).is_err());
+    assert!(parse(&os(&["export-vanilla", "", "vanilla_storage"])).is_err());
+    assert!(parse(&os(&["export-vanilla", "rust_storage", ""])).is_err());
+    assert!(parse(&os(&["import-vanilla", "only_one_arg"])).is_err());
+    assert!(parse(&os(&["export-vanilla", "only_one_arg"])).is_err());
 
     for invalid in [
         vec!["run"],
@@ -6016,7 +6036,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
             z_net,
             z_oid,
             z_pos,
-            false,
+            None,
             HitZone::Torso,
             &melee_req,
             Some(peers[0].source),
@@ -6046,7 +6066,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
             z_net,
             z_oid,
             z_pos,
-            true,
+            None,
             HitZone::Head,
             &rifle_req,
             Some(peers[0].source),
@@ -6072,7 +6092,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
                 z_net,
                 z_oid,
                 z_pos,
-                true,
+                None,
                 HitZone::Torso,
                 &rifle_req,
                 Some(peers[0].source),
@@ -6097,7 +6117,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
                 z_net,
                 z_oid,
                 z_pos,
-                false,
+                None,
                 HitZone::Torso,
                 &melee_req,
                 Some(peers[0].source),
@@ -6140,7 +6160,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
                 p0_net,
                 p0_oid,
                 east_of_bldg,
-                true,
+                None,
                 HitZone::Head,
                 &pvp_req,
                 Some(peers[1].source),
@@ -6181,7 +6201,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
             p1_net,
             p1_oid,
             clear_p1,
-            true,
+            None,
             HitZone::Head,
             &pvp_kill_req,
             Some(peers[0].source),
@@ -6491,6 +6511,171 @@ fn multiclient_wave12_modded_cf_vpp_enforce_vm_and_sigver2() {
     coord.on_session_disconnected(peers[0].session);
     coord.on_session_disconnected(peers[1].session);
     assert!(coord.enforce_hooks_executed > hooks_before_dc);
+    coord.shutdown_persistence();
+}
+
+#[test]
+fn multiclient_stage12_pbo_enforce_vm_add_rpc_and_call_queue() {
+    use dayz_bootstrap::synthetic_pbo::{
+        SyntheticPboBuilder, TEST_KEYPAIR_CF, TEST_KEYPAIR_DAYZ,
+    };
+    use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
+    use dayz_enforce::{
+        script_vm::ModParamValue,
+        storage_file::AsyncFilePlayersDb,
+        world_storage::AsyncWorldObjectStore,
+    };
+    use dayz_world::replication_wire::{ReplicationMessage, ScriptRpcMsg};
+
+    let root = diagnostic_report_case();
+    let persistence_dir = root.join("storage_1");
+    let mission_dir = root.join("mpmissions/dayzOffline.chernarusplus");
+    for d in [
+        root.join("dta"),
+        root.join("keys"),
+        root.join("@CF/addons"),
+        root.join("@CF/keys"),
+        persistence_dir.clone(),
+        mission_dir.clone(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("dayz.gproj"), b"GameProject {}").unwrap();
+
+    let bin_pbo = SyntheticPboBuilder::new()
+        .with_prefix("bin")
+        .add_file("config.cpp", b"class CfgPatches { class DZ_Data {}; };")
+        .build();
+    let bin_sig = bin_pbo.sign_bisign(&TEST_KEYPAIR_DAYZ, "dayz", 3);
+    std::fs::write(root.join("dta/bin.pbo"), &bin_pbo.pbo_bytes).unwrap();
+    std::fs::write(
+        root.join("dta/bin.pbo.dayz.bisign"),
+        &bin_sig.bisign_bytes,
+    )
+    .unwrap();
+    std::fs::write(root.join("keys/dayz.bikey"), &bin_sig.bikey_bytes).unwrap();
+
+    let cf_pbo = SyntheticPboBuilder::new()
+        .with_prefix("JM\\CF\\Scripts")
+        .add_file("config.cpp", b"class CfgPatches { class JM_CF_Scripts {}; };")
+        .add_file("3_Game\\cf_tag.h", b"#define CF_STAGE12_TAG \"STAGE12_OK\"\n")
+        .add_file(
+            "5_Mission\\cf_stage12.c",
+            br#"
+#include "JM/CF/Scripts/3_Game/cf_tag.h"
+modded class MissionServer {
+    int m_TimerHits = 0;
+    override void OnInit() {
+        super.OnInit();
+        GetRPCManager().AddRPC("Stage12Mod", "EchoNote", this);
+        GetGame().GetCallQueue().CallLater(this.OnPulse, 100, false);
+        Print(CF_STAGE12_TAG);
+    }
+    void OnPulse() {
+        m_TimerHits++;
+        Print("STAGE12_PULSE_OK");
+    }
+    void EchoNote(CallType type, ParamsReadContext ctx, PlayerIdentity sender, Object target) {
+        Param1<string> msg;
+        if (ctx.Read(msg)) {
+            PrintFormat("STAGE12_RPC:%1", msg.param1);
+        }
+    }
+}
+"#,
+        )
+        .build();
+    let cf_sig = cf_pbo.sign_bisign(&TEST_KEYPAIR_CF, "cf_test", 3);
+    std::fs::write(root.join("@CF/meta.cpp"), "publishedid = 1559212036;\n").unwrap();
+    std::fs::write(root.join("@CF/addons/scripts.pbo"), &cf_pbo.pbo_bytes).unwrap();
+    std::fs::write(
+        root.join("@CF/addons/scripts.pbo.cf_test.bisign"),
+        &cf_sig.bisign_bytes,
+    )
+    .unwrap();
+    std::fs::write(root.join("@CF/keys/cf_test.bikey"), &cf_sig.bikey_bytes).unwrap();
+
+    std::fs::write(
+        mission_dir.join("cfgplayerspawnpoints.xml"),
+        FALLBACK_CHERNARUS_SPAWN_XML,
+    )
+    .unwrap();
+    std::fs::write(
+        mission_dir.join("types.xml"),
+        r#"<types><type name="Apple"><nominal>4</nominal><lifetime>1800</lifetime><restock>0</restock><min>2</min><quantmin>-1</quantmin><quantmax>-1</quantmax><cost>100</cost><flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/></type></types>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("serverDZ.cfg"),
+        "hostname=\"Stage12 PBO VM\"; maxPlayers=8; verifySignatures=2; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+    )
+    .unwrap();
+
+    let cfg = DedicatedServerConfig::load_from_server_root(
+        &root,
+        DedicatedCliArgs {
+            config_path: Some(root.join("serverDZ.cfg")),
+            persistence_dir: Some(persistence_dir.clone()),
+            mods: vec!["@CF".to_owned()],
+            verify_signatures: Some(2),
+            no_file_patching: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let async_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+    let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+    let mut coord = super::stage4::Stage4Coordinator::from_dedicated_config_async_with_world_store(
+        &cfg,
+        Some(&root),
+        async_db,
+        world_store,
+    );
+    assert!(coord.enforce_ctx.print_log.iter().any(|l| l == "STAGE12_OK"));
+    assert_eq!(coord.enforce_vm.pending_call_queue_len(), 1);
+    coord.sig_ver_required = 0;
+
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_addr, mut input, _sp, _tx, peers) =
+        spawn_paired_multi_peers(1, 38600, &mut coord, &journal);
+
+    // Script-registered `Stage12Mod::EchoNote` executes via CF ScriptRPC(10042).
+    let rpc_pkt = ReplicationMessage::ScriptRPC(ScriptRpcMsg {
+        rpc_type: 10_042,
+        rpc_target: 0,
+        rpc_params: super::stage4::encode_cf_script_rpc(
+            "Stage12Mod",
+            "EchoNote",
+            &[ModParamValue::Str("hello-vm".into())],
+        ),
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(
+        &mut input,
+        peers[0].session,
+        peers[0].source,
+        &rpc_pkt,
+        &journal,
+    );
+    assert!(
+        coord
+            .enforce_ctx
+            .print_log
+            .iter()
+            .any(|l| l == "STAGE12_RPC:hello-vm")
+    );
+
+    // `tick_world` advances the Enforce VM CallQueue and fires `OnPulse`.
+    coord.tick_world(&mut input, 150, &journal);
+    assert!(
+        coord
+            .enforce_ctx
+            .print_log
+            .iter()
+            .any(|l| l == "STAGE12_PULSE_OK")
+    );
     coord.shutdown_persistence();
 }
 
@@ -6820,6 +7005,28 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
     let bad_bundle = root.join("exports/bad.json");
     std::fs::write(&bad_bundle, r#"{"schema":"wrong","players":{},"world_objects":{}}"#).unwrap();
     assert!(run_import_json(&bad_bundle, &imported_dir).is_err());
+
+    // Bidirectional Vanilla SQLite/CE migration CLI handlers (`export-vanilla` <-> `import-vanilla`).
+    let vanilla_dir = root.join("vanilla_export");
+    let reimported_vanilla_dir = root.join("reimported_from_vanilla");
+    super::dedicated::run_export_vanilla(&storage_dir, &vanilla_dir).unwrap();
+    assert!(vanilla_dir.join("players.db").is_file());
+    super::dedicated::run_import_vanilla(&vanilla_dir, &reimported_vanilla_dir).unwrap();
+    let mut van_players = FilePlayersDb::open(&reimported_vanilla_dir).unwrap();
+    let van_world = WorldObjectStore::open(&reimported_vanilla_dir).unwrap();
+    let LookupOutcome::AliveExisting { id: van_pid } = van_players
+        .lookup_or_create_by_uid("76561198000009999")
+        .unwrap()
+    else {
+        panic!("expected vanilla-roundtripped existing alive row");
+    };
+    assert_eq!(
+        van_players.load_blob(van_pid).unwrap(),
+        LoadBlobOutcome::Loaded {
+            data: b"wave13-blob-v1".to_vec()
+        }
+    );
+    assert!(van_world.get(90_013).is_some());
 }
 
 #[test]
@@ -9252,6 +9459,13 @@ fn infected_multi_tick_patrol_chase_attack_and_death_transform_sync() {
     })
     .encode_framed()
     .unwrap();
+    let facing = (last_pos[0] - p0_pos.x).atan2(last_pos[2] - p0_pos.z);
+    coord.sessions.get_mut(&peers[0].session).unwrap().spawn_yaw = facing;
+    coord
+        .enforce_mission
+        .player_sim_mut(&peers[0].uid)
+        .unwrap()
+        .yaw = facing;
     let tx_before_kill = tx_log.borrow().len();
     coord.handle_game_message(&mut input, peers[0].session, peers[0].source, &kill_pkt, &journal);
     assert_eq!(coord.kills_recorded, 1);
@@ -9628,6 +9842,13 @@ fn melee_target_udt_unarmed_punch_and_weapon_against_infected_and_player() {
 
     // 1. Unarmed punch against infected
     let zmb_hp0 = coord.creature_ai.agent(zmb_id).unwrap().health;
+    // The two targets are east and north of the attacker.
+    coord
+        .enforce_mission
+        .player_sim_mut(&peers[0].uid)
+        .unwrap()
+        .yaw = std::f32::consts::FRAC_PI_4;
+    coord.sessions.get_mut(&peers[0].session).unwrap().spawn_yaw = std::f32::consts::FRAC_PI_4;
     let tx_before_punch = tx_log.borrow().len();
     send_melee(&mut coord, &mut input, 10, zmb_oid, zmb_pos, 0, 0);
     assert_eq!(coord.combat_hits_validated, 1);
@@ -10731,13 +10952,19 @@ fn stage4_melee_dpnid_equals_target_oid_succeeds_and_untargeted_cone_hits_forwar
     let p0_pos = [zmb2_pos[0] - 1.1, zmb2_pos[1], zmb2_pos[2]];
     if let Some(s0) = coord.sessions.get_mut(&peers[0].session) {
         s0.spawn_pos = p0_pos;
+        s0.spawn_yaw = std::f32::consts::FRAC_PI_2;
     }
     if let Some(sim0) = coord.enforce_mission.player_sim_mut(&peers[0].uid) {
         sim0.position = dayz_enforce::mission_server::Vec3::new(p0_pos[0], p0_pos[1], p0_pos[2]);
+        sim0.yaw = std::f32::consts::FRAC_PI_2;
     }
-    let _ = coord
-        .world_runtime
-        .update_player_state(peers[0].dpnid as u32, p0_pos, 0.0, 0, coord.elapsed_ms());
+    let _ = coord.world_runtime.update_player_state(
+        peers[0].dpnid as u32,
+        p0_pos,
+        std::f32::consts::FRAC_PI_2,
+        0,
+        coord.elapsed_ms(),
+    );
 
     let send_melee = |coord: &mut super::stage4::Stage4Coordinator,
                       input: &mut ServerInputRuntime<_, _, _, _>,
@@ -12231,6 +12458,18 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
     coord.creature_bindings.insert(creature_id, (creature_net_id, creature_oid));
     let hp_before = coord.creature_ai.agent(creature_id).unwrap().health;
 
+    // Missing IDs and non-ammo items must not create counters or weapon state.
+    for invalid_id in [gun_oid, creature_oid, u64::MAX] {
+        let mut bad = ParamsWriter::new();
+        bad.write_int(6);
+        bad.write_int(AT_WPN_ATTACH_MAGAZINE);
+        bad.write_int(8);
+        bad.write_network_id(invalid_id);
+        coord.dispatch_client_udt_entry(&mut input, sess, &bad.into_bytes(), p0.source, &journal);
+        assert!(!coord.weapon_states.contains_key(&gun_net_id));
+        assert!(!coord.magazine_ammo.contains_key(&gun_net_id));
+    }
+
     // 1. Send WeaponAction(AT_WPN_ATTACH_MAGAZINE=1501) -> loads mag & chambers first round.
     let mut pw_attach = ParamsWriter::new();
     pw_attach.write_int(6); // INPUT_UDT_WEAPON_ACTION
@@ -12253,13 +12492,23 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
             .chambered
     );
 
+    assert_eq!(
+        coord
+            .world_runtime
+            .registry()
+            .get(mag_net_id)
+            .unwrap()
+            .parent_net_id,
+        Some(gun_net_id)
+    );
+
     // 2. Send live FireWeapon(29) -> consumes 1 round, cycles chamber from mag, alerts zombie.
     let fw_pkt = ReplicationMessage::FireWeapon(FireWeaponMsg {
         weapon_oid: gun_oid,
-        weapon_type: "M4A1".to_owned(),
+        weapon_type: "Saiga".to_owned(), // client hints cannot change the authoritative profile
         muzzle: 0,
         mode: 0,
-        pos: shooter_pos,
+        pos: [shooter_pos[0] + 900.0, shooter_pos[1], shooter_pos[2]],
         weapon_sound_ext_index: 0,
         shooter_inside_building: false,
         shooter_inside_vehicle: false,
@@ -12270,6 +12519,11 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
     .expect("encode FireWeapon");
     coord.handle_raw_game_message(&mut input, sess, p0.source, MSG_FIRE_WEAPON, &fw_pkt, &journal);
     assert_eq!(coord.magazine_ammo.get(&mag_net_id).copied(), Some(28));
+
+    let shot = coord.recent_firearm_shots[&sess].front().unwrap();
+    assert_eq!(shot.origin, shooter_pos);
+    assert_eq!(shot.remaining_hits, 1);
+    assert_eq!(shot.spec, coord.weapon_states[&gun_net_id].spec());
 
     // 3. Send ShotEventBatch(111) targeting the infected -> validates ballistics & applies damage.
     let batch_pkt = ReplicationMessage::ShotEventBatch(ShotEventBatchMsg {
@@ -12325,6 +12579,56 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
         Some(28),
         "jammed weapon must not consume magazine ammo on FireWeapon"
     );
+
+    // Detach supplies only a destination. Move the previous item or reject
+    // the action without splitting the registry from the weapon state.
+    for (distance, attached) in [(100.0, true), (1.0, false)] {
+        let mut detach = ParamsWriter::new();
+        detach.write_int(6);
+        detach.write_int(dayz_enforce::AT_WPN_DETACH_MAGAZINE);
+        detach.write_int(10);
+        detach.write_int(1);
+        detach.write_network_id(mag_oid);
+        detach
+            .write_vec3([shooter_pos[0] + distance, shooter_pos[1], shooter_pos[2]])
+            .unwrap();
+        for component in [0.0, 0.0, 0.0, 1.0] {
+            detach.write_float(component).unwrap();
+        }
+        coord.dispatch_client_udt_entry(
+            &mut input,
+            sess,
+            &detach.into_bytes(),
+            p0.source,
+            &journal,
+        );
+        assert_eq!(
+            coord.weapon_states[&gun_net_id].attached_mag_oid,
+            attached.then_some(mag_oid)
+        );
+        assert_eq!(
+            coord
+                .world_runtime
+                .registry()
+                .get(mag_net_id)
+                .unwrap()
+                .parent_net_id,
+            attached.then_some(gun_net_id)
+        );
+        assert_eq!(coord.magazine_ammo[&mag_net_id], 28);
+    }
+}
+
+fn funded_fence(oid: u64, pos: [f32; 3]) -> dayz_enforce::BaseStructureState {
+    let mut st = dayz_enforce::BaseStructureState::new(oid, "Fence", pos, 0.);
+    st.deposit("woodenlog", 2);
+    st.deposit("woodenplank", 8);
+    st.deposit("nail", 16);
+    st.deposit("metalwire", 1);
+    st.construct("base", "shovel", false).unwrap();
+    st.construct("wall_base_down", "hammer", false).unwrap();
+    st.construct("wall_base_up", "hammer", false).unwrap();
+    st
 }
 
 #[test]
@@ -12444,10 +12748,11 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
 
     // 2. Fireplace ignite -> burn -> cook meat on stick -> extinguish.
     let (fp_nid, fp_oid) = spawn_item(&mut coord, "Fireplace");
+    let (_, matches_oid) = spawn_item(&mut coord, "Matchbox");
     let mut pw_ign = ParamsWriter::new();
     pw_ign.write_int(1);
-    pw_ign.write_int(132); // ActionIgniteFireplaceByAir
-    pw_ign.write_network_id(0);
+    pw_ign.write_int(133); // ActionLightItemOnFire
+    pw_ign.write_network_id(matches_oid);
     pw_ign.write_network_id(fp_oid);
     pw_ign.write_network_id(0);
     pw_ign.write_int(0);
@@ -12471,21 +12776,55 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
     advance_and_tick(&mut coord, &mut input, 3_000);
     assert_eq!(coord.fireplaces.get(&fp_nid).unwrap().cooking_slots.len(), 1);
     for _ in 0..30 {
-        coord.fireplaces.get_mut(&fp_nid).unwrap().tick(1.0, 0.0, 14.0);
+        coord.step_survival(&mut input, coord.elapsed_ms(), 1.0, &journal);
     }
     assert_eq!(
         coord.fireplaces.get(&fp_nid).unwrap().cooking_slots[0].stage,
         FoodStageType::Baked
     );
 
+    let (bottle, water) = spawn_item(&mut coord, "WaterBottle");
+    let mut extinguish = ParamsWriter::new();
+    extinguish.write_int(1);
+    extinguish.write_int(135);
+    extinguish.write_network_id(water);
+    extinguish.write_network_id(fp_oid);
+    extinguish.write_network_id(0);
+    extinguish.write_int(0);
+    extinguish.write_vec3(pos).unwrap();
+    extinguish.write_int(4);
+    coord.dispatch_client_udt_entry(&mut input, sess, &extinguish.into_bytes(), p0.source, &journal);
+    advance_and_tick(&mut coord, &mut input, 3_000);
+    assert!(!coord.fireplaces[&fp_nid].is_burning);
+    assert_eq!(coord.world_runtime.item_quantity(bottle).unwrap().quantity, 900.);
+
     // 3. Base Building: build Fence + gate -> lock with 4-digit ComboLock -> block OpenFence -> dial unlock -> OpenFence succeeds.
     let (fence_nid, fence_oid) = spawn_item(&mut coord, "Fence");
     let (hammer_nid, hammer_oid) = spawn_item(&mut coord, "Hammer");
-    for part in ["wall_gate", "wall_wood_down"] {
+    let (_, shovel) = spawn_item(&mut coord, "Shovel");
+    let (_, pliers) = spawn_item(&mut coord, "Pliers");
+    for (material, quantity) in [("WoodenLog", 1.), ("WoodenLog", 1.), ("WoodenPlank", 13.), ("Nail", 26.), ("MetalWire", 1.)] {
+        let (nid, oid) = spawn_item(&mut coord, material);
+        if quantity > 1. {
+            coord.world_runtime.set_item_quantity(nid, quantity, now_ms).unwrap();
+        }
+        let mut attach = ParamsWriter::new();
+        attach.write_int(1);
+        attach.write_int(40);
+        attach.write_network_id(oid);
+        attach.write_network_id(fence_oid);
+        attach.write_network_id(0);
+        attach.write_int(0);
+        attach.write_vec3(pos).unwrap();
+        attach.write_int(4);
+        coord.dispatch_client_udt_entry(&mut input, sess, &attach.into_bytes(), p0.source, &journal);
+        assert!(coord.world_runtime.registry().get(nid).is_none());
+    }
+    for (part, tool) in [("base", shovel), ("wall_base_down", hammer_oid), ("wall_base_up", hammer_oid), ("wall_gate", pliers), ("wall_wood_down", hammer_oid)] {
         let mut pw_bld = ParamsWriter::new();
         pw_bld.write_int(1);
         pw_bld.write_int(154); // ActionBuildPart
-        pw_bld.write_network_id(hammer_oid);
+        pw_bld.write_network_id(tool);
         pw_bld.write_network_id(fence_oid);
         pw_bld.write_network_id(0);
         pw_bld.write_int(0);
@@ -12495,6 +12834,7 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_bld.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
     }
+    assert_eq!(coord.base_structures[&fence_nid].attached_materials["nail"], 0);
     assert!(coord.item_health.get(&hammer_nid).copied().unwrap_or(100.0) < 100.0);
     coord
         .base_structures
@@ -12533,6 +12873,31 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
 
     coord.dispatch_client_udt_entry(&mut input, sess, &open_bytes, p0.source, &journal);
     assert!(coord.base_structures.get(&fence_nid).unwrap().is_opened);
+
+    // Leave the returned lock on the ground and reload both sides of the transfer.
+    coord.shutdown_persistence();
+    let restored = super::stage4::Stage4Coordinator::from_dedicated_config_live(
+        &cfg,
+        Some(&root),
+        AsyncFilePlayersDb::open(&persistence_dir).unwrap(),
+        AsyncWorldObjectStore::open(&persistence_dir).unwrap(),
+        false,
+    );
+    let gate = restored
+        .base_structures
+        .values()
+        .find(|st| st.classname == "Fence" && st.position == pos)
+        .unwrap();
+    assert!(gate.combo_lock.is_none());
+    let mut locks = restored
+        .world_runtime
+        .registry()
+        .iter_active()
+        .filter(|obj| obj.shape == "CombinationLock4");
+    let loose = locks.next().expect("the returned lock must survive restart");
+    assert_eq!(loose.position, gate.position);
+    assert!(loose.parent_net_id.is_none());
+    assert!(locks.next().is_none(), "duplicate lock after restart");
 }
 
 #[test]
@@ -12685,10 +13050,11 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
 
         // 4. Create Fireplace, Fence, and loaded M4A1 + flush to players.bin & world_objects.bin.
         let (_fp_nid, fp_oid) = spawn_item(&mut coord, "Fireplace", fp_pos);
+        let (_, matches_oid) = spawn_item(&mut coord, "Matchbox", fp_pos);
         let mut pw_ign = ParamsWriter::new();
         pw_ign.write_int(1);
-        pw_ign.write_int(132);
-        pw_ign.write_network_id(0);
+        pw_ign.write_int(133);
+        pw_ign.write_network_id(matches_oid);
         pw_ign.write_network_id(fp_oid);
         pw_ign.write_network_id(0);
         pw_ign.write_int(0);
@@ -12697,11 +13063,13 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_ign.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
 
-        let (_fn_nid, fn_oid) = spawn_item(&mut coord, "Fence", fence_pos);
+        let (fn_nid, fn_oid) = spawn_item(&mut coord, "Fence", fence_pos);
+        let (_, pliers) = spawn_item(&mut coord, "Pliers", pos);
+        coord.base_structures.insert(fn_nid, funded_fence(fn_oid, fence_pos));
         let mut pw_bld = ParamsWriter::new();
         pw_bld.write_int(1);
         pw_bld.write_int(154);
-        pw_bld.write_network_id(0);
+        pw_bld.write_network_id(pliers);
         pw_bld.write_network_id(fn_oid);
         pw_bld.write_network_id(0);
         pw_bld.write_int(0);
@@ -12711,7 +13079,8 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_bld.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
 
-        let (_gun_nid, gun_oid) = spawn_item(&mut coord, "M4A1", gun_pos);
+        let (gun_nid, gun_oid) = spawn_item(&mut coord, "M4A1", gun_pos);
+        coord.world_runtime.set_item_wetness(gun_nid, 0.5);
         let (_mag_nid, mag_oid) = spawn_item(&mut coord, "Mag_STANAG_30Rnd", gun_pos);
         coord.session_hands_item.insert(sess, gun_oid);
         let mut pw_wa = ParamsWriter::new();
@@ -12752,7 +13121,19 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord2.weapon_states.values().any(|w| w.chambered),
         "reloaded world_objects.bin must restore chambered WeaponRuntimeState"
     );
-    let _ = coord2.world_runtime.registry();
+    let (&weapon_nid, weapon) = coord2
+        .weapon_states
+        .iter()
+        .find(|(_, w)| w.chambered)
+        .unwrap();
+    let magazine = coord2
+        .world_runtime
+        .registry()
+        .get_by_object_id(weapon.attached_mag_oid.expect("restored attachment"))
+        .unwrap();
+    assert_eq!(coord2.world_runtime.item_wetness(weapon_nid), 0.5);
+    assert_eq!(magazine.parent_net_id, Some(weapon_nid));
+    assert_eq!(coord2.magazine_ammo[&magazine.net_id], 29);
 }
 
 #[test]
@@ -13310,6 +13691,13 @@ fn p0_wave_b_combat_anticheat_armor_and_phase_c_sigver() {
     .unwrap();
     coord.handle_game_message(&mut input, sess0, src0, &fire_pkt, &journal);
     assert!(coord.recent_firearm_shots.get(&sess0).is_some_and(|q| !q.is_empty()));
+    // A different source cannot spend the pending shot from the held item.
+    coord.handle_game_message(&mut input, sess0, src0, &spoof_batch, &journal);
+    assert_eq!(
+        coord.creature_ai.agent(zed_cid).unwrap().health,
+        zed_hp_before
+    );
+    assert_eq!(coord.recent_firearm_shots[&sess0].len(), 1);
     let valid_batch = ReplicationMessage::ShotEventBatch(ShotEventBatchMsg {
         response: false,
         events: vec![Some(ShotEventMsg {
@@ -13368,13 +13756,17 @@ fn p0_wave_b_combat_anticheat_armor_and_phase_c_sigver() {
             now_ms,
         )
         .unwrap();
-    coord.item_health.insert(vest_nid, 1.0);
-    coord.item_health.insert(helm_nid, 1.0);
+    coord.item_health.insert(vest_nid, 100.0);
+    coord.item_health.insert(helm_nid, 100.0);
     coord.recompute_session_armor(sess0);
     let sess0_armor = coord.sessions.get(&sess0).unwrap().armor;
     assert!(sess0_armor.torso_mitigation > 0.5 && sess0_armor.head_mitigation > 0.5);
     let (h_mit, _) = sess0_armor.effective_mitigation(HitZone::Torso);
     assert!(h_mit > 0.5);
+    coord.item_health.insert(vest_nid, 50.0);
+    let damaged = coord.compute_armor_profile_for_player(p0_nid);
+    assert_eq!(damaged.torso_mitigation, sess0_armor.torso_mitigation * 0.5);
+    assert_eq!(damaged.head_mitigation, sess0_armor.head_mitigation);
 
     // 5. Inventory UDT anti-cheat: far ground item (>4.5m), theft from living player, & cycle rejected; near ground pickup allowed.
     let far_item_nid = coord
@@ -14501,6 +14893,9 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
         (nid, oid)
     };
     let (fence_nid, fence_oid) = spawn_at(&mut coord, "Fence", p0_pos);
+    let mut st = funded_fence(fence_oid, p0_pos);
+    st.construct("wall_gate", "pliers", false).unwrap();
+    coord.base_structures.insert(fence_nid, st);
     let (lock_nid, lock_oid) = spawn_at(&mut coord, "CombinationLock4", p0_pos);
     let mut pw_lock = ParamsWriter::new();
     pw_lock.write_int(1);
@@ -14517,7 +14912,37 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
     assert!(coord.world_runtime.registry().get(lock_nid).is_none());
 
     // 5. Armed Grenade (#17): damages exposed player at blast center; blocked by wall behind collider.
-    let (_nade_nid, nade_oid) = spawn_at(&mut coord, "M67Grenade", [p0_pos[0] + 2.0, p0_pos[1], p0_pos[2]]);
+    let (_, distant_oid) = spawn_at(
+        &mut coord,
+        "M67Grenade",
+        [p0_pos[0] + 80.0, p0_pos[1], p0_pos[2]],
+    );
+    let (removed_nid, removed_oid) = spawn_at(&mut coord, "M67Grenade", p0_pos);
+    for oid in [fence_oid, distant_oid, removed_oid] {
+        let mut request = ParamsWriter::new();
+        request.write_int(1);
+        request.write_int(286);
+        request.write_network_id(oid);
+        request.write_network_id(0);
+        request.write_network_id(0);
+        request.write_int(-1);
+        request.write_vec3(p0_pos).unwrap();
+        request.write_int(3);
+        coord.dispatch_client_udt_entry(&mut input, sess0, &request.into_bytes(), src0, &journal);
+        assert_eq!(
+            coord.armed_explosives.contains_key(&oid),
+            oid == removed_oid
+        );
+    }
+    coord
+        .world_runtime
+        .despawn_world_object(removed_nid)
+        .unwrap();
+    let (_nade_nid, nade_oid) = spawn_at(
+        &mut coord,
+        "M67Grenade",
+        [p0_pos[0] + 2.0, p0_pos[1], p0_pos[2]],
+    );
     let mut pw_unpin = ParamsWriter::new();
     pw_unpin.write_int(1);
     pw_unpin.write_int(286); // ActionUnpin
@@ -14536,8 +14961,33 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
             max: [p0_pos[0] + 1.2, p0_pos[1] + 5.0, p0_pos[2] + 2.0],
         },
     ]);
+    // A wounded creature can die from a hit that would spare a fresh spawn.
+    let pos = [p0_pos[0] + 9.0, p0_pos[1], p0_pos[2]];
+    let cid = coord.creature_ai.spawn_agent(
+        dayz_world::CreatureKind::Infected, "ZmbM_HermitSkinny_Base", pos, 0.0, None,
+    ).unwrap();
+    let nid = coord.world_runtime.spawn_world_object(
+        NetworkObjectSpec {
+            kind: EntityKind::DayZCreature,
+            shape: "ZmbM_HermitSkinny_Base".to_owned(),
+            position: pos,
+            ..Default::default()
+        },
+        now_ms,
+    ).unwrap();
+    let oid = coord.world_runtime.registry().get(nid).unwrap().object_id;
+    coord.creature_ai.bind_net_id(cid, nid);
+    coord.creature_bindings.insert(cid, (nid, oid));
+    coord.creature_by_net_id.insert(nid, cid);
+    coord.creature_by_object_id.insert(oid, cid);
+    let health = coord.creature_ai.agent(cid).unwrap().health;
+    coord.creature_ai.apply_damage(cid, health - 1.0);
+    assert!(coord.creature_ai.agent(cid).unwrap().alive);
     let hp_before_shielded = coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health;
     coord.tick_armed_explosives(&mut input, now_ms + 5_000, &journal);
+    assert!(!coord.creature_ai.agent(cid).unwrap().alive);
+    assert!(coord.world_runtime.registry().get(nid).unwrap().is_destroyed);
+    assert!(coord.armed_explosives.is_empty());
     assert!(
         (coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health - hp_before_shielded).abs() < 0.01,
         "wall collider must shield blast"
@@ -14986,7 +15436,7 @@ fn p4_container_persistence_wildlife_drops_diseases_cli_mod_and_prometheus() {
                 deer_nid,
                 deer_oid,
                 deer_pos,
-                true,
+                None,
                 HitZone::Head,
                 &deer_kill_req,
                 Some(peers[0].source),
@@ -16386,6 +16836,22 @@ fn melee_target_zero_hit_pos_hits_infected_staggers_and_emits_zombie_sync() {
     coord.force_replication_refresh = true;
     coord.tick_world(&mut input, 50, &journal);
 
+    coord.sessions.get_mut(&sess0).unwrap().spawn_yaw = std::f32::consts::PI;
+    let before = coord.creature_ai.agent(zmb_id).unwrap().health;
+    for invalid_target in [zmb_oid, u64::MAX] {
+        coord.handle_melee_target_udt(
+            &mut input,
+            sess0,
+            invalid_target,
+            Some(zmb_pos),
+            0,
+            0,
+            peers[0].source,
+            &journal,
+        );
+    }
+    assert_eq!(coord.creature_ai.agent(zmb_id).unwrap().health, before);
+    coord.sessions.get_mut(&sess0).unwrap().spawn_yaw = 0.0;
     let tx_start = tx_log.borrow().len();
     coord.handle_melee_target_udt(
         &mut input,
@@ -17003,6 +17469,7 @@ fn stage4_infected_hit_and_death_commands_match_retail_combat_agf_and_dr02_resto
         spawn_paired_multi_peers(1, 39260, &mut coord, &journal);
     let sess0 = peers[0].session;
     let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    coord.sessions.get_mut(&sess0).unwrap().spawn_yaw = std::f32::consts::FRAC_PI_2;
     let zmb_pos = [p_pos[0] + 1.2, p_pos[1], p_pos[2]];
     let now_ms = coord.elapsed_ms();
     let zmb_id = coord
