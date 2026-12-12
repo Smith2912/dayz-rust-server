@@ -9009,8 +9009,14 @@ fn task7247_vec3_unit_roundtrip_and_door_well_actions() {
             max: [x + 0.3, y + 0.5, z + 0.3],
         },
     );
-    let player = coord.sessions.get_mut(&peers[0].session).unwrap();
-    player.spawn_pos = [x + 1.0, y - 0.8, z];
+    coord.apply_vpp_admin_action(
+        &mut input,
+        dayz_enforce::script_vm::VppAction::TeleportTo {
+            target_uid: peers[0].uid.clone(),
+            position: [x + 1.0, y - 0.8, z],
+        },
+        &journal,
+    );
 
     // Well drink (line51, ack=5) + continuous tick + wash head (line52, ack=6)
     send_udt(&mut coord, &mut input, 30, line51.to_vec());
@@ -13770,6 +13776,61 @@ fn p0_wave_c_persistence_inv3_doors_ce_and_static_los() {
         );
         coord.magazine_ammo.insert(mag_nid, 22);
 
+        // Finish baking one of two identical pieces of meat, then remove the
+        // fireplace. Only the carried item's saved stage can protect it on rejoin.
+        let mut meat = Vec::new();
+        for row in 1..=2 {
+            let nid = coord
+                .world_runtime
+                .spawn_world_object(
+                    NetworkObjectSpec {
+                        kind: EntityKind::Item,
+                        shape: "ChickenBreastMeat".into(),
+                        position: p0_pos,
+                        parent_net_id: Some(vest_nid),
+                        ..Default::default()
+                    },
+                    1000,
+                )
+                .unwrap();
+            coord.world_runtime.set_item_location(
+                nid,
+                CreateLocation::Cargo {
+                    parent_net_id: vest_oid,
+                    cargo_idx: 0,
+                    row,
+                    col: 0,
+                    flip: false,
+                },
+            );
+            meat.push(coord.world_runtime.registry().get(nid).unwrap().object_id);
+        }
+        let fire = coord
+            .world_runtime
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    shape: "Fireplace".into(),
+                    position: p0_pos,
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        let fire_oid = coord.world_runtime.registry().get(fire).unwrap().object_id;
+        let mut fp = dayz_enforce::FireplaceState::new(fire_oid, p0_pos);
+        fp.roof_above = true;
+        fp.try_ignite(true, 0.0, 0.0).unwrap();
+        fp.attach_food_on_stick(meat[0], "ChickenBreastMeat");
+        fp.cooking_slots[0].temperature_c = 120.0;
+        fp.cooking_slots[0].cooking_time_s = 14.5;
+        coord.fireplaces.insert(fire, fp);
+        coord.step_survival(&mut input, 2000, 1.0, &journal);
+        assert_eq!(
+            coord.fireplaces.remove(&fire).unwrap().cooking_slots[0].stage,
+            dayz_enforce::FoodStageType::Baked,
+        );
+
         let flare_nid = coord
             .world_runtime
             .spawn_world_object(
@@ -13807,7 +13868,6 @@ fn p0_wave_c_persistence_inv3_doors_ce_and_static_los() {
             },
         );
 
-        let _ = &mut input;
         coord.on_session_disconnected(sess0);
         coord.flush_persistence_on_shutdown();
     }
@@ -13877,6 +13937,42 @@ fn p0_wave_c_persistence_inv3_doors_ce_and_static_los() {
             .active_energy_items
             .get(&r_flare)
             .is_some_and(|en| en.switched_on && (en.energy_remaining - 750.0).abs() < 1.0)
+    );
+
+    let meat_in_row = |row| {
+        restored_children
+            .iter()
+            .find_map(|&id| {
+                let item = coord2.world_runtime.registry().get(id)?;
+                (item.shape == "ChickenBreastMeat"
+                    && matches!(
+                        coord2.world_runtime.item_location(id),
+                        Some(CreateLocation::Cargo { row: r, .. }) if *r == row
+                    ))
+                .then_some(item.object_id)
+            })
+            .expect("restored meat")
+    };
+    let (baked, raw) = (meat_in_row(1), meat_in_row(2));
+    coord2.apply_consumed_item_medical_effects(sess2, baked, false, 1.0);
+    assert_eq!(
+        coord2
+            .enforce_mission
+            .player_sim(&persisted_uid)
+            .unwrap()
+            .medical
+            .salmonella_level,
+        0.0
+    );
+    coord2.apply_consumed_item_medical_effects(sess2, raw, false, 1.0);
+    assert!(
+        coord2
+            .enforce_mission
+            .player_sim(&persisted_uid)
+            .unwrap()
+            .medical
+            .salmonella_level
+            > 0.0
     );
 
     // StaticBuildingColliderIndex blocks exterior shots while allowing indoor same-room shots.

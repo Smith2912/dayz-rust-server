@@ -3,6 +3,7 @@
 
 use crate::{
     anti_cheat::{MovementCheckOutcome, MovementStance, MovementValidator},
+    fireplace::FoodStageType,
     mission_server::{
         CharacterRecord, DisconnectOutcome, DisconnectRequest, ItemSlot, ItemValidationError,
         ItemValidator, MissionError, MissionLifecycle, PlayerIdentity, PlayerLifecycleState,
@@ -374,6 +375,8 @@ pub struct PersistedInventoryItem {
     pub donor: Option<BloodType>,
     #[serde(default)]
     pub contaminated: bool,
+    #[serde(default)]
+    pub food_stage: Option<FoodStageType>,
 }
 
 /// Authoritative server-side simulation state for a connected/loaded survivor.
@@ -1238,7 +1241,9 @@ impl PlayerEntityState {
             }
             payload.extend_from_slice(&BLOB_INV3_MAGIC);
             // Use the oldest layout that can represent all item state.
-            let medical = self.persisted_inventory.iter().any(|i| i.donor.is_some() || i.contaminated);
+            let medical = self.persisted_inventory.iter().any(|i| {
+                i.donor.is_some() || i.contaminated || i.food_stage.is_some()
+            });
             let wet = medical || self.persisted_inventory.iter().any(|i| i.wetness01 != 0.0);
             payload.push(if medical {
                 BLOB_INV3_MEDICAL_VERSION
@@ -1294,7 +1299,9 @@ impl PlayerEntityState {
                 payload.extend_from_slice(&item.energy_remaining.unwrap_or(-1.0).to_le_bytes());
                 if medical {
                     payload.push(item.donor.map_or(u8::MAX, BloodType::as_u8));
-                    payload.push(u8::from(item.contaminated));
+                    // Bit 0 is contamination. Bits 1..3 encode the food stage.
+                    let stage = item.food_stage.unwrap_or(FoodStageType::None) as u8;
+                    payload.push((stage << 1) | u8::from(item.contaminated));
                 }
                 if wet {
                     if !(0.0..=1.0).contains(&item.wetness01) {
@@ -1937,7 +1944,7 @@ fn read_inv3_items(
         let switched_on = read_u8(buf, &mut pos)? != 0;
         let energy_raw = read_f32(buf, &mut pos)?;
         let energy_remaining = (energy_raw >= 0.0).then_some(energy_raw);
-        let (donor, contaminated) = if inv3_ver == BLOB_INV3_MEDICAL_VERSION {
+        let (donor, contaminated, food_stage) = if inv3_ver == BLOB_INV3_MEDICAL_VERSION {
             let donor = match read_u8(buf, &mut pos)? {
                 u8::MAX => None,
                 n => Some(
@@ -1945,13 +1952,20 @@ fn read_inv3_items(
                         .ok_or(PlayerSimError::InvalidBlobPayload("invalid donor"))?,
                 ),
             };
-            let dirty = read_u8(buf, &mut pos)?;
-            if dirty > 1 {
-                return Err(PlayerSimError::InvalidBlobPayload("invalid contamination"));
-            }
-            (donor, dirty != 0)
+            let flags = read_u8(buf, &mut pos)?;
+            let food_stage = match flags >> 1 {
+                0 => None,
+                1 => Some(FoodStageType::Raw),
+                2 => Some(FoodStageType::Baked),
+                3 => Some(FoodStageType::Boiled),
+                4 => Some(FoodStageType::Dried),
+                5 => Some(FoodStageType::Burned),
+                6 => Some(FoodStageType::Rotten),
+                _ => return Err(PlayerSimError::InvalidBlobPayload("invalid food stage")),
+            };
+            (donor, flags & 1 != 0, food_stage)
         } else {
-            (None, false)
+            (None, false, None)
         };
         let wetness01 = if inv3_ver >= BLOB_INV3_WETNESS_VERSION {
             let wet = read_f32(buf, &mut pos)?;
@@ -1967,6 +1981,7 @@ fn read_inv3_items(
         persisted_inventory.push(PersistedInventoryItem {
             donor,
             contaminated,
+            food_stage,
             wetness01,
             local_id,
             parent_local_id,
@@ -2540,6 +2555,7 @@ mod tests {
             PersistedInventoryItem {
                 donor: None,
                 contaminated: false,
+                food_stage: None,
                 wetness01: 0.0,
                 local_id: 1,
                 parent_local_id: None,
@@ -2556,6 +2572,7 @@ mod tests {
             PersistedInventoryItem {
                 donor: None,
                 contaminated: false,
+                food_stage: None,
                 wetness01: 0.0,
                 local_id: 2,
                 parent_local_id: Some(1),
@@ -2577,6 +2594,7 @@ mod tests {
             PersistedInventoryItem {
                 donor: None,
                 contaminated: false,
+                food_stage: None,
                 wetness01: 0.0,
                 local_id: 3,
                 parent_local_id: Some(2),
@@ -2593,6 +2611,7 @@ mod tests {
             PersistedInventoryItem {
                 donor: None,
                 contaminated: false,
+                food_stage: None,
                 wetness01: 0.0,
                 local_id: 4,
                 parent_local_id: None,
@@ -2640,6 +2659,23 @@ mod tests {
         let early = CharacterBlobV2::new(0x6A, early_payload).unwrap();
         let loaded = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &early).unwrap();
         assert_eq!(loaded.persisted_inventory, sim.persisted_inventory);
+
+        // Cooking alone must select the extended layout, even when dry.
+        let mut cooked = decoded;
+        cooked.persisted_inventory[0].classname = "ChickenBreastMeat".into();
+        for stage in [
+            FoodStageType::Raw,
+            FoodStageType::Baked,
+            FoodStageType::Boiled,
+            FoodStageType::Dried,
+            FoodStageType::Burned,
+            FoodStageType::Rotten,
+        ] {
+            cooked.persisted_inventory[0].food_stage = Some(stage);
+            let saved = cooked.to_blob_v2(0x6A).unwrap();
+            let restored = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &saved).unwrap();
+            assert_eq!(restored.persisted_inventory, cooked.persisted_inventory);
+        }
 
         // Slicing off INV3 yields a valid legacy MED2-only blob with empty persisted_inventory.
         let med2_only = CharacterBlobV2::new(0x6A, blob.payload[..inv3_pos].to_vec())

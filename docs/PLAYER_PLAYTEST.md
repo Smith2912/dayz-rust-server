@@ -16,7 +16,7 @@ Run the [Windows LAN server](../README.md#quick-start-windows-lan--direct-connec
 | Pour from a canteen into a nearly full pot | The destination stops at capacity and the source retains the excess. Empty vessels remain usable. Repeat with untreated water and purification tablets. |
 | Force drink, feed, inject or bandage another survivor | Only the patient receives the effect. The actor spends the item. Cancel or separate before completion and verify no extra dose. |
 | Collect blood and assemble an IV | The bag retains the donor type after a handoff and inventory reconnect. Compare compatible and incompatible transfusions. Missing donor data must prevent transfusion. |
-| Compare raw and cooked food, untreated water, dirty rags, prolonged cold, human meat and gas exposure | Check the disease badge and symptoms over time. Compare dry, wet and ruined clothing, mask protection and drying near a fire. |
+| Compare raw and cooked food before and after reconnecting, untreated water, dirty rags, prolonged cold, human meat and gas exposure | Check the disease badge and symptoms over time. Compare dry, wet and ruined clothing, mask protection and drying near a fire. |
 | Move with a fractured leg, apply a splint and recover | Compare movement and correction on both clients. Check collapse, recovery and the inability to move or act while unconscious. |
 | Swim at the coast and in a pond | Check water entry, buoyancy, stamina, submersion, damage after breath runs out, resurfacing and exit onto land. |
 | Throw a carried item toward open ground, a slope and a building | Both clients should see the same landing position. Check the original item can be picked up exactly once. |
@@ -29,4 +29,4 @@ Run the [Windows LAN server](../README.md#quick-start-windows-lan--direct-connec
 
 Water planes, ladder access and barriers use classified WRP objects and model bounds. Unclassified features can be missed. Bounds do not describe exact shorelines, ladder rungs or rotated fence geometry. Vaulting is inferred from movement across a low obstacle. Throw launch speed and elevation, crop and trap timers, disease doses and clothing coefficients are server estimates.
 
-The optional `INV3` section of `players.bin` uses version 1 for dry inventories, version 2 for wetness and version 3 when donor type or contamination must be saved. The reader also accepts early Section 6 saves that used version 2 for medical data. Back up profiles before downgrading. Plots, trap timers and buried stash associations currently live in server memory.
+The optional `INV3` section of `players.bin` uses version 1 for dry inventories, version 2 for wetness and version 3 when donor type, contamination or food stage must be saved. The reader also accepts early Section 6 saves that used version 2 for medical data. Back up profiles before downgrading. Plots, trap timers and buried stash associations currently live in server memory.

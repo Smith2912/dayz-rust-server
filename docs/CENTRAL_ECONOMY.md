@@ -17,7 +17,7 @@ The server applies `cfgeconomycore.xml` files in declaration order within each d
 
 ## Runtime behavior
 
-Every minute the server checks loot lifetime, player proximity and restock thresholds. Quantity percentages use the capacity of classes with a known quantity layout. Spawnable damage settings override global defaults. Exposed ground items gain wetness in rain and dry in fair weather. Shelter is estimated from map group container names and tags. Wetness is stored server-side. The inventory reader accepts older saves. Wet inventories use `INV3` version 2 and dry inventories use version 1. Donor or contamination records require [version 3](PLAYER_PLAYTEST.md#limits-of-the-simulation) regardless of wetness.
+Every minute the server checks loot lifetime, player proximity and restock thresholds. Quantity percentages use the capacity of classes with a known quantity layout. Spawnable damage settings override global defaults. Exposed ground items gain wetness in rain and dry in fair weather. Shelter is estimated from map group container names and tags. Wetness is stored server-side. The inventory reader accepts older saves. Wet inventories use `INV3` version 2 and dry inventories use version 1. Donor, contamination or cooking records require [version 3](PLAYER_PLAYTEST.md#limits-of-the-simulation) regardless of wetness.
 
 The event scheduler checks sites every five seconds. It rotates among eligible locations, respects player and event spacing and delays cleanup near players. Without a site table the server can generate fallback coordinates. Child loot ranges and the `deloot` flag select items from the mission database. The server releases claimed loot from event cleanup, including items later dropped elsewhere.
 

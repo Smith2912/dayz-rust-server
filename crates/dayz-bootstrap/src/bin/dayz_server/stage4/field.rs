@@ -6,6 +6,7 @@ use dayz_world::traversal::Feature;
 
 #[derive(Default, Debug)]
 pub(super) struct FieldState {
+    pub(super) food_stages: HashMap<u64, FoodStageType>,
     pub(super) blood: HashMap<u64, BloodType>,
     pub(super) contaminated: HashSet<u64>,
     buried: HashMap<u64, u64>,
@@ -24,6 +25,7 @@ impl FieldState {
             || self.plots.contains_key(&oid)
     }
     pub(super) fn remove(&mut self, oid: u64) {
+        self.food_stages.remove(&oid);
         self.blood.remove(&oid);
         self.contaminated.remove(&oid);
         self.buried.remove(&oid);

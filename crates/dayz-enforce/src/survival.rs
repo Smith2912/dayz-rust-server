@@ -755,6 +755,17 @@ impl MedicalStatusState {
     }
 
     pub fn ingest(&mut self, classname: &str, contaminated_water: bool, fraction: f32) {
+        self.ingest_with_stage(classname, None, contaminated_water, fraction);
+    }
+
+    pub fn ingest_with_stage(
+        &mut self,
+        classname: &str,
+        stage: Option<crate::fireplace::FoodStageType>,
+        contaminated_water: bool,
+        fraction: f32,
+    ) {
+        use crate::fireplace::FoodStageType;
         if !fraction.is_finite() || fraction <= 0.0 {
             return;
         }
@@ -765,11 +776,14 @@ impl MedicalStatusState {
         if low.starts_with("human") && (low.contains("meat") || low.contains("steak")) {
             self.trigger_disease(DiseaseKind::Kuru, 1.0);
         }
-        if (low.contains("meat") || low == "guts" || low == "smallguts")
-            && !["baked", "boiled", "dried", "cooked"]
+        let cooked = match stage {
+            Some(FoodStageType::Baked | FoodStageType::Boiled | FoodStageType::Dried) => true,
+            None | Some(FoodStageType::None) => ["baked", "boiled", "dried", "cooked"]
                 .iter()
-                .any(|s| low.contains(s))
-        {
+                .any(|s| low.contains(s)),
+            _ => false,
+        };
+        if !cooked && (low.contains("meat") || low == "guts" || low == "smallguts") {
             self.trigger_disease(DiseaseKind::Salmonella, 0.35 * fraction);
         }
     }
@@ -2400,6 +2414,10 @@ mod exposure_tests {
         let mut m = MedicalStatusState::default();
         m.ingest("HumanSteakMeat_Baked", false, 1.0);
         assert!(m.kuru_active && m.salmonella_level == 0.0);
+        for stage in [crate::FoodStageType::Baked, crate::FoodStageType::Boiled, crate::FoodStageType::Dried] {
+            m.ingest_with_stage("ChickenBreastMeat", Some(stage), false, 1.0);
+            assert_eq!(m.salmonella_level, 0.0);
+        }
         m.ingest("CarpFilletMeat", false, 1.0);
         m.ingest("WaterBottle", true, 1.0);
         assert!(m.salmonella_level > 0.0 && m.cholera_level > 0.0);

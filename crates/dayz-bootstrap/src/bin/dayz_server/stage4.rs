@@ -85,7 +85,7 @@ use dayz_enforce::{
         StaminaHandler, StomachDigestion, SurvivalConfig, SurvivalEngine,
     },
     BaseStructureKind, BaseStructureState, BloodType, CombinationLockState, CraftIngredientInput,
-    DiseaseKind, FireplaceFireState, FireplaceState, PlayerVitals, SymptomEventKind,
+    DiseaseKind, FireplaceFireState, FireplaceState, FoodStageType, PlayerVitals, SymptomEventKind,
     decode_world_base_structure_payload, decode_world_fireplace_payload, decode_world_weapon_payload,
     encode_world_base_structure_payload, encode_world_fireplace_payload,
     encode_world_weapon_payload, execute_crafting, lookup_recipe_by_id,
@@ -2745,6 +2745,9 @@ impl Stage4Coordinator {
                             }
                         };
                         self.world_runtime.set_item_location(item_net_id, loc);
+                        if let Some(stage) = item.food_stage {
+                            self.field.food_stages.insert(live_oid, stage);
+                        }
                         if let Some(donor) = item.donor {
                             self.field.blood.insert(live_oid, donor);
                         }
@@ -3253,6 +3256,7 @@ impl Stage4Coordinator {
                     (false, None)
                 };
             tree.push(PersistedInventoryItem {
+                food_stage: self.field.food_stages.get(&obj.object_id).copied(),
                 donor: self.field.blood.get(&obj.object_id).copied(),
                 contaminated: self.field.contaminated.contains(&obj.object_id),
                 wetness01: self.world_runtime.item_wetness(child_nid),
@@ -5767,7 +5771,7 @@ impl Stage4Coordinator {
         self.sync_session_vitals(server, target_sess);
     }
 
-    fn apply_consumed_item_medical_effects(
+    pub(super) fn apply_consumed_item_medical_effects(
         &mut self,
         session: SessionId,
         item_oid: u64,
@@ -5787,21 +5791,12 @@ impl Stage4Coordinator {
         if is_bandage && (low == "rag" || low.starts_with("rag_")) {
             sim.medical.trigger_disease(DiseaseKind::WoundInfection, 0.35);
         } else if !is_bandage {
-            use dayz_enforce::fireplace::FoodStageType;
-            let cooked = self
-                .fireplaces
-                .values()
-                .flat_map(|fp| &fp.cooking_slots)
-                .any(|slot| {
-                    slot.item_oid == item_oid
-                        && matches!(
-                            slot.stage,
-                            FoodStageType::Baked | FoodStageType::Boiled | FoodStageType::Dried
-                        )
-                });
-            let name = if cooked { format!("{low}_cooked") } else { low };
-            sim.medical
-                .ingest(&name, self.field.contaminated.contains(&item_oid), fraction);
+            sim.medical.ingest_with_stage(
+                &low,
+                self.field.food_stages.get(&item_oid).copied(),
+                self.field.contaminated.contains(&item_oid),
+                fraction,
+            );
         }
     }
 
@@ -5953,15 +5948,22 @@ impl Stage4Coordinator {
         let Some(fp_net_id) = fp_net_id_opt else {
             return;
         };
-        let item_oid = main_item_oid.unwrap_or(0);
-        let item_cls = self
-            .world_runtime
-            .registry()
-            .get_by_object_id(item_oid)
-            .map(|o| o.shape.clone())
-            .unwrap_or_else(|| "ChickenBreastMeat".to_owned());
+        let Some(item_oid) = main_item_oid else { return };
+        let Some((_, item_cls)) = self.accessible(session, item_oid) else {
+            return;
+        };
+        for (&nid, fp) in &mut self.fireplaces {
+            if nid != fp_net_id {
+                fp.cooking_slots.retain(|slot| slot.item_oid != item_oid);
+            }
+        }
         if let Some(fp) = self.fireplaces.get_mut(&fp_net_id) {
             fp.attach_food_on_stick(item_oid, &item_cls);
+            if let Some(&stage) = self.field.food_stages.get(&item_oid)
+                && let Some(slot) = fp.cooking_slots.iter_mut().find(|s| s.item_oid == item_oid)
+            {
+                slot.stage = stage;
+            }
         }
     }
 
@@ -7927,7 +7929,22 @@ impl Stage4Coordinator {
         let mut dirty_fp_syncs: Vec<(NetId, FireplaceState)> = Vec::new();
         let mut burning_fire_positions: Vec<[f32; 3]> = Vec::new();
         for (&fp_net_id, fp) in &mut self.fireplaces {
+            // A cooking slot tracks heat exposure only while the item remains nearby.
+            // Keep the stage on the item when it leaves the fire or changes hands.
+            let pos = fp.position;
+            fp.cooking_slots.retain(|slot| {
+                let Some(item) = self.world_runtime.registry().get_by_object_id(slot.item_oid) else {
+                    return false;
+                };
+                Self::root_entity_in(&self.world_runtime, item.net_id)
+                    .is_some_and(|(_, _, p)| {
+                        (0..3).map(|i| (p[i] - pos[i]).powi(2)).sum::<f32>() <= 25.0
+                    })
+            });
             let out = fp.tick(dt_secs, rain_01, ambient_temp_c);
+            for slot in &fp.cooking_slots {
+                self.field.food_stages.insert(slot.item_oid, slot.stage);
+            }
             if out.state_changed || out.finished_cooking_items > 0 {
                 dirty_fp_syncs.push((fp_net_id, fp.clone()));
             }
@@ -12630,9 +12647,16 @@ impl Stage4Coordinator {
         false
     }
 
-    fn root_entity_of(&self, mut net_id: NetId) -> Option<(NetId, EntityKind, [f32; 3])> {
+    fn root_entity_of(&self, net_id: NetId) -> Option<(NetId, EntityKind, [f32; 3])> {
+        Self::root_entity_in(&self.world_runtime, net_id)
+    }
+
+    fn root_entity_in(
+        world: &WorldReplicationRuntime,
+        mut net_id: NetId,
+    ) -> Option<(NetId, EntityKind, [f32; 3])> {
         for _ in 0..16 {
-            let obj = self.world_runtime.registry().get(net_id)?;
+            let obj = world.registry().get(net_id)?;
             if !obj.is_active() {
                 return None;
             }
