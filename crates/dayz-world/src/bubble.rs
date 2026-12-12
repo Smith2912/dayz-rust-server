@@ -270,7 +270,10 @@ impl ClientBubble {
         if !radius.is_finite() || radius <= 0.0 {
             return Err(BubbleError::InvalidRadius);
         }
-        self.radius = radius;
+        if self.radius != radius {
+            self.initialized = false;
+            self.radius = radius;
+        }
         Ok(())
     }
 
@@ -279,7 +282,10 @@ impl ClientBubble {
     }
 
     pub fn set_controlled_object(&mut self, net_id: Option<NetId>) {
-        self.controlled_object = net_id;
+        if self.controlled_object != net_id {
+            self.initialized = false;
+            self.controlled_object = net_id;
+        }
     }
 
     pub fn known_objects(&self) -> &HashSet<NetId> {

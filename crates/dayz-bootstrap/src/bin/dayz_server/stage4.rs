@@ -23,7 +23,7 @@ use super::{
         attach_spawnable_children_for_object, collect_zombie_territory_zones, compute_fall_damage,
         encode_static_door_dr02_payload, environment_from_dedicated_config,
         equip_vehicle_from_spawnable_types, hit_zone_from_combat,
-        infected_classname_for_zone, input_actions_to_steps, rewrite_creature_create_packets,
+        infected_classname_for_zone, input_window_steps, rewrite_creature_create_packets,
         seed_creatures_into_world, seed_wildlife_into_world, spawn_ce_world_objects_with_restore,
         yaw_to_mat3,
     },
@@ -131,7 +131,7 @@ use dayz_session::{
             AskForHiveUpdateResponseMessage, ChatMessage, ClientStateMessage, LoginPreloadMessage,
             LoginStatusMessage, LoginTimeMessage, LogoutResponseMessage, MissionHeaderMessage,
             MissionParamsMessage, PlayerClientStateMessage, Stage4ClientMessageRef,
-            decode_uleb128, for_each_client_stage4_message,
+            decode_uleb128, visit_client_messages, GameMessageDecodeError,
         },
         server_input_windows::ServerInputRuntime,
         steam_auth_windows::SteamGameServerAuth,
@@ -143,7 +143,7 @@ use dayz_session::{
     },
     von::{
         FLAG_VON_VOICE, VON_CHANNEL_ACK_MAGIC, VonChannel, VonClientVoiceData, VonRelayConfig,
-        VonRelayEngine, VonRouteOutcome, VonVoiceFrame, VonWirePacket,
+        VonRelayEngine, VonRouteOutcome, VonVoiceFrame, VonWirePacket, VoiceDevice,
     },
 };
 use dayz_world::{
@@ -172,10 +172,10 @@ use dayz_world::{
     wire_codec::{
         AnimalUpdateState, CreateLocation, INFECTED_CMD_ATTACK, INFECTED_CMD_DEATH,
         INFECTED_CMD_HIT_HEAVY, INFECTED_CMD_HIT_LIGHT, INFECTED_CMD_TURN, InfectedAnimCommand,
-        InfectedUpdateState, ParamsReader, ParamsWriter, QStreamReader, QStreamWriter,
+        InfectedUpdateState, ParamsWriter, QStreamReader, QStreamWriter,
         ZOMBIE_MIND_STATE_CALM, ZOMBIE_MIND_STATE_CHASE, ZOMBIE_MIND_STATE_DEAD,
         ZOMBIE_MIND_STATE_DISTURBED, ZOMBIE_MIND_STATE_FIGHT, decode_dayz_player_update_state,
-        decode_latest_move_pose, encode_animal_update_state_with_transform,
+        encode_animal_update_state_with_transform,
         encode_base_building_script_sync, encode_boat_script_sync, encode_car_script_sync,
         encode_chemlight_script_sync, encode_energy_manager_script_sync,
         encode_fence_script_sync, encode_fireplace_script_sync, encode_heatpack_script_sync,
@@ -753,6 +753,7 @@ pub(super) struct ActiveEnergyItemState {
     pub energy_max: f32,
     pub qty_max: f32,
     pub burn_elapsed_secs: f32,
+    pub radio_channel: u8,
     pub burning_state: i32,
     pub last_sync_ms: u64,
 }
@@ -2426,6 +2427,7 @@ impl Stage4Coordinator {
                 on_connect_sent: false,
                 voice_level: 1,
                 von_muted: false,
+                raised_megaphone: None,
                 last_input_ms: 0,
                 spawn_protected_until_ms: 0,
                 blocked_ids: HashSet::new(),
@@ -2730,6 +2732,7 @@ impl Stage4Coordinator {
                                     energy_max: default_energy,
                                     qty_max,
                                     burn_elapsed_secs: 0.0,
+                                    radio_channel: 0,
                                     burning_state: if kind == ActiveEnergyItemKind::Roadflare {
                                         if item.switched_on {
                                             1
@@ -3727,6 +3730,7 @@ impl Stage4Coordinator {
                 energy_max: default_energy,
                 qty_max,
                 burn_elapsed_secs: 0.0,
+                radio_channel: 0,
                 burning_state: 0,
                 last_sync_ms: now_ms,
             });
@@ -9194,6 +9198,53 @@ impl Stage4Coordinator {
         }
     }
 
+    fn route_player_speech(
+        &mut self,
+        session: SessionId,
+        frame: &VonVoiceFrame<'_>,
+        now_us: u64,
+    ) -> VonRouteOutcome {
+        self.von_recipients_buf.clear();
+        let Some(sender) = self.sessions.get(&session) else {
+            return VonRouteOutcome::UnknownSender;
+        };
+        let equipment = |sid: SessionId| {
+            let Some(item) = self.session_hands_item.get(&sid)
+                .and_then(|oid| self.world_runtime.registry().get_by_object_id(*oid))
+                .filter(|o| o.is_active() && !o.is_destroyed)
+            else { return VoiceDevice::None; };
+            let Some(power) = self.active_energy_items.get(&item.net_id)
+                .filter(|p| p.switched_on && p.energy_remaining > 0.0)
+            else { return VoiceDevice::None; };
+            if item.shape.eq_ignore_ascii_case("PersonalRadio")
+                || item.shape.eq_ignore_ascii_case("BaseRadio")
+            {
+                VoiceDevice::Radio(power.radio_channel)
+            } else if item.shape.eq_ignore_ascii_case("Megaphone")
+                && self.sessions.get(&sid).is_some_and(|s| s.raised_megaphone == Some(item.object_id))
+            {
+                VoiceDevice::Megaphone
+            } else {
+                VoiceDevice::None
+            }
+        };
+        let steam = sender.steam_id.to_string();
+        self.von_relay.route_speech(
+            frame, now_us, sender.voice_level, equipment(session),
+            |dpnid| {
+                let sid = *self.dpnid_to_session.get(&dpnid)?;
+                let peer = self.sessions.get(&sid)?;
+                if peer.von_muted || [&sender.uid, &steam].iter().any(|id| {
+                    peer.blocked_ids.contains(*id) || peer.muted_ids.contains(*id)
+                }) {
+                    return None;
+                }
+                Some(equipment(sid))
+            },
+            &mut self.von_recipients_buf,
+        )
+    }
+
     pub(super) fn process_von_udp_queue(
         &mut self,
         bridge: &Rc<RefCell<VonBridge>>,
@@ -9217,7 +9268,9 @@ impl Stage4Coordinator {
             }
             let flags = u16::from_le_bytes([raw_pkt[2], raw_pkt[3]]);
             let body = &raw_pkt[24..];
-            if (flags & 0x0040) != 0
+            if usize::from(u16::from_le_bytes([raw_pkt[0], raw_pkt[1]])) != raw_pkt.len()
+                || !dayz_session::von::is_von_transport_flags(flags)
+                || (flags & 0x0040) != 0
                 || body.get(0..4).is_some_and(|b| {
                     u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == VON_CHANNEL_ACK_MAGIC
                 })
@@ -9233,17 +9286,11 @@ impl Stage4Coordinator {
             if !self.protection_ready(sender_sess) {
                 continue;
             }
-            if let Ok(vc) = VonClientVoiceData::decode(body) {
+            if let Ok(mut vc) = VonClientVoiceData::decode(body) {
                 if vc.dpnid != 0 && vc.dpnid != sender_dpnid {
                     continue;
                 }
-                let sender_muted = self
-                    .sessions
-                    .get(&sender_sess)
-                    .is_some_and(|s| s.von_muted);
-                if sender_muted {
-                    continue;
-                }
+                vc.dpnid = sender_dpnid;
                 let quality = self.von_relay.config().normalized_codec_quality() as u8;
                 let frame = VonVoiceFrame::new(
                     sender_dpnid,
@@ -9252,10 +9299,7 @@ impl Stage4Coordinator {
                     quality,
                     vc.opus_payload,
                 );
-                let _ = frame.clamped_quality(self.von_relay.config().von_codec_quality);
-                let outcome =
-                    self.von_relay
-                        .route_frame(&frame, now_us, &mut self.von_recipients_buf);
+                let outcome = self.route_player_speech(sender_sess, &frame, now_us);
                 if matches!(outcome, VonRouteOutcome::Relayed { .. })
                     && vc
                         .encode_server_retransmit_into(0, 0, None, &mut self.von_inner_buf)
@@ -9278,31 +9322,9 @@ impl Stage4Coordinator {
                         self.von_udp_scratch.extend_from_slice(&self.von_inner_buf);
                         self.von_tx_seq = self.von_tx_seq.wrapping_add(1).max(1);
 
-                        let sender_uid = self
-                            .sessions
-                            .get(&sender_sess)
-                            .map(|s| s.uid.as_str())
-                            .unwrap_or("");
-                        let sender_steam = self
-                            .sessions
-                            .get(&sender_sess)
-                            .map(|s| s.steam_id.to_string())
-                            .unwrap_or_default();
                         let mut guard = bridge.borrow_mut();
                         for &target_dpnid in &self.von_recipients_buf {
-                            let is_blocked = self
-                                .dpnid_to_session
-                                .get(&target_dpnid)
-                                .and_then(|ts| self.sessions.get(ts))
-                                .is_some_and(|ts| {
-                                    ts.blocked_ids.contains(sender_uid)
-                                        || ts.muted_ids.contains(sender_uid)
-                                        || (!sender_steam.is_empty()
-                                            && (ts.blocked_ids.contains(&sender_steam)
-                                                || ts.muted_ids.contains(&sender_steam)))
-                                });
-                            if !is_blocked
-                                && let Some(&dest_addr) = self.dpnid_to_addr.get(&target_dpnid)
+                            if let Some(&dest_addr) = self.dpnid_to_addr.get(&target_dpnid)
                                 && guard.tx.len() < 256
                             {
                                 guard
@@ -9318,7 +9340,7 @@ impl Stage4Coordinator {
                             length: vc.opus_payload.len(),
                             source: Some(*source),
                             sha256: None,
-                            classification: Some("von_udp_direct_proximity"),
+                            classification: Some("von_udp_speech"),
                             matched_header: Some(serde_json::json!({
                                 "sender_dpnid": sender_dpnid,
                                 "recipients": self.von_recipients_buf.len(),
@@ -10646,6 +10668,7 @@ impl Stage4Coordinator {
                     let Some(sess) = self.sessions.get_mut(&session) else {
                         return;
                     };
+                    sess.raised_megaphone = None;
                     sess.action_state = next;
                     if let PlayerActionState::Active(ref mut active) = sess.action_state {
                         if matches!(
@@ -11072,6 +11095,32 @@ impl Stage4Coordinator {
                         );
                         resolved_desc = "disarm_explosive";
                     }
+                    ResolvedActionKind::NoOpAccepted if payload.action_id == 130 => {
+                        resolved_desc = if let Some(item) = self.session_hands_item.get(&session)
+                            .filter(|&&oid| Some(oid) == effective_main_oid)
+                            .and_then(|oid| self.world_runtime.registry().get_by_object_id(*oid))
+                            && (item.shape.eq_ignore_ascii_case("PersonalRadio")
+                                || item.shape.eq_ignore_ascii_case("BaseRadio"))
+                            && let Some(power) = self.active_energy_items.get_mut(&item.net_id)
+                            && power.switched_on && power.energy_remaining > 0.0
+                        {
+                            // Eight local presets until a map supplies a frequency plan.
+                            power.radio_channel = (power.radio_channel + 1) % 8;
+                            "radio_tuned"
+                        } else {
+                            "radio_unavailable"
+                        };
+                    }
+                    ResolvedActionKind::NoOpAccepted if payload.action_id == 192 => {
+                        if let Some(s) = self.sessions.get_mut(&session) {
+                            s.raised_megaphone = effective_main_oid.filter(|oid| {
+                                self.session_hands_item.get(&session) == Some(oid)
+                                    && main_item_classname.as_deref()
+                                        .is_some_and(|name| name.eq_ignore_ascii_case("Megaphone"))
+                            });
+                        }
+                        resolved_desc = "megaphone_raise";
+                    }
                     ResolvedActionKind::NoOpAccepted => {
                         resolved_desc = "action_accepted";
                     }
@@ -11080,6 +11129,7 @@ impl Stage4Coordinator {
             DecodedUdt::StandardActionInputEnd => {
                 self.stop_cooking(session);
                 if let Some(sess) = self.sessions.get_mut(&session) {
+                    sess.raised_megaphone = None;
                     let ended = sess.action_state.end_or_interrupt();
                     if matches!(ended, Some(ResolvedActionKind::EnterLadder)) {
                         sess.climbing_ladder = false;
@@ -11094,6 +11144,7 @@ impl Stage4Coordinator {
                 self.stop_cooking(session);
                 let cmd_id = parse_action_end_request_command_id(entry).unwrap_or(0);
                 let ended = if let Some(sess) = self.sessions.get_mut(&session) {
+                    sess.raised_megaphone = None;
                     let e = sess.action_state.end_or_interrupt();
                     if matches!(e, Some(ResolvedActionKind::EnterLadder)) {
                         sess.climbing_ladder = false;
@@ -11451,11 +11502,13 @@ impl Stage4Coordinator {
                 self.inventory_ops_applied += 1;
                 resolved_desc = "inventory_udt_synced";
             }
-            DecodedUdt::ItemManipulation { raw } => {
-                let mut rd = ParamsReader::new(raw);
-                let _ = rd.read_int();
-                if let (Ok(src_oid), Ok(dst_oid)) = (rd.read_network_id(), rd.read_network_id())
-                    && src_oid != 0
+            DecodedUdt::ItemManipulation { .. } => {
+                // The operation-specific tail has no verified layout.
+                resolved_desc = "item_manipulation_unsupported";
+            }
+            DecodedUdt::LegacyStack { src_oid, dst_oid, raw } => {
+                let (src_oid, dst_oid) = (*src_oid, *dst_oid);
+                if src_oid != 0
                     && dst_oid != 0
                     && src_oid != dst_oid
                     && self.accessible(session, src_oid).is_some()
@@ -11631,7 +11684,14 @@ impl Stage4Coordinator {
             DecodedUdt::AdvancedPlacement => {
                 resolved_desc = "advanced_placement_cancel";
             }
-            DecodedUdt::UserMuteXbox { .. } => {
+            DecodedUdt::UserMuteXbox { uid, mute } => {
+                if let Some(listener) = self.sessions.get_mut(&session) {
+                    if *mute {
+                        listener.muted_ids.insert(uid.clone());
+                    } else {
+                        listener.muted_ids.remove(uid);
+                    }
+                }
                 resolved_desc = "user_mute_xbox";
             }
             DecodedUdt::UndergroundSync { .. } => {
@@ -11669,7 +11729,8 @@ impl Stage4Coordinator {
                 target_mag_oid,
                 ..
             } => (6, *action_id, target_mag_oid.unwrap_or(0), -1, String::new()),
-            DecodedUdt::ItemManipulation { .. } => (7, -1, 0, -1, String::new()),
+            DecodedUdt::ItemManipulation { kind, item_oid } => (7, *kind, *item_oid, -1, String::new()),
+            DecodedUdt::LegacyStack { src_oid, .. } => (7, -1, *src_oid, -1, String::new()),
             DecodedUdt::Inventory { .. } => (8, -1, 0, -1, String::new()),
             DecodedUdt::AdvancedPlacement => (9, -1, 0, -1, String::new()),
             DecodedUdt::WeaponRemoteEvent {
@@ -12453,7 +12514,19 @@ impl Stage4Coordinator {
         payload: &[u8],
         journal: &Journal,
     ) {
-        if let Err(err) = for_each_client_stage4_message(payload, |msg| match msg {
+        let replication_length = |eid, bytes: &[u8]| {
+            if dayz_world::replication_wire::MessageRegistry::Client.lookup(eid).is_none() {
+                return Ok(None);
+            }
+            let mut reader = dayz_world::wire_codec::WireReader::new(bytes);
+            reader.read_uleb128_u32().map_err(|_| GameMessageDecodeError::InvalidFieldValue)?;
+            match ReplicationMessage::decode_fields(eid, &mut reader) {
+                Ok(_) => Ok(Some(reader.position())),
+                Err(dayz_world::wire_codec::WireError::InvalidMessageType(id)) if id == eid => Ok(None),
+                Err(_) => Err(GameMessageDecodeError::InvalidFieldValue),
+            }
+        };
+        if let Err(err) = visit_client_messages(payload, replication_length, |msg| match msg {
             Stage4ClientMessageRef::CreateIdentity(ci) => {
                 let dpid = ci.dpnid;
                 let ticket_len = ci.steam_session_ticket.len();
@@ -12916,6 +12989,8 @@ impl Stage4Coordinator {
                 s.last_synced_hud_masks = [-1, -1];
                 s.client_sim_ready = false;
                 s.inputs_received = 0;
+                s.last_processed_input_ts = None;
+                s.raised_megaphone = None;
                 s.first_playing_input_ms = None;
                 s.first_playing_input_base_ts = None;
                 s.fall_peak_y = None;
@@ -13216,7 +13291,11 @@ impl Stage4Coordinator {
                         source: Some(source),
                         sha256: None,
                         classification: Some("malformed_or_unhandled_eid"),
-                        matched_header: Some(serde_json::json!({ "eid": eid })),
+                        matched_header: Some(serde_json::json!({
+                            "eid": eid,
+                            "name": dayz_world::replication_wire::MessageRegistry::Client
+                                .lookup(eid).map(|entry| entry.name),
+                        })),
                     },
                 );
                 return;
@@ -13324,7 +13403,10 @@ impl Stage4Coordinator {
                         }
                     }
 
-                    let steps = input_actions_to_steps(&input_msg, prev_input_ts);
+                    let window = super::input_window::InputWindow::new(
+                        &input_msg, prev_input_ts, world_oid,
+                    );
+                    let steps = input_window_steps(&window, prev_input_ts);
                     let newest_ts = steps.last().map(|(ts, _, _)| *ts);
 
                     if !steps.is_empty() {
@@ -13342,20 +13424,8 @@ impl Stage4Coordinator {
                         }
                         let last_frame = &steps.last().expect("non-empty steps").2;
                         let activity = activity_from_frame(last_frame);
-                        let decoded_latest_pose = decode_latest_move_pose(&input_msg.latest_move)
-                            .ok()
-                            .flatten();
-                        let mut latest_move_pos = last_frame.latest_move_pos.or_else(|| {
-                            decoded_latest_pose
-                                .map(|(p, _)| p)
-                                .filter(|p| {
-                                    p.iter().all(|c| c.is_finite())
-                                        && !(p[0].abs() < 1.0
-                                            && p[1].abs() < 1.0
-                                            && p[2].abs() < 1.0)
-                                })
-                                .map(|p| Vec3::new(p[0], p[1], p[2]))
-                        });
+                        let decoded_latest_pose = newest_ts.and_then(|ts| window.pose(ts));
+                        let mut latest_move_pos = last_frame.latest_move_pos;
                         if !sess_client_sim_ready
                             && let Some(p) = latest_move_pos
                             && ((p.x.abs() < 1.0 && p.y.abs() < 1.0 && p.z.abs() < 1.0)
@@ -13613,151 +13683,13 @@ impl Stage4Coordinator {
                                 }
                             }
                         }
-                    } else if self.anti_cheat_enabled
-                        && !climbing_ladder
-                        && let Some(bit400_pos) = input_msg
-                            .input_data
-                            .chunks
-                            .iter()
-                            .rev()
-                            .find_map(|c| c.bit_400)
-                            .filter(|p| {
-                                p.iter().all(|c| c.is_finite())
-                                    && !(p[0].abs() < 1.0
-                                        && p[1].abs() < 1.0
-                                        && p[2].abs() < 1.0)
-                                    && (sess_client_sim_ready
-                                        || (p[0] - prev_pos[0]).hypot(p[2] - prev_pos[2]) <= 50.0)
-                            })
-                    {
-                        let bit400_pos = self.constrain_step(session, bit400_pos, 0.05);
-                        let cur_stance = self
-                            .enforce_mission
-                            .player_sim(&uid)
-                            .map_or(PlayerStance::Erect, |s| s.stance);
-                        let cur_yaw = self
-                            .sessions
-                            .get(&session)
-                            .map_or(0.0, |s| s.spawn_yaw);
-                        match self.movement_validator.validate_player_step(
-                            u64::from(dpnid_u32),
-                            bit400_pos,
-                            MovementStance::from_player_input(cur_stance, false, false),
-                            0.05,
-                        ) {
-                            MovementCheckOutcome::Accepted => {
-                                self.sync_mission_player_pose(&uid, bit400_pos, None);
-                                let _ = self.world_runtime.update_player_state(
-                                    dpnid_u32,
-                                    bit400_pos,
-                                    cur_yaw,
-                                    cur_stance.as_i32(),
-                                    now_ms,
-                                );
-                                self.von_relay.update_peer_position(dpnid_u32, bit400_pos);
-                                self.db_dirty = true;
-                                if let Some(sess_mut) = self.sessions.get_mut(&session) {
-                                    sess_mut.spawn_pos = bit400_pos;
-                                    sess_mut.last_input_ms = now_ms;
-                                }
-                            }
-                            MovementCheckOutcome::Clamped {
-                                clamped_pos,
-                                reason,
-                            } => {
-                                self.sync_mission_player_pose(&uid, clamped_pos, None);
-                                let _ = self.world_runtime.update_player_state(
-                                    dpnid_u32,
-                                    clamped_pos,
-                                    cur_yaw,
-                                    cur_stance.as_i32(),
-                                    now_ms,
-                                );
-                                self.von_relay.update_peer_position(dpnid_u32, clamped_pos);
-                                if let Some(sess_mut) = self.sessions.get_mut(&session) {
-                                    sess_mut.spawn_pos = clamped_pos;
-                                    sess_mut.last_input_ms = now_ms;
-                                }
-                                record(
-                                    journal,
-                                    Event {
-                                        stage: "anticheat_movement_clamped",
-                                        length: 0,
-                                        source: Some(source),
-                                        sha256: None,
-                                        classification: Some(reason),
-                                        matched_header: None,
-                                    },
-                                );
-                                if player_alive
-                                    && let Some(oid) = world_oid
-                                    && session_backtracking_ready(
-                                        sess_client_state,
-                                        sess_on_connect_sent,
-                                        sess_inputs_received,
-                                        sess_client_sim_ready,
-                                        first_playing_ms,
-                                        first_playing_base_ts,
-                                        now_ms,
-                                    )
-                                    && now_ms.saturating_sub(last_reconcile_ms)
-                                        >= RECONCILE_THROTTLE_MS
-                                    && let Ok(bt_pkt) =
-                                        ReplicationMessage::BacktrackingStateDayZPlayer(
-                                            BacktrackingStateDayZPlayerMsg {
-                                                object_id: oid,
-                                                input_timestamp: base_ts,
-                                                position: clamped_pos,
-                                                orientation: yaw_to_mat3(cur_yaw),
-                                                heading: cur_yaw,
-                                                stance: cur_stance.as_i32(),
-                                            },
-                                        )
-                                        .encode_framed()
-                                {
-                                    if let Some(sess_mut) = self.sessions.get_mut(&session) {
-                                        sess_mut.last_reconcile_ms = now_ms;
-                                    }
-                                    let _ = server.send_unreliable_game_message(session, &bt_pkt);
-                                }
-                            }
-                            MovementCheckOutcome::RejectedDisconnect { reason } => {
-                                record(
-                                    journal,
-                                    Event {
-                                        stage: "anticheat_movement_kicked",
-                                        length: 0,
-                                        source: Some(source),
-                                        sha256: None,
-                                        classification: Some(reason),
-                                        matched_header: None,
-                                    },
-                                );
-                                let _ = server.disconnect(session);
-                                self.on_session_disconnected(session);
-                                return;
-                            }
-                        }
                     }
 
-                    let mut new_chunks: Vec<(u32, usize)> = input_msg
-                        .input_data
-                        .chunks
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, chunk)| {
-                            let chunk_ts = base_ts.wrapping_sub(chunk.chunk_id);
-                            let is_new = prev_input_ts
-                                .is_none_or(|prev| (chunk_ts.wrapping_sub(prev) as i32) > 0);
-                            is_new.then_some((chunk_ts, idx))
-                        })
-                        .collect();
-                    new_chunks.sort_by(|a, b| (a.0.wrapping_sub(b.0) as i32).cmp(&0));
+                    // A retransmitted window has no fresh steps. It cannot
+                    // move the player again or repeat a user-data action.
                     let mut logged_echoes = echo_log_count;
                     let mut saw_bit_020 = false;
-                    let mut udt_newest_ts = None;
-                    for (chunk_ts, chunk_idx) in new_chunks {
-                        let chunk = &input_msg.input_data.chunks[chunk_idx];
+                    for &(_, chunk) in &window.chunks {
                         if let Some(udt_items) = &chunk.bit_010 {
                             for entry in udt_items {
                                 self.dispatch_client_udt_entry(
@@ -13784,10 +13716,9 @@ impl Stage4Coordinator {
                                 }
                             }
                         }
-                        udt_newest_ts = Some(chunk_ts);
                     }
                     if let Some(sess_mut) = self.sessions.get_mut(&session) {
-                        if let Some(ts) = newest_ts.or(udt_newest_ts) {
+                        if let Some(ts) = newest_ts {
                             sess_mut.last_processed_input_ts = Some(ts);
                         }
                         if saw_bit_020 && player_alive && sess_client_state >= 9 && sess_on_connect_sent {
@@ -14043,6 +13974,9 @@ impl Stage4Coordinator {
                     );
                 }
                 ReplicationMessage::SyncJuncture(sj) => {
+                    if sj.validate_params().is_err() {
+                        continue;
+                    }
                     let player_alive = self
                         .sessions
                         .get(&session)
@@ -14055,37 +13989,8 @@ impl Stage4Coordinator {
                     {
                         sess_mut.client_sim_ready = true;
                     }
-                    if sj.juncture_id == SJ_INVENTORY {
-                        let Some(sess) = self.sessions.get(&session) else {
-                            continue;
-                        };
-                        let sender_uid = sess.uid.clone();
-                        let player_pos = sess.spawn_pos;
-                        let parsed_oid = {
-                            let mut rd = ParamsReader::new(&sj.params);
-                            let _ = rd.read_int();
-                            rd.read_network_id().ok().filter(|&id| id != 0)
-                        };
-                        let target_obj = parsed_oid
-                            .or_else(|| self.session_hands_item.get(&session).copied())
-                            .or_else(|| self.sample_loot.map(|(n, _, _)| n.raw()))
-                            .unwrap_or(1);
-                        let resolved_cls = self.resolve_item_classname_for_oid(target_obj);
-                        let _ = self.apply_inventory_command_and_sync(
-                            server,
-                            Some(session),
-                            &sender_uid,
-                            player_pos,
-                            target_obj,
-                            InventoryCommandAction::Drop {
-                                slot: ItemSlot::Bandage,
-                                classname: resolved_cls,
-                            },
-                            None,
-                            sj.params,
-                            journal,
-                        );
-                    }
+                    // An inventory echo acknowledges a command. Actual moves
+                    // must pass through the validated inventory handler.
                 }
                 ReplicationMessage::VoiceOn(vo) => {
                     if !self.von_relay.config().disable_von
@@ -14103,8 +14008,7 @@ impl Stage4Coordinator {
                         self.von_tx_seq = self.von_tx_seq.wrapping_add(1).max(1);
                         let now_us = self.elapsed_us();
                         if matches!(
-                            self.von_relay
-                                .route_frame(&frame, now_us, &mut self.von_recipients_buf),
+                            self.route_player_speech(session, &frame, now_us),
                             VonRouteOutcome::Relayed { .. }
                         ) && let Ok(pkt) = ReplicationMessage::VoiceOn(
                             dayz_world::replication_wire::VoiceOnMsg {
@@ -14134,14 +14038,9 @@ impl Stage4Coordinator {
                         sess.von_muted = vm.mute;
                     }
                 }
-                ReplicationMessage::VonDpid(vd) => {
-                    if vd.dpid > 0
-                        && let Some(pos) = self.sessions.get(&session).map(|s| s.spawn_pos)
-                    {
-                        self.von_relay.register_peer(vd.dpid, pos);
-                        self.dpnid_to_session.entry(vd.dpid).or_insert(session);
-                    }
-                }
+                // 145 is reserved for a server diagnostic. The authenticated
+                // transport is the only source of peer identity.
+                ReplicationMessage::VonDpid(_) => {}
                 ReplicationMessage::BlockPlayersRequest(req) => {
                     if let Some(sess) = self.sessions.get_mut(&session) {
                         sess.blocked_ids.extend(req.player_ids);
@@ -14226,6 +14125,7 @@ impl Stage4Coordinator {
                                     classification: Some(reason),
                                     matched_header: Some(serde_json::json!({
                                         "rpc_type": rpc_type,
+                                        "name": dayz_world::replication_wire::erpc_name(rpc_type),
                                     })),
                                 },
                             );

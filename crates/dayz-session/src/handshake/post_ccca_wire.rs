@@ -820,7 +820,8 @@ fn read_presence_mask_u64(
     if bit_count > 64 {
         return Err(GameMessageDecodeError::InvalidFieldValue);
     }
-    let max_bytes = bit_count.div_ceil(7).max(1);
+    if bit_count == 0 { return Ok(0); }
+    let max_bytes = bit_count.div_ceil(7);
     let mut mask = 0u64;
     for i in 0..max_bytes {
         let &byte = bytes.get(*pos).ok_or(GameMessageDecodeError::Truncated)?;
@@ -2237,6 +2238,7 @@ fn skip_update_network_input_actions(
     for _ in 0..chunk_count {
         let _chunk_id = decode_uleb128(bytes, pos)?;
         let mask = decode_uleb128(bytes, pos)?;
+        if mask & !0x7fff != 0 { return Err(GameMessageDecodeError::InvalidFieldValue); }
         // Exact .423 wire order: 0x200 precedes 0x100.
         for bit in [0x001u32, 0x002, 0x004, 0x040, 0x080, 0x200, 0x100] {
             if (mask & bit) != 0 {
@@ -2414,8 +2416,14 @@ fn skip_stage5_replication_fields(
 ) -> Result<(), GameMessageDecodeError> {
     match eid {
         9 => skip_update_network_input_actions(bytes, pos)?,
-        21 | 32 => {
-            let _ = skip_uleb128_u64(bytes, pos)?;
+        13 | 95 | 120 => {}
+        21 | 32 | 151 => {
+            skip_uleb128_u64(bytes, pos)?;
+        }
+        150 => {
+            skip_uleb128_u64(bytes, pos)?;
+            skip_uleb128_u64(bytes, pos)?;
+            skip_fixed_bytes(bytes, pos, 4 + 12 + 4)?;
         }
         26 | 27 | 28 => skip_impact_effects_fields(eid, bytes, pos)?,
         29 => {
@@ -2579,8 +2587,8 @@ fn decode_single_client_stage4_ref<'a>(
                 true,
             ));
         }
-        9 | 21 | 26..=30 | 32 | 37..=39 | 49 | 53 | 54 | 57 | 58 | 61 | 70 | 100 | 101 | 110 | 111
-        | 113 | 122 | 139 | 144..=149 => {
+        9 | 13 | 21 | 26..=30 | 32 | 37..=39 | 49 | 53 | 54 | 57 | 58 | 61 | 70 | 95 | 100 | 101
+        | 110 | 111 | 113 | 120 | 122 | 139 | 144..=151 => {
             skip_stage5_replication_fields(eid, bytes, pos)?;
             return Ok((
                 Stage4ClientMessageRef::RawGame {
@@ -2631,48 +2639,102 @@ fn decode_single_client_stage4_ref<'a>(
     }
 }
 
-/// Zero-allocation visitor for single or `eid = 3` batched Stage 4/5 game messages.
+/// The server and client builds have different registry sizes. Unknown
+/// in-range records are only safe to preserve at an established boundary.
+pub const CLIENT_MESSAGE_COUNT: u32 = 155;
+pub const SERVER_MESSAGE_COUNT: u32 = 153;
+
+/// Decode the remaining control records to locate the next message in a
+/// mixed batch. Returning a slice never grants a client server-side authority.
+fn control_end(eid: u32, bytes: &[u8]) -> Result<Option<usize>, GameMessageDecodeError> {
+    let mut pos = 0;
+    match eid {
+        2 => { PlayerLoginMessage::decode_at(bytes, &mut pos)?; }
+        4 => { ServerStateMessage::decode_at(bytes, &mut pos)?; }
+        6 => { PlayerClientStateMessage::decode_at(bytes, &mut pos)?; }
+        7 => { AskForHiveUpdateMessage::decode_at(bytes, &mut pos)?; }
+        8 => { AskForHiveUpdateResponseMessage::decode_at(bytes, &mut pos)?; }
+        20 => { MissionHeaderMessage::decode_at(bytes, &mut pos)?; }
+        68 => { MissionParamsMessage::decode_at(bytes, &mut pos)?; }
+        85 => { ServerTimeMessage::decode_at(bytes, &mut pos)?; }
+        89 => { ServerHostnameMessage::decode_at(bytes, &mut pos)?; }
+        133 => { LogoutResponseMessage::decode_at(bytes, &mut pos)?; }
+        136 => { LoginTimeMessage::decode_at(bytes, &mut pos)?; }
+        137 => { LoginPreloadMessage::decode_at(bytes, &mut pos)?; }
+        138 => { LoginStatusMessage::decode_at(bytes, &mut pos)?; }
+        _ => return Ok(None),
+    }
+    Ok(Some(pos))
+}
+
+/// Allow the world codec to delimit additional replication types without
+/// making the transport crate depend on world simulation.
+pub fn visit_client_messages<'a>(
+    bytes: &'a [u8],
+    replication_length: impl Fn(u32, &[u8]) -> Result<Option<usize>, GameMessageDecodeError>,
+    mut on_msg: impl FnMut(Stage4ClientMessageRef<'a>),
+) -> Result<(), GameMessageDecodeError> {
+    let mut pos = 0;
+    let first = decode_uleb128(bytes, &mut pos)?;
+    let batched = first == 3;
+    let count = if batched {
+        decode_uleb128(bytes, &mut pos)? as usize
+    } else {
+        pos = 0;
+        1
+    };
+    if count > MAX_NETWORK_MESSAGE_BATCH_ITEMS {
+        return Err(GameMessageDecodeError::TooManyItems);
+    }
+    // Do not dispatch a valid prefix before discovering an invalid suffix.
+    // Single frames stay allocation-free.
+    let mut pending = Vec::new();
+    for idx in 0..count {
+        let start = pos;
+        let (mut msg, exact) = decode_single_client_stage4_ref(bytes, &mut pos)?;
+        if !exact && let Stage4ClientMessageRef::RawGame { eid, payload } = msg {
+            if eid == 3 || eid >= CLIENT_MESSAGE_COUNT {
+                return Err(GameMessageDecodeError::InvalidFieldValue);
+            }
+            let size = match control_end(eid, payload)? {
+                Some(n) => Some(n),
+                None => replication_length(eid, payload)?,
+            };
+            if let Some(n) = size {
+                if n == 0 || n > payload.len() {
+                    return Err(GameMessageDecodeError::Truncated);
+                }
+                pos = start + n;
+                msg = Stage4ClientMessageRef::RawGame { eid, payload: &payload[..n] };
+            } else if idx + 1 < count {
+                // No per-record lengths. Preserve the complete opaque batch
+                // and never scan arbitrary body bytes for a plausible ID.
+                on_msg(Stage4ClientMessageRef::RawGame { eid: 3, payload: bytes });
+                return Ok(());
+            }
+        }
+        if idx + 1 == count {
+            if pos != bytes.len() {
+                return Err(GameMessageDecodeError::TrailingBytes);
+            }
+            for item in pending { on_msg(item); }
+            on_msg(msg);
+            return Ok(());
+        }
+        pending.push(msg);
+    }
+    if pos != bytes.len() { return Err(GameMessageDecodeError::TrailingBytes); }
+    Ok(())
+}
+
 pub fn for_each_client_stage4_message<'a, F>(
     bytes: &'a [u8],
-    mut on_msg: F,
+    on_msg: F,
 ) -> Result<(), GameMessageDecodeError>
 where
     F: FnMut(Stage4ClientMessageRef<'a>),
 {
-    let mut peek = 0usize;
-    let first_eid = decode_uleb128(bytes, &mut peek)?;
-    if first_eid == 3 {
-        let count = decode_uleb128(bytes, &mut peek)? as usize;
-        if count > MAX_NETWORK_MESSAGE_BATCH_ITEMS {
-            return Err(GameMessageDecodeError::TooManyItems);
-        }
-        for idx in 0..count {
-            let (msg, exact) = decode_single_client_stage4_ref(bytes, &mut peek)?;
-            if !exact && idx == 0 && count > 1 {
-                on_msg(Stage4ClientMessageRef::RawGame {
-                    eid: 3,
-                    payload: bytes,
-                });
-                return Ok(());
-            }
-            on_msg(msg);
-            if !exact {
-                break;
-            }
-        }
-        if peek != bytes.len() {
-            return Err(GameMessageDecodeError::TrailingBytes);
-        }
-        Ok(())
-    } else {
-        let mut pos = 0usize;
-        let (msg, exact) = decode_single_client_stage4_ref(bytes, &mut pos)?;
-        if exact && pos != bytes.len() {
-            return Err(GameMessageDecodeError::TrailingBytes);
-        }
-        on_msg(msg);
-        Ok(())
-    }
+    visit_client_messages(bytes, |_, _| Ok(None), on_msg)
 }
 
 /// Zero-copy decode of Stage 4/5 client messages into a caller-reused scratch `Vec`.
@@ -2708,7 +2770,28 @@ pub struct PlayerLoginMessage<'a> {
     pub create_time: u32,
 }
 
-impl PlayerLoginMessage<'_> {
+impl<'a> PlayerLoginMessage<'a> {
+    pub fn decode_at(bytes: &'a [u8], pos: &mut usize) -> Result<Self, GameMessageDecodeError> {
+        let actual = decode_uleb128(bytes, pos)?;
+        if actual != 2 {
+            return Err(GameMessageDecodeError::UnexpectedMessageId { expected: 2, actual });
+        }
+        Ok(Self {
+            player: decode_i32_le(bytes, pos)?,
+            name: decode_rstring(bytes, pos)?,
+            shard_id: decode_rstring(bytes, pos)?,
+            server: decode_bool(bytes, pos)?,
+            von_disabled: decode_bool(bytes, pos)?,
+            von_codec_quality: decode_i32_le(bytes, pos)?,
+            battl_eye: decode_bool(bytes, pos)?,
+            steam_server_id: decode_u64_le(bytes, pos)?,
+            steam_secure: decode_bool(bytes, pos)?,
+            sig_ver_required: decode_uleb128(bytes, pos)?,
+            create_time: decode_u32_le(bytes, pos)?,
+        })
+    }
+
+
     /// Encodes `enum = 2` (`PlayerLogin`) matching `.423` (`0x14088EFE0`, `0x1408A3050`, `opt = 0`).
     pub fn encode(&self) -> Result<Vec<u8>, GameMessageEncodeError> {
         let mut out = Vec::with_capacity(28 + self.name.len() + self.shard_id.len());
@@ -2747,7 +2830,19 @@ pub struct ServerHostnameMessage<'a> {
     pub flags: u32,
 }
 
-impl ServerHostnameMessage<'_> {
+impl<'a> ServerHostnameMessage<'a> {
+    pub fn decode_at(bytes: &'a [u8], pos: &mut usize) -> Result<Self, GameMessageDecodeError> {
+        let actual = decode_uleb128(bytes, pos)?;
+        if actual != 89 {
+            return Err(GameMessageDecodeError::UnexpectedMessageId { expected: 89, actual });
+        }
+        Ok(Self {
+            hostname: decode_rstring(bytes, pos)?,
+            flags: decode_uleb128(bytes, pos)?,
+        })
+    }
+
+
     /// Encodes `enum = 0x59` (`89`) matching `.423` (`0x14088FA30`, `0x1408A3A30`, `opt = 0`).
     pub fn encode(&self) -> Result<Vec<u8>, GameMessageEncodeError> {
         let mut out = Vec::with_capacity(4 + self.hostname.len());
@@ -3525,6 +3620,41 @@ mod tests {
         out.extend_from_slice(&(ticket.len() as u32).to_le_bytes());
         out.extend_from_slice(ticket);
         out
+    }
+
+    #[test]
+    fn attachments_and_empty_messages_preserve_next_frame() {
+        let mut bytes = vec![3, 6, 13, 95, 120, 150, 1, 128, 1, 42];
+        bytes.extend([0; 20]);
+        bytes.extend([151, 1, 128, 1, 131, 1]);
+        let events = decode_client_stage4_payload(&bytes).unwrap();
+        assert_eq!(events.len(), 6);
+        assert!(matches!(events[5], Stage4ClientMessage::RequestRespawn(_)));
+        assert!(decode_client_stage4_payload(&bytes[..29]).is_err());
+    }
+
+    #[test]
+    fn mixed_batches_validate_boundaries_before_dispatch() {
+        let mut events = Vec::new();
+        let mut visit = |bytes: &[u8]| {
+            visit_client_messages(
+                bytes,
+                |eid, _| Ok((eid == 152).then_some(4)),
+                |msg| events.push(msg.to_owned()),
+            )
+        };
+        // A truncated control suffix must not partially advance client state.
+        assert!(visit(&[3, 2, 5, 9, 4, 128]).is_err());
+        assert!(visit(&[3, 2, 5, 9, 3, 0]).is_err());
+        assert!(visit(&[155, 1]).is_err());
+        visit(&[3, 4, 5, 9, 152, 1, 0, 42, 7, 0, 0, 0, 0, 131, 1]).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[1], Stage4ClientMessage::RawGame {eid: 152, payload: vec![152, 1, 0, 42]});
+        assert!(matches!(events[3], Stage4ClientMessage::RequestRespawn(_)));
+
+        let opaque = [3, 3, 5, 9, 33, 1, 131, 1];
+        assert_eq!(decode_client_stage4_payload(&opaque).unwrap(),
+            [Stage4ClientMessage::RawGame {eid: 3, payload: opaque.to_vec()}]);
     }
 
     #[test]

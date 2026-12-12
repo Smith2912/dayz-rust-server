@@ -74,7 +74,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 |---:|---|---|---|
 | 1 | Transport, Framing, Crypto & Session Handshake | 🟡 Retail checks pending | IPv4 and IPv6, Extended-ACK, and login queue updates tested over UDP. [Verification guide](docs/TRANSPORT.md) |
 | 2 | Auth, PBO Signatures, Query & Anti-Cheat | 🟡 External verification pending | LAN and direct connect supported. [Steam public listing and BattlEye adapter setup](docs/AUTH_AND_DISCOVERY.md) |
-| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
+| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Retail checks pending | Complete ID tables, movement batches and UDP voice tests. [Wire coverage and remaining checks](docs/WIRE_PROTOCOL.md) |
 | 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
 | 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
@@ -108,13 +108,13 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 ### 3. Wire Protocol, Replication & Spatial Bubble
 - ✅ **DONE** — `.423` wire primitives (ULEB128, zigzag `i32`, 7-bit presence masks, quantized vectors/matrices/quats, `RString`, `ParamsWriter`/`QStreamWriter`)
-- ✅ **DONE** — Core `NetworkMessageType` catalog (`~61+` typed variants) aligned to retail `1.30.164446`, including `Create*`/`Update*`, `SyncJuncture(30)`, `ScriptRPC(101)`, `Weather*`, `UpdateBuilding(99)`, `CreateDayZCreature(55)`, and `UpdateDayZCreatureIncremental(57)`
-- ✅ **DONE** — Retail `1.30.164446` NetSync `[Bools | Ints | Floats]` alignment across `ZombieBase` and item/vehicle/building encoders
-- ✅ **DONE** — Spatial `NetworkBubble` actor prioritization and `controlled_object` exclusion
-- ✅ **DONE** — `UpdateNetworkInputActions(9)` 25-byte `DayZPlayerMove` `latest_move` decoding and `ActionConstructor` 338-action table alignment
-- ⏳ **TODO** — Remaining `~80+` rarer `NetworkMessageType` IDs (out of `155` CLI / `153` SRV) and `~100+` unimplemented `ERPCs` IDs
-- ⏳ **TODO** — Full `HumanInputController` multi-move delta batches and `TransportMove` wire parity
-- 🟡 **PARTIAL / PLAYTEST** — Live multi-client VoN / radio / megaphone audio playtest verification (wire framing and spatial relay are implemented and unit-tested)
+- ✅ **DONE** — `1.30.164446` registration metadata for all 155 client and 153 server IDs, including stream routing and field counts. Typed attachment and helicopter codecs handle the shifted IDs in single messages and batches.
+- ✅ **DONE** — Catalogs for `ERPCs` (−4 through 112), `SJ_*` (0 through 26) and `INPUT_UDT_*` (1 through 17), plus the 338-action table
+- ✅ **DONE** — Retail NetSync `[Bools | Ints | Floats]` alignment across `ZombieBase` and item, vehicle and building encoders
+- ✅ **DONE** — Spatial bubble actor priority, controlled-object exclusion, immediate refresh on radius or control changes and cancellation of deferred creates
+- ✅ **DONE** — `UpdateNetworkInputActions(9)` supports 1–64 timestamped on-foot moves and a bit-packed transport snapshot with optional rotation and network ID prefix. Repeated input ticks are processed once.
+- ✅ **DONE** — UDP loopback tests for proximity, tuned radio and raised megaphone delivery, plus relay tests for quota and listener filtering
+- 🟡 **PARTIAL / PLAYTEST** — Unverified field layouts, RPC behaviors, controller deltas and older transport history remain open. Retail audio playback and device tuning need a [multi-client playtest](docs/WIRE_PROTOCOL.md#retail-checks).
 
 ### 4. World, Terrain, Static Buildings/Doors & NavMesh
 - ✅ **DONE** — Retail WRP32 terrain heightfield bilinear interpolation (`dayz-world`)

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use dayz_world::replication_wire::UpdateNetworkInputActionsMsg;
 use dayz_config::{
     beta_config::DedicatedServerConfig,
     spawnable_types::SpawnableTypesConfig,
@@ -31,9 +33,9 @@ use dayz_world::{
     replication_wire::{
         CreateDayZCreatureMsg, DAMAGE_VALUE_TYPE_BLOOD, DAMAGE_VALUE_TYPE_HEALTH,
         MSG_CREATE_VEHICLE, NetworkInputChunk, RELIABLE_COALESCE_MTU_BYTES, ReplicationMessage,
-        SJ_STAMINA, SJ_STAMINA_MISC, ScriptRpcMsg, SyncJunctureMsg, UpdateNetworkInputActionsMsg,
+        SJ_STAMINA, SJ_STAMINA_MISC, ScriptRpcMsg, SyncJunctureMsg,
         UpdatePersonMsg, UpdateVehicleMsg, WeatherInitMsg, WeatherPropertyInitMsg, WeatherStormMsg,
-        WeatherUpdateMsg, coalesce_framed_packets_into_mtu_batches, decode_latest_move_pos,
+        WeatherUpdateMsg, coalesce_framed_packets_into_mtu_batches,
         decode_message_packet,
     },
     wire_codec::{
@@ -90,6 +92,7 @@ pub(super) struct ActivePlayerSession {
     pub on_connect_sent: bool,
     pub voice_level: i32,
     pub von_muted: bool,
+    pub raised_megaphone: Option<u64>,
     pub last_input_ms: u64,
     pub spawn_protected_until_ms: u64,
     pub blocked_ids: HashSet<String>,
@@ -434,41 +437,30 @@ pub(super) fn input_actions_to_frame(msg: &UpdateNetworkInputActionsMsg) -> Play
     frame
 }
 
-/// Extracts chronological `(chunk_ts, dt_secs, PlayerInputFrame)` steps from a `.423`
-/// `UpdateNetworkInputActions(9)` sliding window, filtering out chunks at or before
-/// `prev_processed_ts` and falling back to `decode_latest_move_pos(&msg.latest_move)`
-/// on the newest chunk when `chunk.bit_400` is absent.
-#[allow(dead_code)]
-pub(super) fn input_actions_to_steps(
+#[cfg(test)]
+fn input_actions_to_steps(
     msg: &UpdateNetworkInputActionsMsg,
     prev_processed_ts: Option<u32>,
 ) -> Vec<(u32, f32, PlayerInputFrame)> {
-    let mut ordered: Vec<(u32, PlayerInputFrame)> = msg
-        .input_data
-        .chunks
-        .iter()
-        .filter_map(|chunk| {
-            let chunk_ts = msg
-                .input_data
-                .frame_or_timestamp
-                .wrapping_sub(chunk.chunk_id);
-            if let Some(prev) = prev_processed_ts
-                && (chunk_ts.wrapping_sub(prev) as i32) <= 0
-            {
-                return None;
-            }
-            let mut frame = PlayerInputFrame::idle(chunk_ts);
-            populate_frame_from_chunk(chunk, &mut frame);
-            Some((chunk_ts, frame))
-        })
-        .collect();
+    let window = super::input_window::InputWindow::new(msg, prev_processed_ts, None);
+    input_window_steps(&window, prev_processed_ts)
+}
 
-    ordered.sort_by(|(a, _), (b, _)| (a.wrapping_sub(*b) as i32).cmp(&0));
-    ordered.dedup_by_key(|(ts, _)| *ts);
-
+pub(super) fn input_window_steps(
+    window: &super::input_window::InputWindow<'_>,
+    prev_processed_ts: Option<u32>,
+) -> Vec<(u32, f32, PlayerInputFrame)> {
     let mut prev_ts = prev_processed_ts;
-    let mut steps: Vec<(u32, f32, PlayerInputFrame)> = Vec::with_capacity(ordered.len());
-    for (chunk_ts, frame) in ordered {
+    let mut steps: Vec<(u32, f32, PlayerInputFrame)> = Vec::with_capacity(window.chunks.len());
+    for &(chunk_ts, chunk) in &window.chunks {
+        let mut frame = PlayerInputFrame::idle(chunk_ts);
+        populate_frame_from_chunk(chunk, &mut frame);
+        if frame.latest_move_pos.is_none()
+            && let Some((pos, _)) = window.pose(chunk_ts)
+            && is_valid_chernarus_pos(pos)
+        {
+            frame.latest_move_pos = Some(Vec3::new(pos[0], pos[1], pos[2]));
+        }
         let dt_secs = prev_ts.map_or(1.0 / 30.0, |p| {
             let delta = (chunk_ts.wrapping_sub(p) as i32).max(1) as f32;
             if delta <= 10.0 {
@@ -479,15 +471,6 @@ pub(super) fn input_actions_to_steps(
         });
         prev_ts = Some(chunk_ts);
         steps.push((chunk_ts, dt_secs, frame));
-    }
-
-    if let Some((_, _, newest_frame)) = steps.last_mut()
-        && newest_frame.latest_move_pos.is_none()
-        && !msg.latest_move.is_empty()
-        && let Ok(Some(pos)) = decode_latest_move_pos(&msg.latest_move)
-        && is_valid_chernarus_pos(pos)
-    {
-        newest_frame.latest_move_pos = Some(Vec3::new(pos[0], pos[1], pos[2]));
     }
 
     steps
