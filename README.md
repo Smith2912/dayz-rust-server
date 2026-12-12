@@ -80,7 +80,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Combat validation and inventory fixes need live client playtesting. Trap triggers remain unverified. |
 | 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
-| 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
+| 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Server rules and partial retail coverage | Installed recipe lookup, material costs, fire and plot persistence. [Verification checklist](docs/CRAFTING_PLAYTEST.md) |
 | 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
 | 11 | Persistence, Modding & Enforce Scripting | ✅ Done (Automated E2E) | Full sandboxed Enforce VM (preprocessor/OOP/generics/`init.c`), PBO script loader, `@CF`/`@VPPAdminTools` RPCs & `sigVer=2` E2E, plus vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity + `import-vanilla`/`export-vanilla` CLI; optional live retail `DayZ_x64.exe` loopback smoke-test runs on Windows via `scripts/run-stage12-modded-loopback.ps1` |
 | 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,053` tests ready; multi-map, Linux port & multi-hour soak open |
@@ -159,10 +159,11 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ⏳ **TODO** — Wildlife `.agr` `updateState` locomotion encoders (`Wolf`, `Bear`, `Deer`, `Boar`, `Hare`, `Hen`) + live hunting, skinning, and corpse looting
 
 ### 9. Crafting, Fireplaces/Cooking, Base Building & Horticulture
-- ✅ **DONE** — Server state machines for crafting recipes, burning fireplaces/cooking slots, base building (fences/watchtowers/gates/combination locks), tents, and horticulture config
-- ✅ **DONE** — NetSync byte-order alignment for fireplace/fence/base-building encoders
-- 🟡 **PARTIAL / PLAYTEST** — Full vanilla crafting recipe catalog (expanding beyond the current recipe subset and removing fallback defaults) + live client playtest
-- 🟡 **PARTIAL / PLAYTEST** — Live playtest of fireplace ignition, fuel/smoke/heat radius, cooking `FoodStage` sync, base construction/dismantling material consumption, combination lock raiding, tent placement/packing, and horticulture growth ticks
+- ✅ **DONE** — Validate ingredients, quantity, condition and reach. Reject unknown recipe IDs and reserve outputs before consuming inputs.
+- ✅ **DONE** — Track fire energy, weather, heat and drying, roasting and cookware. Save food stages on tracked ground items and in player inventories. Replay fireplace and structure NetSync on entry.
+- ✅ **DONE** — Deploy kits, charge attached materials, check part dependencies, credit salvage and save gate, lock and tent state. Grow nine-slot plots with water, rain, fertilizer and treatment across restarts.
+- 🟡 **PARTIAL** — Resolve installed recipe IDs and execute built-in and supported literal recipes. Custom script effects, remaining recipes, indoor fireplaces, watchtower parts and client food-stage and plant updates remain open.
+- 🟡 **RETAIL PLAYTEST** — Verify recipe coverage, fire and smoke effects, construction costs, lock interactions, tent packing and harvest with two clients. See the [crafting and camp checklist](docs/CRAFTING_PLAYTEST.md).
 
 ### 10. Vehicles (Cars, Trucks, Motorbikes & Boats)
 - ✅ **DONE** — Vehicle state machines (`CreateCar(62)`, `UpdateCar(63)`, `CreateBoat(64)`, `UpdatePositionTransportIncremental(61)`), parts/fluids/seating/cargo, and `cfgspawnabletypes` part attachment

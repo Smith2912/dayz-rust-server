@@ -1,3 +1,4 @@
+mod camp;
 mod field;
 mod mobility;
 use super::{
@@ -8,7 +9,7 @@ use super::{
         parse_action_end_request_command_id, parse_gesture_params, parse_inventory_udt,
         parse_melee_target_params,
     },
-    field_rules::{is_gas_mask, protected_from_gas},
+    field_rules::{is_gas_mask, protected_from_gas, refresh_cooking_slots, root_entity_in},
     journal::{
         EVENT_LIMIT, Event, Journal, client_disconnect_event, manager_failure_event,
         matched_control_event, record, segmented_data_event,
@@ -91,8 +92,8 @@ use dayz_enforce::{
     BaseStructureKind, BaseStructureState, BloodType, CombinationLockState, CraftIngredientInput,
     DiseaseKind, FireplaceFireState, FireplaceState, FoodStageType, SymptomEventKind,
     decode_world_base_structure_payload, decode_world_fireplace_payload, decode_world_weapon_payload,
-    encode_world_base_structure_payload, encode_world_fireplace_payload,
-    encode_world_weapon_payload, execute_crafting, lookup_recipe_by_id,
+    encode_world_fireplace_payload,
+    encode_world_weapon_payload,
     vehicles::{
         VehicleDriverInput, VehicleKind, VehicleRuntimeState, decode_vehicle_payload,
         encode_vehicle_payload,
@@ -648,6 +649,7 @@ pub(super) struct Stage4Coordinator {
     field: field::FieldState,
     pub item_health: HashMap<NetId, f32>,
     pub active_energy_items: HashMap<NetId, ActiveEnergyItemState>,
+    recipes: dayz_enforce::crafting::RecipeCatalog,
     pub fireplaces: HashMap<NetId, FireplaceState>,
     pub base_structures: HashMap<NetId, BaseStructureState>,
     pub vehicles: HashMap<NetId, VehicleRuntimeState>,
@@ -968,6 +970,7 @@ impl Stage4Coordinator {
             field: Default::default(),
             item_health: HashMap::new(),
             active_energy_items: HashMap::new(),
+            recipes: Default::default(),
             fireplaces: HashMap::new(),
             base_structures: HashMap::new(),
             vehicles: HashMap::new(),
@@ -1219,6 +1222,21 @@ impl Stage4Coordinator {
         coord.max_ping_ms = cfg.max_ping();
         coord.message_scheduler = build_scheduler_from_config(cfg);
         coord.players_db = Some(players_db);
+        if let Some(path) = server_root
+            .map(|root| root.join("dta/scripts.pbo"))
+            .filter(|p| p.is_file())
+        {
+            if let Some(catalog) = dayz_enforce::crafting::RecipeCatalog::load(&path) {
+                eprintln!(
+                    "Crafting has rules for {} of {} installed registrations",
+                    catalog.supported(), catalog.registrations()
+                );
+                coord.recipes = catalog;
+            } else {
+                eprintln!("Cannot read recipe registrations, disabling world crafting");
+                coord.recipes = dayz_enforce::crafting::RecipeCatalog::disabled();
+            }
+        }
         coord.world_store = world_store;
         coord.weather_config = cfg.weather_config().clone();
         coord.environment = environment_from_dedicated_config(cfg);
@@ -3181,6 +3199,7 @@ impl Stage4Coordinator {
         self.recent_firearm_shots.remove(&session);
         self.session_creature_lod.retain(|&(s, _), _| s != session);
         self.session_creature_synced.retain(|&(s, _)| s != session);
+        self.stop_cooking(session);
         let Some(sess) = self.sessions.remove(&session) else {
             return;
         };
@@ -3241,6 +3260,7 @@ impl Stage4Coordinator {
     }
 
     pub(super) fn flush_persistence_on_shutdown(&mut self) {
+        self.checkpoint_camp();
         self.save_active_players_to_db();
         let veh_ids: Vec<NetId> = self.vehicles.keys().copied().collect();
         for net_id in veh_ids {
@@ -3261,6 +3281,7 @@ impl Stage4Coordinator {
     }
 
     pub(super) fn shutdown_persistence(&mut self) {
+        self.checkpoint_camp();
         self.save_active_players_to_db();
         if let Some(db) = self.players_db.take() {
             db.shutdown_and_flush();
@@ -3352,6 +3373,14 @@ impl Stage4Coordinator {
                 }
             }
             batch.reliable_packets.extend(remote_flag_packets);
+            // Replay the current state after CreateEntityAI for late observers.
+            for id in &batch.entered {
+                if let Some(pkt) = self.fireplaces.get(id).and_then(Self::fireplace_packet)
+                    .or_else(|| self.base_structures.get(id).and_then(Self::base_structure_packet))
+                {
+                    batch.reliable_packets.push(pkt);
+                }
+            }
             Self::send_coalesced_stream(
                 &mut self.batches_coalesced,
                 server,
@@ -3484,6 +3513,8 @@ impl Stage4Coordinator {
             self.magazine_ammo.remove(&net_id);
             self.weapon_states.remove(&net_id);
             self.field.remove(oid);
+            self.fireplaces.remove(&net_id);
+            self.base_structures.remove(&net_id);
             self.throws.remove(&net_id);
             self.session_hands_item
                 .retain(|_, &mut held_oid| held_oid != oid);
@@ -3512,6 +3543,23 @@ impl Stage4Coordinator {
         }
     }
 
+    fn fireplace_packet(fp: &FireplaceState) -> Option<Vec<u8>> {
+        let sync = encode_fireplace_script_sync(
+            fp.fire_state as i32,
+            fp.is_burning,
+            fp.has_ashes,
+            fp.is_oven,
+            fp.has_stone_circle,
+            fp.roof_above,
+            fp.no_ignite,
+        );
+        ReplicationMessage::UpdateEntityAiIncremental(
+            UpdateEntityAiIncrementalMsg::script_sync(fp.entity_oid, sync),
+        )
+        .encode_framed()
+        .ok()
+    }
+
     fn broadcast_fireplace_sync<
         I: DatagramIo,
         N: ControlNotifier,
@@ -3524,36 +3572,12 @@ impl Stage4Coordinator {
         fp: &FireplaceState,
         extra_session: Option<SessionId>,
     ) {
-        let sync = encode_fireplace_script_sync(
-            fp.fire_state as i32,
-            fp.is_burning,
-            fp.has_ashes,
-            fp.is_oven,
-            fp.has_stone_circle,
-            fp.roof_above,
-            fp.no_ignite,
-        );
-        if let Ok(pkt) = ReplicationMessage::UpdateEntityAiIncremental(
-            UpdateEntityAiIncrementalMsg::script_sync(fp.entity_oid, sync),
-        )
-        .encode_framed()
-        {
+        if let Some(pkt) = Self::fireplace_packet(fp) {
             self.broadcast_bubble_reliable_for_net_id(server, fp_net_id, extra_session, &pkt);
         }
     }
 
-    fn broadcast_base_structure_sync<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        struct_net_id: NetId,
-        st: &BaseStructureState,
-        extra_session: Option<SessionId>,
-    ) {
+    fn base_structure_packet(st: &BaseStructureState) -> Option<Vec<u8>> {
         let sync = if st.kind == BaseStructureKind::Fence {
             encode_fence_script_sync(
                 st.sync_parts_01,
@@ -3575,11 +3599,26 @@ impl Stage4Coordinator {
                 st.has_base,
             )
         };
-        if let Ok(pkt) = ReplicationMessage::UpdateEntityAiIncremental(
+        ReplicationMessage::UpdateEntityAiIncremental(
             UpdateEntityAiIncrementalMsg::script_sync(st.entity_oid, sync),
         )
         .encode_framed()
-        {
+        .ok()
+    }
+
+    fn broadcast_base_structure_sync<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        &self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        struct_net_id: NetId,
+        st: &BaseStructureState,
+        extra_session: Option<SessionId>,
+    ) {
+        if let Some(pkt) = Self::base_structure_packet(st) {
             self.broadcast_bubble_reliable_for_net_id(server, struct_net_id, extra_session, &pkt);
         }
     }
@@ -4690,6 +4729,9 @@ impl Stage4Coordinator {
                 .set_entity_health(item_net_id, level, ruined, now_ms);
         }
 
+        if !should_delete {
+            self.save_ground_condition(item_net_id, self.field.food_stages.get(&item_oid).copied());
+        }
         if should_delete {
             if self.session_hands_item.get(&session) == Some(&item_oid) {
                 self.session_hands_item.remove(&session);
@@ -4702,188 +4744,12 @@ impl Stage4Coordinator {
                 let _ = server.send_reliable_game_message(session, &sj_pkt);
             }
             self.despawn_and_broadcast_delete(server, item_net_id, Some(session));
-            if let Some(store) = self.world_store.as_mut()
-                && store.remove(item_oid).is_some()
-            {
-                self.world_store_dirty = true;
+            if self.ce_persisted_ids.contains_key(&item_net_id) {
+                self.forget_ce_item(item_net_id);
+            } else if let Some(store) = self.world_store.as_mut() {
+                self.world_store_dirty |= store.remove(item_oid).is_some();
             }
         }
-    }
-
-    fn execute_craft_completion<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &mut self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        sid: SessionId,
-        recipe_id: Option<i32>,
-        main_item_oid: Option<u64>,
-        target_oid: Option<u64>,
-        now_ms: u64,
-    ) {
-        let Some((pos, yaw)) = self.sessions.get(&sid).map(|s| (s.spawn_pos, s.spawn_yaw)) else {
-            return;
-        };
-        let to_input = |oid_opt: Option<u64>| -> Option<(u64, CraftIngredientInput)> {
-            let oid = oid_opt.filter(|&o| o != 0)?;
-            let obj = self.world_runtime.registry().get_by_object_id(oid)?;
-            let qty = self.world_runtime.item_quantity(obj.net_id).map(|q| q.quantity);
-            let hp = self.item_health.get(&obj.net_id).copied().unwrap_or(100.0);
-            Some((
-                oid,
-                CraftIngredientInput {
-                    classname: obj.shape.clone(),
-                    quantity: qty,
-                    health_hp: hp,
-                },
-            ))
-        };
-        let a_entry = to_input(main_item_oid);
-        let b_entry = to_input(target_oid);
-
-        // The actor may supply either order. Keep the donor on the bag through
-        // IV assembly and consume the whole filled bag, not one ml of blood.
-        let mut donor = None;
-        if let (Some((a, first)), Some((b, second))) = (&a_entry, &b_entry) {
-            if a == b || self.accessible(sid, *a).is_none() || self.accessible(sid, *b).is_none() {
-                return;
-            }
-            for (oid, input, other_oid, other) in [(*a, first, *b, second), (*b, second, *a, first)]
-            {
-                if input.classname.eq_ignore_ascii_case("PurificationTablets")
-                    && field::vessel(&other.classname)
-                {
-                    if input.quantity.unwrap_or(0.0) >= 1.0
-                        && self.field.contaminated.remove(&other_oid)
-                    {
-                        self.apply_item_wear_or_consume(server, sid, oid, 1.0, false, 0.0, now_ms);
-                        self.db_dirty = true;
-                    }
-                    return;
-                }
-                if other.classname.eq_ignore_ascii_case("StartKitIV")
-                    && input.classname.eq_ignore_ascii_case("BloodBagFull")
-                    && input.quantity == Some(500.0)
-                {
-                    donor = self.field.blood.get(&oid).copied();
-                }
-            }
-        }
-        let (out_cls, out_cnt, out_qty_override) = if let Some(outcome) = execute_crafting(
-            recipe_id,
-            a_entry.as_ref().map(|(_, i)| i),
-            b_entry.as_ref().map(|(_, i)| i),
-        ) {
-            if outcome.recipe_id == 78 && donor.is_none() {
-                return;
-            }
-            if outcome.recipe_id == 75 {
-                let has = |cls: &str| {
-                    [&a_entry, &b_entry]
-                        .into_iter()
-                        .flatten()
-                        .any(|(_, item)| item.classname.eq_ignore_ascii_case(cls))
-                };
-                if !has("SalineBag") || !has("StartKitIV") {
-                    return;
-                }
-            }
-            if let Some((a_oid, _)) = &a_entry {
-                self.apply_item_wear_or_consume(
-                    server,
-                    sid,
-                    *a_oid,
-                    outcome.consume_a_qty,
-                    outcome.consume_all_a || matches!(outcome.recipe_id, 75 | 78),
-                    outcome.damage_a_hp,
-                    now_ms,
-                );
-            }
-            if let Some((b_oid, _)) = &b_entry {
-                self.apply_item_wear_or_consume(
-                    server,
-                    sid,
-                    *b_oid,
-                    outcome.consume_b_qty,
-                    outcome.consume_all_b || matches!(outcome.recipe_id, 75 | 78),
-                    outcome.damage_b_hp,
-                    now_ms,
-                );
-            }
-            (outcome.output_classname, outcome.output_count.max(1), outcome.output_quantity)
-        } else if let Some(rec) = recipe_id.and_then(lookup_recipe_by_id)
-            && a_entry.is_none()
-            && b_entry.is_none()
-        {
-            (rec.output_classname.to_owned(), rec.output_count.max(1), rec.output_quantity)
-        } else {
-            return;
-        };
-
-        for idx in 0..out_cnt {
-            let offset = f32::from(idx) * 0.25;
-            let spawn_pos = [pos[0] + offset, pos[1], pos[2]];
-            let spec = NetworkObjectSpec {
-                kind: EntityKind::Item,
-                shape: out_cls.clone(),
-                position: spawn_pos,
-                orientation: yaw_to_mat3(yaw),
-                scale: 1.0,
-                parent_net_id: None,
-                local: false,
-                initial_flags: 0,
-            };
-            if let Ok(new_net_id) = self.world_runtime.spawn_world_object(spec, now_ms) {
-                if let Some(mut q_state) = default_item_quantity_for_classname(&out_cls) {
-                    if let Some(q_val) = out_qty_override {
-                        q_state.quantity = q_val.clamp(q_state.quantity_min, q_state.quantity_max);
-                    }
-                    self.world_runtime.register_item_quantity(new_net_id, q_state);
-                }
-                self.world_runtime.set_item_wetness(new_net_id, 0.0);
-                if let Some(obj) = self.world_runtime.registry().get(new_net_id) {
-                    if out_cls.eq_ignore_ascii_case("BloodBagIV")
-                        && let Some(bt) = donor
-                    {
-                        self.field.blood.insert(obj.object_id, bt);
-                    }
-                    if let Some(store) = self.world_store.as_mut() {
-                        self.ce_persisted_ids.insert(new_net_id, obj.object_id);
-                        let _ = store.upsert(PersistedWorldObject {
-                            object_id: obj.object_id,
-                            kind: WorldObjectKind::DynamicLoot,
-                            classname: out_cls.clone(),
-                            position: spawn_pos,
-                            yaw,
-                            health01: 1.0,
-                            state_flags: 0,
-                            payload: self
-                                .field
-                                .blood
-                                .get(&obj.object_id)
-                                .map_or_else(Vec::new, |bt| vec![b'I', b'V', 1, bt.as_u8()]),
-                        });
-                        self.world_store_dirty = true;
-                    }
-                    if out_cls.eq_ignore_ascii_case("Fireplace") {
-                        self.fireplaces
-                            .insert(new_net_id, FireplaceState::new(obj.object_id, spawn_pos));
-                    } else if BaseStructureKind::from_classname(&out_cls).is_some()
-                        && !out_cls.to_ascii_lowercase().ends_with("kit")
-                    {
-                        self.base_structures.insert(
-                            new_net_id,
-                            BaseStructureState::new(obj.object_id, &out_cls, spawn_pos, yaw),
-                        );
-                    }
-                }
-            }
-        }
-        self.force_replication_refresh = true;
-        self.db_dirty = true;
     }
 
     fn set_climbing_ladder(&mut self, session: SessionId, climbing: bool, anchor: Option<[f32; 3]>) {
@@ -4937,46 +4803,6 @@ impl Stage4Coordinator {
         }
         self.db_dirty = true;
         self.sync_session_vitals(server, session);
-    }
-
-    fn execute_place_fireplace<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &mut self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        session: SessionId,
-        main_item_oid: Option<u64>,
-        target_oid: Option<u64>,
-        now_ms: u64,
-    ) {
-        let Some((pos, yaw)) = self
-            .sessions
-            .get(&session)
-            .map(|s| (s.spawn_pos, s.spawn_yaw))
-        else {
-            return;
-        };
-        let Some((fp_net_id, _)) = self.resolve_or_spawn_fireplace_near(target_oid, pos, yaw, now_ms)
-        else {
-            return;
-        };
-        if let Some(item_oid) = main_item_oid
-            .filter(|&o| o != 0)
-            .or_else(|| self.session_hands_item.get(&session).copied())
-            && let Some(obj) = self.world_runtime.registry().get_by_object_id(item_oid)
-        {
-            let low = obj.shape.to_ascii_lowercase();
-            if low.contains("fireplace") || low.contains("rag") || low.contains("stick") {
-                self.apply_item_wear_or_consume(server, session, item_oid, 1.0, false, 0.0, now_ms);
-            }
-        }
-        if let Some(fp_snapshot) = self.fireplaces.get(&fp_net_id).cloned() {
-            self.broadcast_fireplace_sync(server, fp_net_id, &fp_snapshot, Some(session));
-        }
-        self.db_dirty = true;
     }
 
     fn execute_repair_item<
@@ -5120,133 +4946,6 @@ impl Stage4Coordinator {
         }
     }
 
-    fn resolve_or_spawn_fireplace_near(
-        &mut self,
-        target_oid: Option<u64>,
-        pos: [f32; 3],
-        yaw: f32,
-        now_ms: u64,
-    ) -> Option<(NetId, u64)> {
-        if let Some(oid) = target_oid.filter(|&o| o != 0)
-            && let Some((net_id, shape, obj_pos)) = self
-                .world_runtime
-                .registry()
-                .get_by_object_id(oid)
-                .map(|o| (o.net_id, o.shape.clone(), o.position))
-            && (self.fireplaces.contains_key(&net_id)
-                || shape.to_ascii_lowercase().contains("fireplace")
-                || shape.to_ascii_lowercase().contains("barrel"))
-        {
-            self.fireplaces
-                .entry(net_id)
-                .or_insert_with(|| FireplaceState::new(oid, obj_pos));
-            return Some((net_id, oid));
-        }
-
-        if let Some((&net_id, fp)) = self.fireplaces.iter().min_by(|(_, a), (_, b)| {
-            let da = (a.position[0] - pos[0]).powi(2) + (a.position[2] - pos[2]).powi(2);
-            let db = (b.position[0] - pos[0]).powi(2) + (b.position[2] - pos[2]).powi(2);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let dist_sq = (fp.position[0] - pos[0]).powi(2) + (fp.position[2] - pos[2]).powi(2);
-            if dist_sq <= 25.0 {
-                return Some((net_id, fp.entity_oid));
-            }
-        }
-
-        let spec = NetworkObjectSpec {
-            kind: EntityKind::Item,
-            shape: "Fireplace".to_owned(),
-            position: pos,
-            orientation: yaw_to_mat3(yaw),
-            scale: 1.0,
-            parent_net_id: None,
-            local: false,
-            initial_flags: 0,
-        };
-        let net_id = self.world_runtime.spawn_world_object(spec, now_ms).ok()?;
-        let oid = self.world_runtime.registry().get(net_id)?.object_id;
-        self.fireplaces.insert(net_id, FireplaceState::new(oid, pos));
-        self.force_replication_refresh = true;
-        Some((net_id, oid))
-    }
-
-    fn execute_fireplace_ignite<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &mut self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        session: SessionId,
-        main_item_oid: Option<u64>,
-        target_oid: Option<u64>,
-        now_ms: u64,
-    ) {
-        let Some((pos, yaw)) = self
-            .sessions
-            .get(&session)
-            .map(|s| (s.spawn_pos, s.spawn_yaw))
-        else {
-            return;
-        };
-        let igniter_oid = main_item_oid
-            .filter(|&o| o != 0)
-            .or_else(|| self.session_hands_item.get(&session).copied());
-        if let Some(ioid) = igniter_oid
-            && let Some(obj) = self.world_runtime.registry().get_by_object_id(ioid)
-        {
-            let low = obj.shape.to_ascii_lowercase();
-            if low.contains("match")
-                || low.contains("lighter")
-                || low.contains("drill")
-                || low.contains("flare")
-                || low.contains("blowtorch")
-            {
-                self.apply_item_wear_or_consume(server, session, ioid, 1.0, false, 10.0, now_ms);
-            }
-        }
-        let Some((fp_net_id, _)) = self.resolve_or_spawn_fireplace_near(target_oid, pos, yaw, now_ms)
-        else {
-            return;
-        };
-        let weather = self.environment.weather();
-        let fp_snapshot = {
-            let Some(fp) = self.fireplaces.get_mut(&fp_net_id) else {
-                return;
-            };
-            let wind_01 = (weather.wind_speed / 25.0).clamp(0.0, 1.0);
-            let _ = fp.try_ignite(true, wind_01, weather.rain);
-            fp.clone()
-        };
-        self.broadcast_fireplace_sync(server, fp_net_id, &fp_snapshot, Some(session));
-        if let Some(store) = self.world_store.as_mut() {
-            let _ = store.upsert(PersistedWorldObject {
-                object_id: fp_snapshot.entity_oid,
-                kind: WorldObjectKind::Fireplace,
-                classname: "Fireplace".to_owned(),
-                position: fp_snapshot.position,
-                yaw,
-                health01: 1.0,
-                state_flags: fp_snapshot.fire_state as u32,
-                payload: encode_world_fireplace_payload(
-                    fp_snapshot.is_burning,
-                    fp_snapshot.has_ashes,
-                    fp_snapshot.is_oven,
-                    fp_snapshot.has_stone_circle,
-                    fp_snapshot.roof_above,
-                    fp_snapshot.fire_state as i32,
-                    fp_snapshot.fuel_energy,
-                    fp_snapshot.kindling_energy,
-                    fp_snapshot.wetness01,
-                ),
-            });
-            self.world_store_dirty = true;
-        }
-        let _ = self.apply_player_consumable(server, session, ConsumableEffect::campfire());
-    }
-
     fn restore_persisted_gameplay_states(&mut self, persisted_to_live: &HashMap<u64, (NetId, u64)>) {
         let Some(snapshot) = self.world_store.as_ref().map(|s| s.snapshot_sorted()) else {
             return;
@@ -5307,6 +5006,10 @@ impl Stage4Coordinator {
                         fp.kindling_energy = kindling;
                         fp.wetness01 = wetness;
                     }
+                    self.ce_persisted_ids.insert(net_id, persisted.object_id);
+                    if fp.is_burning {
+                        self.field.deployed.insert(live_oid);
+                    }
                     self.fireplaces.insert(net_id, fp);
                 }
                 WorldObjectKind::BaseStructure => {
@@ -5327,16 +5030,26 @@ impl Stage4Coordinator {
                         bs.is_opened = is_opened;
                         bs.combo_lock = lock_opt.map(|(oid, digits, combo, locked)| {
                             let mut l = CombinationLockState::new(oid, digits, combo);
-                            l.is_locked = locked;
+                            if locked { l.lock(); }
                             l
                         });
                     }
-                    if bs.kind == BaseStructureKind::Tent && bs.has_base {
+                    self.ce_persisted_ids.insert(net_id, persisted.object_id);
+                    bs.restore_supplies(&persisted.payload);
+                    if bs.kind != BaseStructureKind::Tent || bs.has_base {
                         self.field.deployed.insert(live_oid);
                     }
                     self.base_structures.insert(net_id, bs);
                 }
                 WorldObjectKind::DynamicLoot => {
+                    if self.world_runtime.item_quantity(net_id).is_some_and(|q| q.has_food_stage)
+                        && let Some(stage) = FoodStageType::from_ground_flags(persisted.state_flags)
+                    {
+                        self.field.food_stages.insert(live_oid, stage);
+                    }
+                    if persisted.classname == "GardenPlot" {
+                        self.field.restore_plot(live_oid, &persisted.payload, self.elapsed_ms());
+                    }
                     if persisted.classname.eq_ignore_ascii_case("BloodBagIV")
                         && let [b'I', b'V', 1, donor] = persisted.payload.as_slice()
                         && let Some(donor) = BloodType::from_u8(*donor)
@@ -5834,276 +5547,6 @@ impl Stage4Coordinator {
             payload,
         });
         self.world_store_dirty = true;
-    }
-
-    fn execute_fireplace_extinguish<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &mut self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        session: SessionId,
-        target_oid: Option<u64>,
-    ) {
-        let fp_net_id_opt = target_oid
-            .filter(|&o| o != 0)
-            .and_then(|oid| self.world_runtime.registry().get_by_object_id(oid))
-            .map(|o| o.net_id)
-            .filter(|nid| self.fireplaces.contains_key(nid))
-            .or_else(|| {
-                let pos = self.sessions.get(&session)?.spawn_pos;
-                self.fireplaces
-                    .iter()
-                    .find(|(_, fp)| {
-                        (fp.position[0] - pos[0]).powi(2) + (fp.position[2] - pos[2]).powi(2)
-                            <= 25.0
-                    })
-                    .map(|(&nid, _)| nid)
-            });
-        let Some(fp_net_id) = fp_net_id_opt else {
-            return;
-        };
-        let fp_snapshot = {
-            let Some(fp) = self.fireplaces.get_mut(&fp_net_id) else {
-                return;
-            };
-            fp.extinguish(true);
-            fp.clone()
-        };
-        self.broadcast_fireplace_sync(server, fp_net_id, &fp_snapshot, Some(session));
-    }
-
-    fn execute_cook_on_stick(
-        &mut self,
-        session: SessionId,
-        main_item_oid: Option<u64>,
-        target_oid: Option<u64>,
-    ) {
-        let Some(pos) = self.sessions.get(&session).map(|s| s.spawn_pos) else {
-            return;
-        };
-        let fp_net_id_opt = target_oid
-            .filter(|&o| o != 0)
-            .and_then(|oid| self.world_runtime.registry().get_by_object_id(oid))
-            .map(|o| o.net_id)
-            .filter(|nid| self.fireplaces.contains_key(nid))
-            .or_else(|| {
-                self.fireplaces
-                    .iter()
-                    .find(|(_, fp)| {
-                        (fp.position[0] - pos[0]).powi(2) + (fp.position[2] - pos[2]).powi(2)
-                            <= 25.0
-                    })
-                    .map(|(&nid, _)| nid)
-            });
-        let Some(fp_net_id) = fp_net_id_opt else {
-            return;
-        };
-        let Some(item_oid) = main_item_oid else { return };
-        let Some((_, item_cls)) = self.accessible(session, item_oid) else {
-            return;
-        };
-        for (&nid, fp) in &mut self.fireplaces {
-            if nid != fp_net_id {
-                fp.cooking_slots.retain(|slot| slot.item_oid != item_oid);
-            }
-        }
-        if let Some(fp) = self.fireplaces.get_mut(&fp_net_id) {
-            fp.attach_food_on_stick(item_oid, &item_cls);
-            if let Some(&stage) = self.field.food_stages.get(&item_oid)
-                && let Some(slot) = fp.cooking_slots.iter_mut().find(|s| s.item_oid == item_oid)
-            {
-                slot.stage = stage;
-            }
-        }
-    }
-
-    fn execute_build_or_dismantle<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &mut self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        session: SessionId,
-        is_dismantle: bool,
-        main_item_oid: Option<u64>,
-        target_oid: Option<u64>,
-        part_type: Option<&str>,
-        now_ms: u64,
-    ) {
-        let target_oid_val = target_oid.unwrap_or(0);
-        if target_oid_val == 0 {
-            return;
-        }
-        let actor_yaw = self
-            .sessions
-            .get(&session)
-            .map_or(0.0f32, |s| s.spawn_yaw);
-        let Some((struct_net_id, shape, pos, yaw)) = self
-            .world_runtime
-            .registry()
-            .get_by_object_id(target_oid_val)
-            .map(|o| (o.net_id, o.shape.clone(), o.position, actor_yaw))
-        else {
-            return;
-        };
-        let tool_or_item_oid = main_item_oid
-            .filter(|&o| o != 0)
-            .or_else(|| self.session_hands_item.get(&session).copied());
-        let combo_lock_req = if !is_dismantle
-            && let Some(item_oid) = tool_or_item_oid
-            && let Some(obj) = self.world_runtime.registry().get_by_object_id(item_oid)
-        {
-            let low = obj.shape.to_ascii_lowercase();
-            if low.contains("combinationlock") {
-                let digits = if low.contains('4') { 4 } else { 3 };
-                Some((item_oid, digits))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut consumed_lock_oid: Option<u64> = None;
-        let mut consumed_mat_oid: Option<u64> = None;
-        let st_snapshot = {
-            let st = self.base_structures.entry(struct_net_id).or_insert_with(|| {
-                BaseStructureState::new(target_oid_val, &shape, pos, yaw)
-            });
-            if let Some((lock_oid, digits)) = combo_lock_req
-                && st.kind == BaseStructureKind::Fence
-            {
-                st.attach_combo_lock(lock_oid, digits, 0);
-                consumed_lock_oid = Some(lock_oid);
-                (st.clone(), 0.0)
-            } else {
-                let tool_wear = if is_dismantle {
-                    match st.dismantle_part(part_type) {
-                        Ok(out) => Some(out.tool_wear),
-                        Err(_) => None,
-                    }
-                } else {
-                    Some(st.build_part(part_type).tool_wear)
-                };
-                let Some(wear) = tool_wear else {
-                    return;
-                };
-                if !is_dismantle
-                    && let Some(item_oid) = tool_or_item_oid
-                    && let Some(obj) = self.world_runtime.registry().get_by_object_id(item_oid)
-                {
-                    let low = obj.shape.to_ascii_lowercase();
-                    if low.contains("plank")
-                        || low.contains("woodenlog")
-                        || low.contains("metalplate")
-                        || low.contains("nail")
-                    {
-                        consumed_mat_oid = Some(item_oid);
-                    }
-                }
-                (st.clone(), wear)
-            }
-        };
-        if let Some(lock_oid) = consumed_lock_oid {
-            self.apply_item_wear_or_consume(server, session, lock_oid, 1.0, true, 0.0, now_ms);
-        } else if let Some(mat_oid) = consumed_mat_oid {
-            self.apply_item_wear_or_consume(server, session, mat_oid, 1.0, false, 0.0, now_ms);
-        } else if let Some(tool_oid) = main_item_oid.filter(|&o| o != 0) {
-            self.apply_item_wear_or_consume(server, session, tool_oid, 0.0, false, st_snapshot.1, now_ms);
-        }
-        self.broadcast_base_structure_sync(server, struct_net_id, &st_snapshot.0, Some(session));
-        if let Some(store) = self.world_store.as_mut() {
-            let lock_info = st_snapshot.0.combo_lock.as_ref().map(|l| {
-                (
-                    l.object_oid,
-                    l.digits_count,
-                    l.unlocked_combination,
-                    l.is_locked,
-                )
-            });
-            let _ = store.upsert(PersistedWorldObject {
-                object_id: target_oid_val,
-                kind: WorldObjectKind::BaseStructure,
-                classname: shape,
-                position: pos,
-                yaw,
-                health01: 1.0,
-                state_flags: st_snapshot.0.sync_parts_01 as u32,
-                payload: encode_world_base_structure_payload(
-                    st_snapshot.0.sync_parts_01,
-                    st_snapshot.0.sync_parts_02,
-                    st_snapshot.0.sync_parts_03,
-                    st_snapshot.0.gate_state,
-                    st_snapshot.0.has_base,
-                    st_snapshot.0.is_opened,
-                    lock_info,
-                ),
-            });
-            self.world_store_dirty = true;
-        }
-        self.db_dirty = true;
-    }
-
-    fn handle_combo_lock_action<
-        I: DatagramIo,
-        N: ControlNotifier,
-        A: MissAdmissionPolicy,
-        C: ProcessedServices,
-    >(
-        &mut self,
-        server: &mut ServerInputRuntime<I, N, A, C>,
-        session: SessionId,
-        target_oid: Option<u64>,
-        is_next_dial: bool,
-    ) {
-        let oid = target_oid.unwrap_or(0);
-        let match_net = if oid != 0 {
-            self.base_structures
-                .iter()
-                .find(|(_, s)| {
-                    s.entity_oid == oid
-                        || s.combo_lock.as_ref().is_some_and(|l| l.object_oid == oid)
-                })
-                .map(|(&nid, _)| nid)
-        } else {
-            let pos = self.sessions.get(&session).map(|s| s.spawn_pos);
-            pos.and_then(|p| {
-                self.base_structures
-                    .iter()
-                    .find(|(_, s)| {
-                        s.combo_lock.is_some()
-                            && (s.position[0] - p[0]).powi(2) + (s.position[2] - p[2]).powi(2)
-                                <= 25.0
-                    })
-                    .map(|(&nid, _)| nid)
-            })
-        };
-        let Some(net_id) = match_net else {
-            return;
-        };
-        let snapshot_opt = {
-            let Some(st) = self.base_structures.get_mut(&net_id) else {
-                return;
-            };
-            let Some(lock) = st.combo_lock.as_mut() else {
-                return;
-            };
-            if is_next_dial {
-                lock.next_dial();
-                None
-            } else if lock.dial_current_digit() {
-                Some(st.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(st) = snapshot_opt {
-            self.broadcast_base_structure_sync(server, net_id, &st, Some(session));
-        }
     }
 
     fn broadcast_bubble_reliable_for_net_id<
@@ -7930,29 +7373,29 @@ impl Stage4Coordinator {
             )
             .unwrap_or(14.0);
         let mut dirty_fp_syncs: Vec<(NetId, FireplaceState)> = Vec::new();
-        let mut burning_fire_positions: Vec<[f32; 3]> = Vec::new();
+        let mut burning_fires = Vec::new();
+        let mut changed_food = Vec::new();
         for (&fp_net_id, fp) in &mut self.fireplaces {
             // A cooking slot tracks heat exposure only while the item remains nearby.
             // Keep the stage on the item when it leaves the fire or changes hands.
-            let pos = fp.position;
-            fp.cooking_slots.retain(|slot| {
-                let Some(item) = self.world_runtime.registry().get_by_object_id(slot.item_oid) else {
-                    return false;
-                };
-                Self::root_entity_in(&self.world_runtime, item.net_id)
-                    .is_some_and(|(_, _, p)| {
-                        (0..3).map(|i| (p[i] - pos[i]).powi(2)).sum::<f32>() <= 25.0
-                    })
-            });
+            let Some(obj) = self.world_runtime.registry().get(fp_net_id) else { continue };
+            fp.position = obj.position;
+            if obj.parent_net_id.is_some() {
+                fp.cooking_slots.clear();
+                continue;
+            }
+            refresh_cooking_slots(&self.world_runtime, &self.field.food_stages, fp_net_id, fp);
             let out = fp.tick(dt_secs, rain_01, ambient_temp_c);
             for slot in &fp.cooking_slots {
-                self.field.food_stages.insert(slot.item_oid, slot.stage);
+                if self.field.food_stages.insert(slot.item_oid, slot.stage) != Some(slot.stage) {
+                    changed_food.push((slot.item_oid, slot.stage));
+                }
             }
             if out.state_changed || out.finished_cooking_items > 0 {
                 dirty_fp_syncs.push((fp_net_id, fp.clone()));
             }
             if fp.is_burning {
-                burning_fire_positions.push(fp.position);
+                burning_fires.push(&*fp);
             }
         }
 
@@ -8016,20 +7459,11 @@ impl Stage4Coordinator {
                 sess.activity = ActivityLevel::Idle;
                 sess.measured_h_speed = 0.0;
             }
-            let (near_fireplace, fp_drying_rate) = burning_fire_positions
-                .iter()
-                .fold((false, 0.0f32), |(near, max_dry), fp_pos| {
-                    let dx = sess.spawn_pos[0] - fp_pos[0];
-                    let dy = sess.spawn_pos[1] - fp_pos[1];
-                    let dz = sess.spawn_pos[2] - fp_pos[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if dist <= 5.0 {
-                        let atten = (1.0 - dist / 5.0).clamp(0.0, 1.0);
-                        (true, max_dry.max(0.035 * atten))
-                    } else {
-                        (near, max_dry)
-                    }
-                });
+            let fp_drying_rate = burning_fires.iter().map(|fp| {
+                let dist = (0..3).map(|i| (sess.spawn_pos[i] - fp.position[i]).powi(2)).sum::<f32>().sqrt();
+                fp.radial_warmth_and_drying(dist).1
+            }).fold(0.0f32, f32::max);
+            let near_fireplace = fp_drying_rate > 0.;
             let near_lit_flare = lit_flare_positions.iter().any(|fp| {
                 let dx = sess.spawn_pos[0] - fp[0];
                 let dy = sess.spawn_pos[1] - fp[1];
@@ -8290,7 +7724,16 @@ impl Stage4Coordinator {
         for sess_id in sync_sessions {
             self.sync_session_vitals(server, sess_id);
         }
+        for (oid, stage) in changed_food {
+            if let Some(obj) = self.world_runtime.registry().get_by_object_id(oid) {
+                self.save_ground_condition(obj.net_id, Some(stage));
+            }
+        }
         for (fp_net_id, fp_state) in dirty_fp_syncs {
+            if !fp_state.is_burning {
+                self.field.deployed.remove(&fp_state.entity_oid);
+            }
+            self.save_fire(fp_net_id);
             self.broadcast_fireplace_sync(server, fp_net_id, &fp_state, None);
         }
         for (item_net_id, item_state) in dirty_energy_syncs {
@@ -9638,6 +9081,7 @@ impl Stage4Coordinator {
                         self.session_stamina_sync_state.remove(&session);
                         self.session_hands_item.remove(&session);
                         self.recent_firearm_shots.remove(&session);
+                        self.field.roasting.remove(&session);
                         if let Some(old) = self.sessions.remove(&session) {
                             if let Some(p_oid) = old.world_object_id
                                 && let Some((veh_net_id, seat_idx)) =
@@ -9688,6 +9132,9 @@ impl Stage4Coordinator {
             let _ = self.enforce_mission.on_update((dt_ms as f32) / 1000.0);
         }
 
+        if self.world_store.is_some() && now_ms.saturating_sub(self.last_world_store_flush_ms) >= DB_FLUSH_CADENCE_MS {
+            self.checkpoint_camp();
+        }
         if let Some(store) = self.world_store.as_mut()
             && (self.world_store_dirty || store.is_dirty())
             && now_ms.saturating_sub(self.last_world_store_flush_ms) >= DB_FLUSH_CADENCE_MS
@@ -10408,6 +9855,7 @@ impl Stage4Coordinator {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.action_state = PlayerActionState::Idle;
                 }
+                if kind == ResolvedActionKind::CookOnStick { self.stop_cooking(sid); }
                 if kind == ResolvedActionKind::EnterLadder {
                     self.set_climbing_ladder(sid, false, None);
                 }
@@ -10503,10 +9951,14 @@ impl Stage4Coordinator {
                     self.execute_fireplace_ignite(server, sid, main_item_oid, target_oid, now_ms);
                 }
                 ResolvedActionKind::ExtinguishFireplace if finished_by_time => {
-                    self.execute_fireplace_extinguish(server, sid, target_oid);
+                    self.execute_fireplace_extinguish(server, sid, main_item_oid, target_oid, now_ms);
                 }
                 ResolvedActionKind::CookOnStick => {
-                    self.execute_cook_on_stick(sid, main_item_oid, target_oid);
+                    if finished_by_time {
+                        self.stop_cooking(sid);
+                    } else {
+                        self.execute_cook_on_stick(sid, main_item_oid, target_oid);
+                    }
                 }
                 ResolvedActionKind::Craft {
                     recipe_id: kind_recipe_id,
@@ -10514,6 +9966,7 @@ impl Stage4Coordinator {
                     self.execute_craft_completion(
                         server,
                         sid,
+                        action_id,
                         recipe_id.or(kind_recipe_id),
                         main_item_oid,
                         target_oid,
@@ -10524,6 +9977,7 @@ impl Stage4Coordinator {
                     self.execute_build_or_dismantle(
                         server,
                         sid,
+                        action_id,
                         is_dismantle,
                         main_item_oid,
                         target_oid,
@@ -10532,7 +9986,7 @@ impl Stage4Coordinator {
                     );
                 }
                 ResolvedActionKind::ComboLock { is_next_dial, .. } if finished_by_time => {
-                    self.handle_combo_lock_action(server, sid, target_oid, is_next_dial);
+                    self.handle_combo_lock_action(server, sid, action_id, main_item_oid, target_oid, is_next_dial);
                 }
                 ResolvedActionKind::ArmExplosive if finished_by_time => {
                     self.execute_arm_explosive(sid, main_item_oid, target_oid, now_ms);
@@ -11150,6 +10604,7 @@ impl Stage4Coordinator {
                 if !allowed {
                     return;
                 }
+                self.stop_cooking(session);
                 let (kind, is_active_continuous) = {
                     let Some(sess) = self.sessions.get_mut(&session) else {
                         return;
@@ -11160,12 +10615,18 @@ impl Stage4Coordinator {
                             active.kind,
                             ResolvedActionKind::Treatment
                                 | ResolvedActionKind::Field
+                                | ResolvedActionKind::Craft { .. }
+                                | ResolvedActionKind::BuildOrDismantle { .. }
+                                | ResolvedActionKind::ComboLock { .. }
+                                | ResolvedActionKind::IgniteFireplace
+                                | ResolvedActionKind::ExtinguishFireplace
+                                | ResolvedActionKind::CookOnStick
                                 | ResolvedActionKind::GiveBloodOrSaline
                                 | ResolvedActionKind::Splint
                                 | ResolvedActionKind::RepairItem
                                 | ResolvedActionKind::Restrain
                         ) {
-                            active.main_item_oid = effective_main_oid;
+                            active.main_item_oid = if payload.action_id == 155 { None } else { effective_main_oid };
                         }
                         let consumable_eff = match active.kind {
                             ResolvedActionKind::Consumable(eff)
@@ -11194,7 +10655,8 @@ impl Stage4Coordinator {
                             }
                         } else if matches!(
                             active.kind,
-                            ResolvedActionKind::DrinkWaterSource
+                            ResolvedActionKind::CookOnStick
+                                | ResolvedActionKind::DrinkWaterSource
                                 | ResolvedActionKind::WashHands
                                 | ResolvedActionKind::EatSnow
                         ) {
@@ -11217,6 +10679,7 @@ impl Stage4Coordinator {
                                 .registry()
                                 .get_by_object_id(target_oid)
                                 .map(|o| o.net_id)
+                            && self.accessible(session,target_oid).is_some()
                             && let Some(st) = self.base_structures.get_mut(&nid)
                         {
                             let snap = st.toggle_gate(want_open).ok().map(|_| st.clone());
@@ -11226,6 +10689,7 @@ impl Stage4Coordinator {
                         };
                         let handled_gate = if let Some((nid, snap)) = gate_toggle {
                             if let Some(st_snap) = snap {
+                                self.save_structure(nid);
                                 self.broadcast_base_structure_sync(
                                     server,
                                     nid,
@@ -11358,7 +10822,7 @@ impl Stage4Coordinator {
                             self.execute_place_fireplace(
                                 server,
                                 session,
-                                payload.main_item_oid,
+                                effective_main_oid,
                                 payload.target_oid,
                                 now_ms,
                             );
@@ -11428,14 +10892,14 @@ impl Stage4Coordinator {
                     }
                     ResolvedActionKind::ExtinguishFireplace => {
                         if !is_active_continuous {
-                            self.execute_fireplace_extinguish(server, session, payload.target_oid);
+                            self.execute_fireplace_extinguish(server, session, effective_main_oid, payload.target_oid, now_ms);
                         }
                         resolved_desc = "extinguish_fireplace";
                     }
                     ResolvedActionKind::CookOnStick => {
                         self.execute_cook_on_stick(
                             session,
-                            payload.main_item_oid,
+                            effective_main_oid,
                             payload.target_oid,
                         );
                         resolved_desc = "cook_on_stick";
@@ -11445,6 +10909,7 @@ impl Stage4Coordinator {
                             self.execute_craft_completion(
                                 server,
                                 session,
+                                payload.action_id,
                                 recipe_id.or(payload.recipe_id),
                                 payload.main_item_oid,
                                 payload.target_oid,
@@ -11458,8 +10923,9 @@ impl Stage4Coordinator {
                             self.execute_build_or_dismantle(
                                 server,
                                 session,
+                                payload.action_id,
                                 is_dismantle,
-                                payload.main_item_oid,
+                                effective_main_oid,
                                 payload.target_oid,
                                 payload.part_type.as_deref(),
                                 now_ms,
@@ -11472,6 +10938,8 @@ impl Stage4Coordinator {
                             self.handle_combo_lock_action(
                                 server,
                                 session,
+                                payload.action_id,
+                                effective_main_oid,
                                 payload.target_oid,
                                 is_next_dial,
                             );
@@ -11573,6 +11041,7 @@ impl Stage4Coordinator {
                 }
             }
             DecodedUdt::StandardActionInputEnd => {
+                self.stop_cooking(session);
                 if let Some(sess) = self.sessions.get_mut(&session) {
                     let ended = sess.action_state.end_or_interrupt();
                     if matches!(ended, Some(ResolvedActionKind::EnterLadder)) {
@@ -11585,6 +11054,7 @@ impl Stage4Coordinator {
                 resolved_desc = "action_input_ended";
             }
             DecodedUdt::StandardActionEndRequest => {
+                self.stop_cooking(session);
                 let cmd_id = parse_action_end_request_command_id(entry).unwrap_or(0);
                 let ended = if let Some(sess) = self.sessions.get_mut(&session) {
                     let e = sess.action_state.end_or_interrupt();
@@ -12557,7 +12027,7 @@ impl Stage4Coordinator {
                                 yaw: 0.0,
                                 health01: self.item_health.get(&nid).copied().unwrap_or(100.0)
                                     / 100.0,
-                                state_flags: 0,
+                                state_flags: self.field.food_stages.get(&live_oid).map_or(0, |s| s.ground_flags()),
                                 payload: encode_world_container_payload(
                                     self.world_runtime.item_wetness(nid),
                                     self.world_runtime.item_quantity(nid).map(|q| q.quantity),
@@ -12711,25 +12181,7 @@ impl Stage4Coordinator {
     }
 
     fn root_entity_of(&self, net_id: NetId) -> Option<(NetId, EntityKind, [f32; 3])> {
-        Self::root_entity_in(&self.world_runtime, net_id)
-    }
-
-    fn root_entity_in(
-        world: &WorldReplicationRuntime,
-        mut net_id: NetId,
-    ) -> Option<(NetId, EntityKind, [f32; 3])> {
-        for _ in 0..16 {
-            let obj = world.registry().get(net_id)?;
-            if !obj.is_active() {
-                return None;
-            }
-            if let Some(parent) = obj.parent_net_id {
-                net_id = parent;
-            } else {
-                return Some((obj.net_id, obj.kind, obj.position));
-            }
-        }
-        None
+        root_entity_in(&self.world_runtime, net_id)
     }
 
     fn is_living_conscious_player_net(&self, net_id: NetId) -> bool {
