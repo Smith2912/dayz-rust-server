@@ -17,6 +17,8 @@ $serverArgs = @(
 & .\dayz-server.exe @serverArgs --steam-public
 ```
 
+IPv6 remains available for LAN and direct connections. Steam shared-port listing and the v1 BattlEye adapter require an IPv4 bind.
+
 For the packaged watchdog, add `-SteamPublic` to its launch command. Keep the LAN playtest script private. Allow the configured game and query UDP ports through the host firewall and NAT with matching external ports. Allow Steamworks outbound connectivity. Keep administration and metrics endpoints on a trusted network.
 
 - The server loads `steam_api64.dll` from the selected server root. A required PBO/mod scan failure, empty catalog or missing trusted keys stops startup with signature verification enabled. Check the base and configured mod directories and their `keys` directories. A rejected PBO verdict prevents world entry.

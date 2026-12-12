@@ -121,7 +121,7 @@ pub enum PendingAdmission {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeInputRequest {
-    pub source: SocketAddrV4,
+    pub source: SocketAddr,
     pub admission: PendingAdmission,
 }
 
@@ -197,7 +197,7 @@ impl HandshakeOwner<OwnedPeerKey> {
                 poison.phase,
             )));
         }
-        let peer = HandshakePeer::from_ipv4(request.source);
+        let peer = HandshakePeer::from(request.source);
         let row = self
             .bindings
             .pending
@@ -205,7 +205,7 @@ impl HandshakeOwner<OwnedPeerKey> {
             .find(|row| row.peer.same_identity(peer))
             .copied();
         if let Some(row) = row {
-            if self.sessions.peer(row.id) != Some(SocketAddr::V4(request.source)) {
+            if self.sessions.peer(row.id) != Some(request.source) {
                 return Err(PendingDispatchError::BindingUnavailable);
             }
             let entry = self
@@ -257,7 +257,7 @@ impl HandshakeOwner<OwnedPeerKey> {
             // not a new peer. Never reserve over an existing owner.
             if self
                 .sessions
-                .session_for_peer(SocketAddr::V4(request.source))
+                .session_for_peer(request.source)
                 .is_some()
             {
                 return Err(PendingDispatchError::BindingUnavailable);
@@ -312,7 +312,7 @@ impl HandshakeOwner<OwnedPeerKey> {
     }
 
     /// Established receive first; only local status1 enters pending dispatch.
-    /// Source/input must describe the same fresh positive IPv4 receive. Original
+    /// Source/input must describe the same fresh positive UDP receive. Original
     /// input survives crypto writes to output. This operation has no I/O, service
     /// acceptance or complete native-wrapper side-effect implementation.
     pub fn process_input(
@@ -329,7 +329,7 @@ impl HandshakeOwner<OwnedPeerKey> {
 
     pub fn process_input_with_policy(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         policy: &mut dyn MissAdmissionPolicy,
         crypto: &mut WindowsHandshakeCrypto<'_>,
         input: &[u8],

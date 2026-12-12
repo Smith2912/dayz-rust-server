@@ -1,10 +1,10 @@
 use std::{
     ffi::OsString,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--steam-public] [--battleye-adapter=<absolute-dll-path>] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
+pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | import-vanilla <vanilla-storage-dir> <rust-storage-dir> | export-vanilla <rust-storage-dir> <vanilla-storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4|ipv6>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--steam-public] [--battleye-adapter=<absolute-dll-path>] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunCliArgs {
@@ -15,7 +15,7 @@ pub(super) struct RunCliArgs {
     pub rcon_port: Option<u16>,
     pub rcon_password: Option<String>,
     pub profiles: Option<PathBuf>,
-    pub bind_ip: Ipv4Addr,
+    pub bind_ip: IpAddr,
     pub steam_auth: bool,
     pub steam_public: bool,
     pub battleye_adapter: Option<PathBuf>,
@@ -47,7 +47,7 @@ impl Default for RunCliArgs {
             rcon_port: None,
             rcon_password: None,
             profiles: None,
-            bind_ip: Ipv4Addr::LOCALHOST,
+            bind_ip: Ipv4Addr::LOCALHOST.into(),
             steam_auth: false,
             steam_public: false,
             battleye_adapter: None,
@@ -78,6 +78,8 @@ pub(super) enum Mode {
     Observe(PathBuf, u64, PathBuf, Option<PathBuf>, bool),
     ExportJson(PathBuf, PathBuf),
     ImportJson(PathBuf, PathBuf),
+    ImportVanilla(PathBuf, PathBuf),
+    ExportVanilla(PathBuf, PathBuf),
     Run(RunCliArgs),
 }
 
@@ -123,6 +125,24 @@ pub(super) fn parse(args: &[OsString]) -> Result<Mode, String> {
                 return Err(USAGE.to_owned());
             }
             Ok(Mode::ImportJson(in_json.into(), storage_dir.into()))
+        }
+        [mode, vanilla_storage_dir, rust_storage_dir] if mode == "import-vanilla" => {
+            if vanilla_storage_dir.is_empty() || rust_storage_dir.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+            Ok(Mode::ImportVanilla(
+                vanilla_storage_dir.into(),
+                rust_storage_dir.into(),
+            ))
+        }
+        [mode, rust_storage_dir, vanilla_storage_dir] if mode == "export-vanilla" => {
+            if rust_storage_dir.is_empty() || vanilla_storage_dir.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+            Ok(Mode::ExportVanilla(
+                rust_storage_dir.into(),
+                vanilla_storage_dir.into(),
+            ))
         }
         [mode, rest @ ..] if mode == "run" => parse_run(rest).map(Mode::Run),
         _ => Err(USAGE.to_owned()),
@@ -195,8 +215,8 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
             parsed.profiles = Some(PathBuf::from(val));
         } else if let Some(val) = s.strip_prefix("--bind-ip=") {
             parsed.bind_ip = val
-                .parse::<Ipv4Addr>()
-                .map_err(|_| "invalid --bind-ip= IPv4 address".to_owned())?;
+                .parse::<IpAddr>()
+                .map_err(|_| "invalid --bind-ip= IPv4 or IPv6 address".to_owned())?;
         } else if s == "--steam-auth" {
             parsed.steam_auth = true;
         } else if s == "--steam-public" {
@@ -316,14 +336,14 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
     if parsed.config.is_none() && parsed.server_root.is_none() {
         return Err("run mode requires -config=<serverDZ.cfg> or <server-root>".to_owned());
     }
-    if parsed.steam_public
-        && (parsed.bind_ip.is_loopback()
-            || parsed.bind_ip.is_multicast()
-            || parsed.bind_ip.is_broadcast())
-    {
-        return Err("--steam-public requires a non-loopback unicast or wildcard bind".into());
-    }
     if parsed.steam_public || parsed.battleye_adapter.is_some() {
+        // Both the Steam shared socket API and the v1 adapter take IPv4 addresses.
+        let IpAddr::V4(ip) = parsed.bind_ip else {
+            return Err("public listing and BattlEye require an IPv4 bind".into());
+        };
+        if parsed.steam_public && (ip.is_loopback() || ip.is_multicast() || ip.is_broadcast()) {
+            return Err("--steam-public requires a non-loopback unicast or wildcard bind".into());
+        }
         if !parsed.steam_auth || parsed.synthetic_peers != 0 {
             return Err(
                 "public listing and BattlEye require --steam-auth and no synthetic peers".into(),
@@ -355,6 +375,7 @@ mod tests {
             "--synthetic-peers=1",
             "--verify-signatures=1",
             "--bind-ip=127.0.0.1",
+            "--bind-ip=::",
         ] {
             flags.push(bad);
             assert!(parse_flags(&flags).is_err());
@@ -367,6 +388,8 @@ mod tests {
             std::env::temp_dir().join("adapter.dll").display()
         );
         assert!(parse_flags(&[&adapter]).is_err());
+        assert!(parse_flags(&["--steam-auth", "--bind-ip=::1"]).is_ok());
+        assert!(parse_flags(&["--steam-auth", "--bind-ip=::1", &adapter]).is_err());
         assert!(
             parse_flags(&["--steam-auth", &adapter])
                 .unwrap()

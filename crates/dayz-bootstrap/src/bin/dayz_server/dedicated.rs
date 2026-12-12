@@ -60,6 +60,7 @@ use dayz_bootstrap::{
 };
 use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
 use dayz_enforce::{
+    players_db::migration::VanillaStorageMigrator,
     storage_file::{AsyncFilePlayersDb, FilePlayersDb},
     world_storage::{AsyncWorldObjectStore, WorldObjectStore},
 };
@@ -87,7 +88,7 @@ use std::{
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -558,7 +559,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         server_mods: args.server_mods.clone(),
         limit_fps: args.limit_fps,
         no_file_patching: args.no_file_patching,
-        bind_ip: Some(IpAddr::V4(args.bind_ip)),
+        bind_ip: Some(args.bind_ip),
         steam_auth: args.steam_auth,
         verify_signatures: args.verify_signatures.map(u32::from),
         max_players: args.max_players.map(u32::from),
@@ -571,9 +572,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         return Err("dedicated run mode requires --server-root=<path> or -config=<serverRoot/serverDZ.cfg>".into());
     };
 
-    let IpAddr::V4(bind_ip) = cfg.bind_ip() else {
-        return Err("dedicated run mode currently requires an IPv4 --bind-ip".into());
-    };
+    let bind_ip = cfg.bind_ip();
     let game_port = cfg.game_port();
     let query_port = args.query_port.unwrap_or_else(|| cfg.query_port());
     if (args.steam_public || args.battleye_adapter.is_some())
@@ -681,6 +680,10 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         OwnedControlEvent::new(false, false).map_err(|e| format!("control event: {e:?}"))?,
     );
     manager.set_steam_auth_enabled(cfg.steam_auth());
+    manager.set_login_queue_limits(
+        cfg.server_cfg().login_queue_concurrent_players,
+        cfg.server_cfg().login_queue_max_players,
+    );
 
     let services = DiagnosticServices::with_config(
         journal.clone(),
@@ -693,8 +696,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     )
     .map_err(|e| format!("packet storage: {e:?}"))?;
 
-    let query_addr = SocketAddrV4::new(bind_ip, query_port);
-    let game_addr = SocketAddrV4::new(bind_ip, game_port);
+    let query_addr = SocketAddr::new(bind_ip, query_port);
+    let game_addr = SocketAddr::new(bind_ip, game_port);
     let query = UdpSocket::bind(query_addr)?;
     query.set_nonblocking(true)?;
     let game = UdpSocket::bind(game_addr)?;
@@ -823,7 +826,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             server_ready: true,
         };
         Some(MetricsHttpServer::start(
-            SocketAddr::V4(SocketAddrV4::new(metrics_bind_ip, mport)),
+            SocketAddr::new(metrics_bind_ip.into(), mport),
             initial_snapshot,
         )?)
     } else {
@@ -903,6 +906,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         let mut query_bytes = [0u8; 2048];
         let mut retire_buf = Vec::with_capacity(8);
         let mut auth_sessions_buf: Vec<SessionId> = Vec::with_capacity(16);
+        let mut login_retry = false;
         while deadline.is_none_or(|d| Instant::now() < d) {
             if ctrl_c_requested() {
                 graceful_shutdown_reason = Some("ctrl_c".to_owned());
@@ -1048,7 +1052,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            if auth_progressed {
+            if auth_progressed || login_retry {
+                login_retry = false;
                 if let Some(gs) = steam_auth.as_mut() {
                     pump_steam_auth(
                         gs,
@@ -1065,11 +1070,11 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     .input_mut()
                     .active_auth_sessions_into(&mut auth_sessions_buf);
                 for &session in &auth_sessions_buf {
-                    let _ = server.send_pending_player_login_for_session(
+                    login_retry |= server.send_pending_player_login_for_session(
                         session,
                         gs_steam_id,
                         gs_secure,
-                    );
+                    ).is_err();
                 }
             }
 
@@ -1441,6 +1446,52 @@ pub(super) fn run_import_json(
         "in_json": in_json_path,
         "players_imported": players_imported,
         "world_objects_imported": world_objects_imported,
+    }))?)?;
+    Ok(())
+}
+
+pub(super) fn run_import_vanilla(
+    vanilla_storage_dir: &Path,
+    rust_storage_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report =
+        VanillaStorageMigrator::import_vanilla_storage(vanilla_storage_dir, rust_storage_dir)?;
+    emit(&diagnostic_record(&serde_json::json!({
+        "mode": "import_vanilla",
+        "vanilla_storage_dir": vanilla_storage_dir,
+        "rust_storage_dir": rust_storage_dir,
+        "players_migrated": report.players_migrated,
+        "legacy_uids_normalized": report.legacy_uids_normalized,
+        "type_entries_migrated": report.type_entries_migrated,
+        "world_items_migrated": report.world_items_migrated,
+        "containers_migrated": report.containers_migrated,
+        "vehicles_migrated": report.vehicles_migrated,
+        "players_db_present": report.players_db_present,
+        "types_bin_present": report.types_bin_present,
+        "vehicles_bin_present": report.vehicles_bin_present,
+    }))?)?;
+    Ok(())
+}
+
+pub(super) fn run_export_vanilla(
+    rust_storage_dir: &Path,
+    vanilla_storage_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report =
+        VanillaStorageMigrator::export_vanilla_storage(rust_storage_dir, vanilla_storage_dir)?;
+    emit(&diagnostic_record(&serde_json::json!({
+        "mode": "export_vanilla",
+        "rust_storage_dir": rust_storage_dir,
+        "vanilla_storage_dir": vanilla_storage_dir,
+        "players_migrated": report.players_migrated,
+        "legacy_uids_normalized": report.legacy_uids_normalized,
+        "type_entries_migrated": report.type_entries_migrated,
+        "world_items_migrated": report.world_items_migrated,
+        "containers_migrated": report.containers_migrated,
+        "vehicles_migrated": report.vehicles_migrated,
+        "players_db_present": report.players_db_present,
+        "types_bin_present": report.types_bin_present,
+        "vehicles_bin_present": report.vehicles_bin_present,
     }))?)?;
     Ok(())
 }

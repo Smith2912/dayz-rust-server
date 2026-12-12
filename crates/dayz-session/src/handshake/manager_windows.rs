@@ -1,5 +1,6 @@
 //! Executed owned wrapper effects and explicit output consumers from R42/R43.
 //! A service callback is required; local crypto/registration is not admission.
+use super::ack::{EXTENDED_ACK_CONTROL_ID, ExtendedAck, HISTORY_BITS, MAX_LOCAL_ACK_LEN, ReceiveHistory};
 use super::admission_gate::{
     AdmissionGate, AdmissionOpenError, AdmissionProgress, AdmissionRejectReason,
     ContentVerdictEvent, PendingAuthRequest, PendingRequestId, SteamResultCorrelation,
@@ -53,14 +54,14 @@ impl ControlNotifier for std::sync::Arc<OwnedControlEvent> {
 
 pub trait ReplySink {
     type Error;
-    fn submit(&mut self, source: SocketAddrV4, bytes: &[u8])
+    fn submit(&mut self, source: SocketAddr, bytes: &[u8])
     -> Result<RawSendOutcome, Self::Error>;
 }
 impl ReplySink for WindowsReceiver {
     type Error = RawSendError;
     fn submit(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.send_to(source, bytes)
@@ -126,7 +127,7 @@ pub trait ProcessedServices {
     /// Prepare a public enumeration reply for an unassociated plain request.
     fn prepare_enumeration_reply(
         &mut self,
-        _source: SocketAddrV4,
+        _source: SocketAddr,
         _request: &[u8],
     ) -> Option<&mut PacketBuffer> {
         None
@@ -137,7 +138,7 @@ pub trait ProcessedServices {
     /// and sealing to the manager.
     fn prepare_join_challenge(
         &mut self,
-        _source: SocketAddrV4,
+        _source: SocketAddr,
         _request: &[u8],
         _context: ServiceContext,
         _payload: &[u8; 8],
@@ -148,7 +149,7 @@ pub trait ProcessedServices {
     fn consume(
         &mut self,
         kind: ServiceKind,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<ServiceDisposition, Self::Error>;
@@ -166,7 +167,7 @@ impl ProcessedServices for UnavailableProcessedServices {
     fn consume(
         &mut self,
         kind: ServiceKind,
-        _: &mut SocketAddrV4,
+        _: &mut SocketAddr,
         _: &mut [u8],
         _: ServiceContext,
     ) -> Result<ServiceDisposition, Self::Error> {
@@ -238,7 +239,7 @@ pub enum JoinRequestError {
     ReplyPacketUnavailable,
     InvalidTicketFragment,
     SteamVerificationUnavailable,
-    UnsupportedExtendedAck,
+    InvalidExtendedAck,
     UnsupportedOrderedPayload,
     InvalidSegmentedData,
 }
@@ -365,7 +366,6 @@ const INITIAL_RTO_US: u64 = 1_000_000;
 const MAX_RTO_US: u64 = 0x6a_cfc0;
 const KEEPALIVE_INTERVAL_US: u64 = 400_000;
 const DISCONNECT_CONTROL_ID: u32 = 0x7778_14a1;
-const EXTENDED_ACK_CONTROL_ID: u32 = 0xb18a_c212;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientStateError {
@@ -429,7 +429,8 @@ pub(super) struct PendingPlayer {
     local_key: u32,
     channel: MatchedJoinChannel,
     queue_phase: LoginQueuePhase,
-    player_login_sent: bool,
+    reported_position: Option<u32>,
+    login_progress: LoginProgress,
     pending_disconnect: Option<DisconnectCompletionToken>,
     ticket_reassembler: AuthTicketReassembler,
     segmented_rx: SegmentedDataReceiver,
@@ -443,23 +444,37 @@ pub(super) struct PendingPlayer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoginQueuePhase {
     Waiting,
-    UpdatePending,
     UpdateSent,
 }
 
-/// One owned waiting head and one authentication-processing lane. This is a
-/// bounded Rust policy for the private one-client diagnostic.
-#[derive(Default)]
-struct SingleAuthQueue {
-    waiting: Option<SessionId>,
-    active: Option<SessionId>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginProgress {
+    State,
+    Login,
+    Hostname,
+    Complete,
 }
+
+/// Arrival order is the order of successful join replies, independent of
+/// association order and registry slot reuse. IDs include the generation.
+struct AuthQueue {
+    waiting: VecDeque<SessionId>,
+    active: Option<SessionId>,
+    concurrent: usize,
+    max_waiting: usize,
+}
+
+const QUEUE_UPDATE_MAGIC: u32 = 0x0ccc_1542;
 
 struct MatchedJoinChannel {
     next_sequence: u32,
-    rx_expected_floor: u32,
-    rx_max_seq: u32,
-    rx_bitmap: u64,
+    rx: ReceiveHistory,
+    extended_ack: bool,
+    peer_bandwidth_bps: u32,
+    rx_sample_start_us: u64,
+    rx_sample_bytes: u64,
+    rx_bandwidth_bps: u32,
+    extended_ack_pending: bool,
     rx_reliable_pending: u32,
     last_verified_recv_us: u64,
     last_tx_us: u64,
@@ -475,9 +490,13 @@ impl MatchedJoinChannel {
     fn new(now_us: u64) -> Self {
         Self {
             next_sequence: 1,
-            rx_expected_floor: 1,
-            rx_max_seq: 0,
-            rx_bitmap: 0,
+            rx: ReceiveHistory::default(),
+            extended_ack: false,
+            peer_bandwidth_bps: 0,
+            rx_sample_start_us: now_us,
+            rx_sample_bytes: 0,
+            rx_bandwidth_bps: 0,
+            extended_ack_pending: false,
             rx_reliable_pending: 0,
             last_verified_recv_us: now_us,
             last_tx_us: now_us,
@@ -490,82 +509,81 @@ impl MatchedJoinChannel {
         }
     }
 
+    fn receive_width(&self) -> u32 {
+        if self.extended_ack {
+            HISTORY_BITS
+        } else {
+            FULL_ACK_HISTORY_WIDTH
+        }
+    }
+
     fn is_duplicate_or_below_floor(&self, seq: u32) -> bool {
-        if seq < self.rx_expected_floor {
-            return true;
-        }
-        if self.rx_max_seq == 0 || seq > self.rx_max_seq {
-            return false;
-        }
-        let diff = self.rx_max_seq - seq;
-        if diff >= 64 {
-            return true;
-        }
-        ((self.rx_bitmap >> diff) & 1) != 0
+        seq == 0
+            || self
+                .rx
+                .offset(seq)
+                .is_some_and(|k| k >= self.receive_width() || self.rx.contains(seq))
+    }
+
+    fn schedule_ack(&mut self) {
+        self.rx_reliable_pending = self.rx_reliable_pending.saturating_add(1);
+        // Piggybacked ACKs carry only the header. Keep an extended ACK due
+        // until the channel timer actually submits the entire block.
+        self.extended_ack_pending |= self.extended_ack;
     }
 
     fn record_rx(&mut self, seq: u32, flags: u16, now_us: u64) {
         self.last_verified_recv_us = now_us;
-        if self.rx_max_seq == 0 {
-            self.rx_max_seq = seq;
-            self.rx_bitmap = 1;
-        } else if seq > self.rx_max_seq {
-            let shift = seq - self.rx_max_seq;
-            self.rx_bitmap = if shift >= 64 {
-                1
-            } else {
-                (self.rx_bitmap << shift) | 1
-            };
-            self.rx_max_seq = seq;
-        } else {
-            let diff = self.rx_max_seq - seq;
-            if diff < 64 {
-                self.rx_bitmap |= 1_u64 << diff;
-            }
-        }
-        self.rx_expected_floor = self.rx_max_seq.saturating_sub(63).max(1);
+        self.rx.record(seq);
         if flags & FLAG_RELIABLE != 0 {
-            self.rx_reliable_pending = self.rx_reliable_pending.saturating_add(1);
+            self.schedule_ack();
         }
     }
 
     fn has_received_seq(&self, seq: u32) -> bool {
-        if self.rx_max_seq == 0 || seq > self.rx_max_seq {
-            return false;
-        }
-        let diff = self.rx_max_seq - seq;
-        if diff >= 64 {
-            true
-        } else {
-            ((self.rx_bitmap >> diff) & 1) != 0
-        }
+        self.rx.contains(seq)
     }
 
     fn rx_history32_ending_at(&self, seq: u32) -> u32 {
-        if self.rx_max_seq == 0 || seq > self.rx_max_seq {
-            return 0;
-        }
-        let diff = self.rx_max_seq - seq;
-        if diff >= 64 {
-            0
-        } else {
-            (self.rx_bitmap >> diff) as u32
-        }
+        self.rx.offset(seq).map_or(0, |k| self.rx.bits_at(k) as u32)
     }
 
     fn outbound_ack_and_history(&self, flags: u16) -> (u32, u64) {
-        if self.rx_max_seq == 0 {
-            return (1, 0);
-        }
+        let history = self.rx.bits_at(0);
         let history = if flags & MASK_SIDEBAND_32BIT_HISTORY != 0 {
-            u64::from(self.rx_bitmap as u32)
+            u64::from(history as u32)
         } else {
-            self.rx_bitmap
+            history
         };
-        (self.rx_max_seq, history)
+        (self.rx.newest.max(1), history)
     }
 
-    fn process_inbound_acks(&mut self, header: MatchedControlHeader, now_us: u64) {
+    fn sample_receive_rate(&mut self, bytes: usize, now_us: u64) {
+        self.rx_sample_bytes = self.rx_sample_bytes.saturating_add(bytes as u64);
+        let elapsed = now_us.saturating_sub(self.rx_sample_start_us);
+        if elapsed >= 1_000_000 {
+            let rate = u128::from(self.rx_sample_bytes) * 1_000_000 / u128::from(elapsed);
+            self.rx_bandwidth_bps = u32::try_from(rate).unwrap_or(u32::MAX);
+            self.rx_sample_bytes = 0;
+            self.rx_sample_start_us = now_us;
+        }
+    }
+
+    fn process_inbound_acks(
+        &mut self,
+        header: MatchedControlHeader,
+        extension: Option<ExtendedAck<'_>>,
+        now_us: u64,
+    ) {
+        if let Some(ack) = extension {
+            let sample = ack.rx_bandwidth_bps;
+            if sample != 0 {
+                self.peer_bandwidth_bps = match self.peer_bandwidth_bps {
+                    0 => sample,
+                    prev => ((3 * u64::from(prev) + u64::from(sample)) / 4) as u32,
+                };
+            }
+        }
         let width = header.history_width();
         let n = header.acknowledgment;
         let bitmap = header.history;
@@ -583,26 +601,35 @@ impl MatchedJoinChannel {
             }
         }
         for slot in &mut self.unacked_reliable {
-            if let Some(rec) = slot
-                && rec.sequence <= n
+            let Some(rec) = slot else { continue };
+            // Resolve the explicit range first. The ordinary header can
+            // overlap it or point at an entirely different sequence range.
+            let distance = n.wrapping_sub(rec.sequence);
+            let (acknowledged, gap) = if let Some((received, high)) = extension.and_then(|ack| {
+                ack.acknowledged(rec.sequence)
+                    .map(|bit| (bit, ack.ack_high))
+            }) {
+                (received, high - rec.sequence)
+            } else if distance < width {
+                ((bitmap >> distance) & 1 != 0, distance)
+            } else if !self.extended_ack
+                && extension.is_none()
+                && distance < 1 << 31
+                && width == FULL_ACK_HISTORY_WIDTH
+                && !rec.nack_observed
             {
-                let k = n - rec.sequence;
-                if k < width {
-                    if ((bitmap >> k) & 1) != 0 {
-                        *slot = None;
-                        self.unacked_count = self.unacked_count.saturating_sub(1);
-                    } else {
-                        rec.nack_observed = true;
-                        if k >= FAST_RETRANSMIT_GAP && !rec.fast_retransmitted {
-                            rec.fast_retransmit_due = true;
-                        }
-                    }
-                } else if width >= FULL_ACK_HISTORY_WIDTH
-                    && k >= FULL_ACK_HISTORY_WIDTH
-                    && !rec.nack_observed
-                {
-                    *slot = None;
-                    self.unacked_count = self.unacked_count.saturating_sub(1);
+                // Only legacy full headers imply cumulative retirement.
+                (true, distance)
+            } else {
+                continue;
+            };
+            if acknowledged {
+                *slot = None;
+                self.unacked_count = self.unacked_count.saturating_sub(1);
+            } else {
+                rec.nack_observed = true;
+                if gap >= FAST_RETRANSMIT_GAP && !rec.fast_retransmitted {
+                    rec.fast_retransmit_due = true;
                 }
             }
         }
@@ -653,7 +680,7 @@ pub struct ManagerError<N, R, C> {
     pub cause: ManagerCause<N, R, C>,
     pub handler: Option<HandlerOutput>,
     /// Original source until a processed consumer changes it, including on error.
-    pub source: SocketAddrV4,
+    pub source: SocketAddr,
 }
 
 pub type ManagerResult<N, R, C, T = ManagerOutcome> = Result<
@@ -703,7 +730,7 @@ pub enum OutputDisposition {
     Processed {
         decision: EnvelopeDecision,
         service: Option<ServiceDisposition>,
-        source: SocketAddrV4,
+        source: SocketAddr,
     },
 }
 
@@ -756,7 +783,7 @@ pub enum OutputDispositionRef<'a> {
     Processed {
         decision: EnvelopeDecision,
         service: Option<ServiceDisposition>,
-        source: SocketAddrV4,
+        source: SocketAddr,
     },
 }
 
@@ -927,7 +954,7 @@ impl InternalOutcome {
 struct ReplyCache {
     bytes: [u8; 512],
     count: usize,
-    target: Option<SocketAddrV4>,
+    target: Option<SocketAddr>,
 }
 struct Effects {
     code: u32,
@@ -969,11 +996,11 @@ pub struct WindowsInputManager<N> {
     values: ControlValues,
     notifier: N,
     cache: ReplyCache,
-    auth_queue: SingleAuthQueue,
+    auth_queue: AuthQueue,
     admission_gate: AdmissionGate,
     steam_auth_enabled: bool,
     pending_steam_closures: Vec<(u64, PendingRequestId)>,
-    timer_candidates_scratch: Vec<(SessionId, SocketAddrV4)>,
+    timer_candidates_scratch: Vec<(SessionId, SocketAddr)>,
     encode_scratch: Vec<u8>,
     rate_limit_policy: RateLimitPolicy,
     player_login_meta: PlayerLoginServerMeta,
@@ -1001,7 +1028,12 @@ impl<N> WindowsInputManager<N> {
                 count: 0,
                 target: None,
             },
-            auth_queue: SingleAuthQueue::default(),
+            auth_queue: AuthQueue {
+                waiting: VecDeque::with_capacity(capacity),
+                active: None,
+                concurrent: capacity,
+                max_waiting: capacity,
+            },
             admission_gate: AdmissionGate::new(capacity, unclosed_capacity),
             steam_auth_enabled: false,
             pending_steam_closures: Vec::new(),
@@ -1092,6 +1124,16 @@ impl<N> WindowsInputManager<N> {
             .and_then(|entry| entry.pending_player.as_ref())
             .map(|player| player.channel.last_verified_recv_us)
     }
+    /// Peer-reported receive rate in bytes per second. Zero means no sample.
+    pub fn peer_bandwidth_bps(&self, session: SessionId) -> Option<u32> {
+        self.owner
+            .sessions
+            .get(session)?
+            .pending_player
+            .as_ref()
+            .map(|player| player.channel.peer_bandwidth_bps)
+    }
+
     pub fn is_pending_session_inactive(&self, session: SessionId, now_us: u64) -> bool {
         self.last_verified_recv_us(session)
             .is_some_and(|last_us| now_us.saturating_sub(last_us) >= INACTIVITY_TIMEOUT_US)
@@ -1139,7 +1181,7 @@ impl<N> WindowsInputManager<N> {
         session: SessionId,
         expected_steam_id: u64,
     ) -> Result<PendingAuthRequest, AdmissionOpenError> {
-        let Some(SocketAddr::V4(peer)) = self.owner.sessions.peer(session) else {
+        let Some(peer) = self.owner.sessions.peer(session) else {
             return Err(AdmissionOpenError::SessionNotPending);
         };
         if self.owner.established_for_source(peer).map(|(_, id)| id) != Some(session) {
@@ -1275,7 +1317,7 @@ impl<N> WindowsInputManager<N> {
     pub fn notifier(&self) -> &N {
         &self.notifier
     }
-    pub fn cached_reply(&self) -> Option<(SocketAddrV4, &[u8])> {
+    pub fn cached_reply(&self) -> Option<(SocketAddr, &[u8])> {
         self.cache
             .target
             .map(|peer| (peer, &self.cache.bytes[..self.cache.count]))
@@ -1287,7 +1329,7 @@ impl<N> WindowsInputManager<N> {
     pub fn submit_join_challenge<S: ReplySink>(
         &mut self,
         session: SessionId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         packet: &mut PacketBuffer,
         sink: &mut S,
     ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
@@ -1308,7 +1350,7 @@ impl<N> WindowsInputManager<N> {
     fn submit_protected_join_packet<S: ReplySink>(
         &mut self,
         session: SessionId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         packet: &mut PacketBuffer,
         sink: &mut S,
     ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
@@ -1319,7 +1361,7 @@ impl<N> WindowsInputManager<N> {
             .established_for_source(destination)
             .map(|(_, id)| id)
             != Some(session)
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(destination))
+            || self.owner.sessions.peer(session) != Some(destination)
         {
             return Err(Error::PeerUnavailable);
         }
@@ -1331,7 +1373,7 @@ impl<N> WindowsInputManager<N> {
 
     fn seal_record_and_submit<S: ReplySink>(
         record: &mut super::HandshakeRecord<OwnedPeerKey>,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         plaintext: &[u8],
         sink: &mut S,
     ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
@@ -1373,7 +1415,7 @@ impl<N> WindowsInputManager<N> {
     fn seal_and_submit_protected_bytes<S: ReplySink>(
         &mut self,
         session: SessionId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         plaintext: &[u8],
         sink: &mut S,
     ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
@@ -1384,7 +1426,7 @@ impl<N> WindowsInputManager<N> {
             .established_for_source(destination)
             .map(|(_, id)| id)
             != Some(session)
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(destination))
+            || self.owner.sessions.peer(session) != Some(destination)
         {
             return Err(Error::PeerUnavailable);
         }
@@ -1424,7 +1466,7 @@ impl<N> WindowsInputManager<N> {
     fn submit_protected_channel_frame<S: ReplySink>(
         &mut self,
         session: SessionId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         flags: u16,
         sequence: u32,
         acknowledgment: u32,
@@ -1445,9 +1487,34 @@ impl<N> WindowsInputManager<N> {
         self.seal_and_submit_protected_bytes(session, destination, &plaintext[..packet_len], sink)
     }
 
-    /// Promote this queue's sole waiting head into authentication processing.
-    /// The transition owns a positive processing lane and is separate from a
-    /// packet callback. It does not approve Steam, content, or admission.
+    /// Limits apply within the transport's fixed session capacity. A completed
+    /// admission releases its authentication slot without losing its session.
+    pub fn set_login_queue_limits(&mut self, concurrent: u32, max_waiting: u32) {
+        let capacity = self.owner.sessions.capacity();
+        self.auth_queue.concurrent = (concurrent as usize).max(1).min(capacity);
+        self.auth_queue.max_waiting = (max_waiting as usize).min(capacity);
+    }
+
+    fn available_auth_slots(&self) -> usize {
+        let processing = self
+            .owner
+            .bindings
+            .established
+            .iter()
+            .filter(|row| {
+                self.owner
+                    .sessions
+                    .get(row.id)
+                    .and_then(|entry| entry.pending_player.as_ref())
+                    .is_some_and(|p| p.queue_phase == LoginQueuePhase::UpdateSent)
+                    && !self.admission_gate.is_admitted(row.id)
+            })
+            .count();
+        self.auth_queue.concurrent.saturating_sub(processing)
+    }
+
+    /// Submit at most one changed position. Zero permits ticket processing,
+    /// while a positive position keeps the peer in the waiting queue.
     pub fn process_auth_queue<S: ReplySink>(
         &mut self,
         sink: &mut S,
@@ -1465,155 +1532,49 @@ impl<N> WindowsInputManager<N> {
         if self.owner.miss_poison().is_some() {
             return Err(Error::UnsupportedState);
         }
-        let next_update_pending = self
-            .auth_queue
-            .active
-            .filter(|&id| {
-                self.owner
-                    .sessions
-                    .get(id)
-                    .and_then(|entry| entry.pending_player.as_ref())
-                    .is_some_and(|p| p.queue_phase == LoginQueuePhase::UpdatePending)
-            })
-            .or_else(|| {
-                self.owner
-                    .bindings
-                    .established
-                    .iter()
-                    .find_map(|binding| {
-                        self.owner
-                            .sessions
-                            .get(binding.id)
-                            .and_then(|entry| entry.pending_player.as_ref())
-                            .is_some_and(|p| p.queue_phase == LoginQueuePhase::UpdatePending)
-                            .then_some(binding.id)
-                    })
-            });
-
-        let session = if let Some(pending) = next_update_pending {
-            pending
-        } else {
-            let waiting = self
-                .auth_queue
+        if self.auth_queue.waiting.is_empty() {
+            return Ok(None);
+        }
+        let promote = self.available_auth_slots() > 0;
+        let Some((session, queue_pos)) =
+            self.auth_queue
                 .waiting
-                .filter(|&id| {
-                    self.owner
-                        .sessions
-                        .get(id)
-                        .and_then(|entry| entry.pending_player.as_ref())
-                        .is_some_and(|p| p.queue_phase == LoginQueuePhase::Waiting)
+                .iter()
+                .enumerate()
+                .find_map(|(index, &id)| {
+                    let player = self.owner.sessions.get(id)?.pending_player.as_ref()?;
+                    let position = if promote { 0 } else { index as u32 + 1 };
+                    (player.reported_position != Some(position)).then_some((id, position))
                 })
-                .or_else(|| {
-                    self.owner
-                        .bindings
-                        .established
-                        .iter()
-                        .find_map(|binding| {
-                            self.owner
-                                .sessions
-                                .get(binding.id)
-                                .and_then(|entry| entry.pending_player.as_ref())
-                                .is_some_and(|p| p.queue_phase == LoginQueuePhase::Waiting)
-                                .then_some(binding.id)
-                        })
-                });
-            let Some(waiting) = waiting else {
-                return Ok(None);
-            };
-            let Some(SocketAddr::V4(peer)) = self.owner.sessions.peer(waiting) else {
-                return Err(Error::PeerUnavailable);
-            };
-            if self.owner.established_for_source(peer).map(|(_, id)| id) != Some(waiting) {
-                return Err(Error::PeerUnavailable);
-            }
-            let entry = self.owner.sessions.get_mut(waiting).ok_or(Error::PeerUnavailable)?;
-            let player = entry.pending_player.as_mut().ok_or(Error::PeerUnavailable)?;
-            if player.queue_phase != LoginQueuePhase::Waiting {
-                return Err(Error::UnsupportedState);
-            }
-            player.queue_phase = LoginQueuePhase::UpdatePending;
-            self.auth_queue.active = Some(waiting);
-            self.auth_queue.waiting = self.next_waiting_session(Some(waiting));
-            waiting
+        else {
+            return Ok(None);
         };
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let destination = self
+            .owner
+            .sessions
+            .peer(session)
+            .ok_or(Error::PeerUnavailable)?;
+        if self
+            .owner
+            .established_for_source(destination)
+            .map(|(_, id)| id)
+            != Some(session)
+        {
             return Err(Error::PeerUnavailable);
-        };
-        self.advance_login_queue(session, destination, sink, now_us)
-    }
-
-    fn next_waiting_session(&self, exclude: Option<SessionId>) -> Option<SessionId> {
-        self.owner.bindings.established.iter().find_map(|binding| {
-            if Some(binding.id) == exclude {
-                return None;
-            }
-            self.owner
-                .sessions
-                .get(binding.id)
-                .and_then(|entry| entry.pending_player.as_ref())
-                .is_some_and(|p| p.queue_phase == LoginQueuePhase::Waiting)
-                .then_some(binding.id)
-        })
-    }
-
-    /// Returns the 0-based active (0) or 1-based waiting login queue position for `session`.
-    pub fn login_queue_position_for(&self, session: SessionId) -> Option<u32> {
+        }
         let player = self
             .owner
             .sessions
             .get(session)
-            .and_then(|entry| entry.pending_player.as_ref())?;
-        if self.auth_queue.active == Some(session) || player.queue_phase != LoginQueuePhase::Waiting
-        {
-            return Some(0);
-        }
-        let mut waiting_ahead = 0u32;
-        for binding in &self.owner.bindings.established {
-            if binding.id == session {
-                break;
-            }
-            if self
-                .owner
-                .sessions
-                .get(binding.id)
-                .and_then(|entry| entry.pending_player.as_ref())
-                .is_some_and(|p| p.queue_phase == LoginQueuePhase::Waiting)
-            {
-                waiting_ahead = waiting_ahead.saturating_add(1);
-            }
-        }
-        Some(waiting_ahead.saturating_add(1))
-    }
-
-    fn advance_login_queue<S: ReplySink>(
-        &mut self,
-        session: SessionId,
-        destination: SocketAddrV4,
-        sink: &mut S,
-        now_us: u64,
-    ) -> Result<Option<RawSendOutcome>, JoinChallengeOutputError<S::Error>> {
-        use JoinChallengeOutputError as Error;
-
-        let queue_pos = self.login_queue_position_for(session).unwrap_or(0);
-        let Some(player) = self
-            .owner
-            .sessions
-            .get(session)
             .and_then(|entry| entry.pending_player.as_ref())
-        else {
-            return Err(Error::PeerUnavailable);
-        };
-        if player.queue_phase == LoginQueuePhase::UpdateSent {
-            return Ok(None);
-        }
-        if player.queue_phase == LoginQueuePhase::Waiting {
+            .ok_or(Error::PeerUnavailable)?;
+        if player.queue_phase != LoginQueuePhase::Waiting {
             return Err(Error::UnsupportedState);
         }
-
         let seq = player.channel.next_sequence;
         let (ack, history) = player.channel.outbound_ack_and_history(0x8001);
         let mut payload = [0; 8];
-        payload[..4].copy_from_slice(&0x0ccc_1542_u32.to_le_bytes());
+        payload[..4].copy_from_slice(&QUEUE_UPDATE_MAGIC.to_le_bytes());
         payload[4..8].copy_from_slice(&queue_pos.to_le_bytes());
         let mut packet = PacketBuffer::try_new(payload.len(), 24 + payload.len())
             .map_err(|_| Error::InvalidPacket)?;
@@ -1632,20 +1593,50 @@ impl<N> WindowsInputManager<N> {
             .get_mut(session)
             .and_then(|entry| entry.pending_player.as_mut())
             .ok_or(Error::PeerUnavailable)?;
+        // A retry of an older position must never put a promoted client back
+        // into the queue. Only supersede it after the new send succeeds.
+        if player.reported_position.is_some() {
+            for slot in &mut player.channel.unacked_reliable {
+                if slot.as_ref().is_some_and(|rec| {
+                    rec.flags == 0x8001
+                        && rec.payload.starts_with(&QUEUE_UPDATE_MAGIC.to_le_bytes())
+                }) {
+                    *slot = None;
+                    player.channel.unacked_count -= 1;
+                }
+            }
+        }
         let sent_seq = player.channel.advance_next_sequence();
         player
             .channel
             .track_reliable_outbound(sent_seq, 0x8001, &payload, now_us);
         player.channel.rx_reliable_pending = 0;
         player.channel.last_tx_us = now_us;
-        player.queue_phase = LoginQueuePhase::UpdateSent;
+        player.reported_position = Some(queue_pos);
+        if promote {
+            player.queue_phase = LoginQueuePhase::UpdateSent;
+            self.auth_queue.waiting.pop_front();
+            self.auth_queue.active = Some(session);
+        }
         Ok(Some(outcome))
+    }
+
+    pub fn login_queue_position_for(&self, session: SessionId) -> Option<u32> {
+        let player = self.owner.sessions.get(session)?.pending_player.as_ref()?;
+        if player.queue_phase == LoginQueuePhase::UpdateSent {
+            return Some(0);
+        }
+        self.auth_queue
+            .waiting
+            .iter()
+            .position(|&id| id == session)
+            .map(|index| index as u32 + 1)
     }
 
     fn submit_reliable_game_message<S: ReplySink>(
         &mut self,
         session: SessionId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         payload: &[u8],
         now_us: u64,
         sink: &mut S,
@@ -1714,24 +1705,22 @@ impl<N> WindowsInputManager<N> {
                     .get(id)
                     .and_then(|entry| entry.pending_player.as_ref())
                     .is_some_and(|p| {
-                        p.queue_phase == LoginQueuePhase::UpdateSent && !p.player_login_sent
+                        p.queue_phase == LoginQueuePhase::UpdateSent
+                            && p.login_progress != LoginProgress::Complete
                     })
             })
             .or_else(|| {
-                self.owner
-                    .bindings
-                    .established
-                    .iter()
-                    .find_map(|binding| {
-                        self.owner
-                            .sessions
-                            .get(binding.id)
-                            .and_then(|entry| entry.pending_player.as_ref())
-                            .is_some_and(|p| {
-                                p.queue_phase == LoginQueuePhase::UpdateSent && !p.player_login_sent
-                            })
-                            .then_some(binding.id)
-                    })
+                self.owner.bindings.established.iter().find_map(|binding| {
+                    self.owner
+                        .sessions
+                        .get(binding.id)
+                        .and_then(|entry| entry.pending_player.as_ref())
+                        .is_some_and(|p| {
+                            p.queue_phase == LoginQueuePhase::UpdateSent
+                                && p.login_progress != LoginProgress::Complete
+                        })
+                        .then_some(binding.id)
+                })
             });
         let Some(session) = target else {
             return Ok(None);
@@ -1749,7 +1738,7 @@ impl<N> WindowsInputManager<N> {
     fn submit_reliable_from_scratch<S: ReplySink, F>(
         &mut self,
         session: SessionId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         now_us: u64,
         sink: &mut S,
         encode: F,
@@ -1780,78 +1769,101 @@ impl<N> WindowsInputManager<N> {
         if self.owner.miss_poison().is_some() {
             return Err(Error::UnsupportedState);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
-        let local_key = {
-            let Some(player) = self
+        let mut total = 0;
+        loop {
+            let player = self
                 .owner
                 .sessions
                 .get(session)
                 .and_then(|entry| entry.pending_player.as_ref())
-            else {
-                return Err(Error::PeerUnavailable);
-            };
-            if player.queue_phase != LoginQueuePhase::UpdateSent || player.player_login_sent {
+                .ok_or(Error::PeerUnavailable)?;
+            if player.queue_phase != LoginQueuePhase::UpdateSent {
                 return Ok(None);
             }
-            player.local_key
-        };
-
-        let state_wire_len =
-            self.submit_reliable_from_scratch(session, destination, now_us, sink, |buf| {
-                PlayerStateMessage { client_state: 3 }.encode_into(buf);
-                Ok(())
-            })?;
-
-        let player_id = i32::try_from(local_key.max(3)).map_err(|_| Error::InvalidPacket)?;
-        let default_name = if self.player_login_meta.populate_player_name {
-            format!("Survivor_{player_id}")
-        } else {
-            String::new()
-        };
-        let meta = self.player_login_meta.clone();
-        let login_wire_len =
-            self.submit_reliable_from_scratch(session, destination, now_us, sink, |buf| {
-                PlayerLoginMessage {
-                    player: player_id,
-                    name: &default_name,
-                    shard_id: &meta.shard_id,
-                    server: false,
-                    von_disabled: meta.von_disabled,
-                    von_codec_quality: meta.von_codec_quality,
-                    battl_eye: meta.battl_eye,
-                    steam_server_id,
-                    steam_secure,
-                    sig_ver_required: meta.sig_ver_required,
-                    create_time: 0,
+            // Advance each step only after a full submission. Retrying a
+            // blocked hostname must not replay PlayerState or PlayerLogin.
+            let next = match player.login_progress {
+                LoginProgress::State => {
+                    total += self.submit_reliable_from_scratch(
+                        session,
+                        destination,
+                        now_us,
+                        sink,
+                        |buf| {
+                            PlayerStateMessage { client_state: 3 }.encode_into(buf);
+                            Ok(())
+                        },
+                    )?;
+                    LoginProgress::Login
                 }
-                .encode_into(buf)
-                .map_err(|_| Error::InvalidPacket)
-            })?;
-
-        if let Some(player) = self
-            .owner
-            .sessions
-            .get_mut(session)
-            .and_then(|entry| entry.pending_player.as_mut())
-        {
-            player.player_login_sent = true;
-            player.stage4.client_state = 3;
+                LoginProgress::Login => {
+                    let player_id =
+                        i32::try_from(player.local_key.max(3)).map_err(|_| Error::InvalidPacket)?;
+                    let meta = self.player_login_meta.clone();
+                    let name = if meta.populate_player_name {
+                        format!("Survivor_{player_id}")
+                    } else {
+                        String::new()
+                    };
+                    total += self.submit_reliable_from_scratch(
+                        session,
+                        destination,
+                        now_us,
+                        sink,
+                        |buf| {
+                            PlayerLoginMessage {
+                                player: player_id,
+                                name: &name,
+                                shard_id: &meta.shard_id,
+                                server: false,
+                                von_disabled: meta.von_disabled,
+                                von_codec_quality: meta.von_codec_quality,
+                                battl_eye: meta.battl_eye,
+                                steam_server_id,
+                                steam_secure,
+                                sig_ver_required: meta.sig_ver_required,
+                                create_time: 0,
+                            }
+                            .encode_into(buf)
+                            .map_err(|_| Error::InvalidPacket)
+                        },
+                    )?;
+                    LoginProgress::Hostname
+                }
+                LoginProgress::Hostname => {
+                    let hostname = self.player_login_meta.hostname.clone();
+                    total += self.submit_reliable_from_scratch(
+                        session,
+                        destination,
+                        now_us,
+                        sink,
+                        |buf| {
+                            ServerHostnameMessage {
+                                hostname: &hostname,
+                                flags: 0,
+                            }
+                            .encode_into(buf)
+                            .map_err(|_| Error::InvalidPacket)
+                        },
+                    )?;
+                    LoginProgress::Complete
+                }
+                LoginProgress::Complete => return Ok((total != 0).then_some(total)),
+            };
+            let player = self
+                .owner
+                .sessions
+                .get_mut(session)
+                .and_then(|entry| entry.pending_player.as_mut())
+                .ok_or(Error::PeerUnavailable)?;
+            player.login_progress = next;
+            if next == LoginProgress::Hostname {
+                player.stage4.client_state = 3;
+            }
         }
-
-        let hostname = self.player_login_meta.hostname.clone();
-        let hostname_wire_len =
-            self.submit_reliable_from_scratch(session, destination, now_us, sink, |buf| {
-                ServerHostnameMessage {
-                    hostname: &hostname,
-                    flags: 0,
-                }
-                .encode_into(buf)
-                .map_err(|_| Error::InvalidPacket)
-            })?;
-
-        Ok(Some(state_wire_len + login_wire_len + hostname_wire_len))
     }
 
     fn send_game_messages_batch_inner<S: ReplySink, P: AsRef<[u8]>>(
@@ -1876,7 +1888,7 @@ impl<N> WindowsInputManager<N> {
         } else {
             self.elapsed_us()
         };
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         if self
@@ -1982,7 +1994,7 @@ impl<N> WindowsInputManager<N> {
         if payload.len() > MAX_RELIABLE_PAYLOAD_LEN {
             return Err(Error::InvalidPacket);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         self.submit_reliable_game_message(session, destination, payload, now_us, sink)
@@ -2004,7 +2016,7 @@ impl<N> WindowsInputManager<N> {
             return Err(Error::InvalidPacket);
         }
         let tx_us = self.elapsed_us();
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         let (seq, ack, history) = {
@@ -2096,11 +2108,8 @@ impl<N> WindowsInputManager<N> {
         self.admission_gate.active_request(session)
     }
 
-    pub fn session_peer(&self, session: SessionId) -> Option<SocketAddrV4> {
-        match self.owner.sessions.peer(session)? {
-            SocketAddr::V4(peer) => Some(peer),
-            SocketAddr::V6(_) => None,
-        }
+    pub fn session_peer(&self, session: SessionId) -> Option<SocketAddr> {
+        self.owner.sessions.peer(session)
     }
 
     pub fn is_session_admitted(&self, session: SessionId) -> bool {
@@ -2188,7 +2197,7 @@ impl<N> WindowsInputManager<N> {
         if !self.admission_gate.is_admitted(session) {
             return Ok(None);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         let mut scratch = core::mem::take(&mut self.encode_scratch);
@@ -2247,7 +2256,7 @@ impl<N> WindowsInputManager<N> {
         if !self.admission_gate.is_admitted(session) {
             return Err(Error::UnsupportedState);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         self.submit_reliable_from_scratch(session, destination, now_us, sink, |buf| {
@@ -2268,7 +2277,7 @@ impl<N> WindowsInputManager<N> {
         if !self.admission_gate.is_admitted(session) {
             return Err(Error::UnsupportedState);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         {
@@ -2314,7 +2323,7 @@ impl<N> WindowsInputManager<N> {
         if !self.admission_gate.is_admitted(session) {
             return Err(Error::UnsupportedState);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         {
@@ -2358,7 +2367,7 @@ impl<N> WindowsInputManager<N> {
         if !self.admission_gate.is_admitted(session) {
             return Err(Error::UnsupportedState);
         }
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         {
@@ -2493,14 +2502,14 @@ impl<N> WindowsInputManager<N> {
 
     fn process_channel_timers_inner<S: ReplySink>(
         &mut self,
-        candidates: &mut Vec<(SessionId, SocketAddrV4)>,
+        candidates: &mut Vec<(SessionId, SocketAddr)>,
         sink: &mut S,
         now_us: u64,
     ) -> Result<Option<RawSendOutcome>, JoinChallengeOutputError<S::Error>> {
         use JoinChallengeOutputError as Error;
         candidates.clear();
         for binding in &self.owner.bindings.established {
-            let Some(SocketAddr::V4(peer)) = self.owner.sessions.peer(binding.id) else {
+            let Some(peer) = self.owner.sessions.peer(binding.id) else {
                 continue;
             };
             let Some(player) = self
@@ -2515,14 +2524,22 @@ impl<N> WindowsInputManager<N> {
             let needs_keepalive = player.stage4.client_state >= 6
                 && now_us.saturating_sub(ch.last_tx_us) >= KEEPALIVE_INTERVAL_US;
             // Fast-skip idle channels without touching unacked slot array.
-            if ch.rx_reliable_pending == 0 && ch.unacked_count == 0 && !needs_keepalive {
+            if !ch.extended_ack_pending
+                && ch.rx_reliable_pending == 0
+                && ch.unacked_count == 0
+                && !needs_keepalive
+            {
                 continue;
             }
             let has_due_retransmit = ch.unacked_count > 0
                 && ch.unacked_reliable.iter().flatten().any(|rec| {
                     rec.fast_retransmit_due || now_us.saturating_sub(rec.sent_at_us) >= rec.rto_us
                 });
-            if ch.rx_reliable_pending == 0 && !has_due_retransmit && !needs_keepalive {
+            if !ch.extended_ack_pending
+                && ch.rx_reliable_pending == 0
+                && !has_due_retransmit
+                && !needs_keepalive
+            {
                 continue;
             }
             candidates.push((binding.id, peer));
@@ -2591,7 +2608,11 @@ impl<N> WindowsInputManager<N> {
                     &plaintext[..packet_len],
                     sink,
                 )?;
-                if outcome != (RawSendOutcome::Positive { bytes: expected_wire_len }) {
+                if outcome
+                    != (RawSendOutcome::Positive {
+                        bytes: expected_wire_len,
+                    })
+                {
                     return Err(Error::IncompleteSubmit(outcome));
                 }
                 if let Some(player) = self
@@ -2626,6 +2647,7 @@ impl<N> WindowsInputManager<N> {
                 break;
             }
 
+            let mut feedback = [0; MAX_LOCAL_ACK_LEN];
             let pending_ack = {
                 let Some(player) = self
                     .owner
@@ -2637,14 +2659,29 @@ impl<N> WindowsInputManager<N> {
                 };
                 let needs_keepalive = player.stage4.client_state >= 6
                     && now_us.saturating_sub(player.channel.last_tx_us) >= KEEPALIVE_INTERVAL_US;
-                (player.channel.rx_reliable_pending > 0 || needs_keepalive).then(|| {
-                    (
-                        player.channel.next_sequence,
-                        player.channel.outbound_ack_and_history(FLAG_CHANNEL_CONTROL),
-                    )
-                })
+                (player.channel.rx_reliable_pending > 0
+                    || player.channel.extended_ack_pending
+                    || needs_keepalive)
+                    .then(|| {
+                        (
+                            player.channel.next_sequence,
+                            player
+                                .channel
+                                .outbound_ack_and_history(FLAG_CHANNEL_CONTROL),
+                            if player.channel.extended_ack {
+                                player
+                                    .channel
+                                    .rx
+                                    .encode_into(player.channel.rx_bandwidth_bps, &mut feedback)
+                                    .expect("fixed feedback buffer has room for all history words")
+                            } else {
+                                0
+                            },
+                        )
+                    })
             };
-            if let Some((seq, (ack, history))) = pending_ack {
+            if let Some((seq, (ack, history), length)) = pending_ack {
+                let payload = &feedback[..length];
                 let outcome = self.submit_protected_channel_frame(
                     session,
                     destination,
@@ -2652,10 +2689,14 @@ impl<N> WindowsInputManager<N> {
                     seq,
                     ack,
                     history,
-                    &[],
+                    payload,
                     sink,
                 )?;
-                if outcome != (RawSendOutcome::Positive { bytes: CONTROL_HEADER_WIRE_LEN }) {
+                if outcome
+                    != (RawSendOutcome::Positive {
+                        bytes: CONTROL_HEADER_WIRE_LEN + payload.len(),
+                    })
+                {
                     return Err(Error::IncompleteSubmit(outcome));
                 }
                 if let Some(player) = self
@@ -2666,6 +2707,7 @@ impl<N> WindowsInputManager<N> {
                 {
                     player.channel.advance_next_sequence();
                     player.channel.rx_reliable_pending = 0;
+                    player.channel.extended_ack_pending = false;
                     player.channel.last_tx_us = now_us;
                 }
                 last_outcome = Some(outcome);
@@ -2685,7 +2727,7 @@ impl<N> WindowsInputManager<N> {
     ) -> Result<DisconnectCompletionToken, JoinChallengeOutputError<()>> {
         use JoinChallengeOutputError as Error;
 
-        let Some(SocketAddr::V4(peer)) = self.owner.sessions.peer(session) else {
+        let Some(peer) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
         if self.owner.established_for_source(peer).map(|(_, id)| id) != Some(session) {
@@ -2737,7 +2779,7 @@ impl<N> WindowsInputManager<N> {
         sink: &mut S,
     ) -> Result<DisconnectCompletionOutcome, JoinChallengeOutputError<()>> {
         let token = self.enqueue_server_disconnect(session, reason)?;
-        let Some(SocketAddr::V4(destination)) = self.owner.sessions.peer(session) else {
+        let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(JoinChallengeOutputError::PeerUnavailable);
         };
         let Some((seq, ack, history)) = self
@@ -2785,7 +2827,7 @@ impl<N> WindowsInputManager<N> {
 
     fn reply_to_join_challenge<R: ReplySink, C: ProcessedServices>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         request: &[u8],
         context: ServiceContext,
         crypto: &mut WindowsHandshakeCrypto<'_>,
@@ -2830,7 +2872,7 @@ impl<N> WindowsInputManager<N> {
             return Ok(None);
         }
         if self.owner.established_for_source(source) != selected
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(source))
+            || self.owner.sessions.peer(session) != Some(source)
         {
             return Err(Error::PeerUnavailable);
         }
@@ -2875,7 +2917,7 @@ impl<N> WindowsInputManager<N> {
 
     fn check_join_request(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
         compatibility: JoinCompatibility,
@@ -2905,7 +2947,7 @@ impl<N> WindowsInputManager<N> {
             return Err(JoinRequestError::PeerUnavailable);
         };
         if self.owner.established_for_source(source) != receive.selected
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(source))
+            || self.owner.sessions.peer(session) != Some(source)
         {
             return Err(JoinRequestError::PeerUnavailable);
         }
@@ -2991,20 +3033,12 @@ impl<N> WindowsInputManager<N> {
         preferred_key: u32,
         now_us: u64,
     ) -> Result<(PacketBuffer, [u8; 12]), JoinRequestError> {
-        let active_pending = self
-            .owner
-            .bindings
-            .established
-            .iter()
-            .filter(|binding| {
-                self.owner
-                    .sessions
-                    .get(binding.id)
-                    .and_then(|entry| entry.pending_player.as_ref())
-                    .is_some()
-            })
-            .count();
-        if active_pending >= self.owner.sessions.capacity() {
+        if self.auth_queue.waiting.len()
+            >= self
+                .auth_queue
+                .max_waiting
+                .saturating_add(self.available_auth_slots())
+        {
             return Err(JoinRequestError::AuthQueueFull);
         }
         if self
@@ -3037,7 +3071,8 @@ impl<N> WindowsInputManager<N> {
             // Fresh Basic Attach state from the server's matched path.
             channel: MatchedJoinChannel::new(now_us),
             queue_phase: LoginQueuePhase::Waiting,
-            player_login_sent: false,
+            reported_position: None,
+            login_progress: LoginProgress::State,
             pending_disconnect: None,
             ticket_reassembler: AuthTicketReassembler::new(),
             segmented_rx: SegmentedDataReceiver::new(),
@@ -3064,19 +3099,24 @@ impl<N> WindowsInputManager<N> {
             .get_mut(session)
             .ok_or(JoinRequestError::PeerUnavailable)?
             .pending_player = Some(player);
+        self.auth_queue.waiting.push_back(session);
         Ok((packet, payload))
     }
 
     fn handle_pending_channel_frame<R: ReplySink>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
         now_us: u64,
         delay_us: u32,
         sink: &mut R,
     ) -> Result<
-        Option<(MatchedControlHeader, MatchedControlDisposition, Option<RawSendOutcome>)>,
+        Option<(
+            MatchedControlHeader,
+            MatchedControlDisposition,
+            Option<RawSendOutcome>,
+        )>,
         PendingChannelFailure<R::Error>,
     > {
         let Some(header) = MatchedControlHeader::decode(frame) else {
@@ -3092,7 +3132,7 @@ impl<N> WindowsInputManager<N> {
             return Ok(None);
         };
         if self.owner.established_for_source(source) != receive.selected
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(source))
+            || self.owner.sessions.peer(session) != Some(source)
         {
             return Ok(None);
         }
@@ -3105,9 +3145,39 @@ impl<N> WindowsInputManager<N> {
             return Ok(None);
         };
 
+        // Reject malformed control blocks before they can acknowledge data,
+        // advance the receive window, or refresh the inactivity clock.
+        let payload = &frame[24..];
+        let extension = if header.flags & (FLAG_CHANNEL_CONTROL | FLAG_BYPASS_CONTROL)
+            == FLAG_CHANNEL_CONTROL
+            && !payload.is_empty()
+            && (payload.starts_with(&EXTENDED_ACK_CONTROL_ID.to_le_bytes())
+                || EXTENDED_ACK_CONTROL_ID.to_le_bytes().starts_with(payload))
+        {
+            Some(
+                ExtendedAck::decode(payload).ok_or(PendingChannelFailure::Request(
+                    JoinRequestError::InvalidExtendedAck,
+                ))?,
+            )
+        } else {
+            None
+        };
+
         // 1. Duplicate / below-floor sequence gate: drop without refreshing
         //    last_verified_recv_us, updating ack/RTT state, or replying 0x0400.
         if player.channel.is_duplicate_or_below_floor(header.sequence) {
+            // The prior ACK may have been lost. Repeat feedback only for a
+            // known reliable sequence, without delivering its payload twice.
+            if header.flags & (FLAG_RELIABLE | FLAG_BYPASS_CONTROL) == FLAG_RELIABLE
+                && player.channel.rx.contains(header.sequence)
+                && player
+                    .channel
+                    .rx
+                    .offset(header.sequence)
+                    .is_some_and(|k| k < player.channel.receive_width())
+            {
+                player.channel.schedule_ack();
+            }
             return Ok(Some((
                 header,
                 MatchedControlDisposition::DuplicateOrBelowFloorDropped,
@@ -3127,23 +3197,19 @@ impl<N> WindowsInputManager<N> {
             return Ok(None);
         }
 
-        // 3. Normal verified channel update (+0x1eb0, RX window, outbound ACK/RTT).
+        // Opt in only on this verified session generation. Ordinary peers
+        // continue to receive the original 24-byte control header.
+        player.channel.extended_ack |= extension.is_some();
+        // Include the encrypted datagram footer and authentication overhead.
+        player
+            .channel
+            .sample_receive_rate(frame.len() + 2 + 40, now_us);
         player
             .channel
             .record_rx(header.sequence, header.flags, now_us);
-        player.channel.process_inbound_acks(header, now_us);
-
-        // Fail-closed boundary for unverified extended-ACK control blocks.
-        // Ordered game payloads (`FLAG_ORDERED` + `payload_length > 0`) retain
-        // RX/ACK/sideband updates here and are routed to `OutputDisposition::GameMessage`.
-        if header.flags & FLAG_CHANNEL_CONTROL != 0
-            && header.payload_length >= 20
-            && frame[24..28] == EXTENDED_ACK_CONTROL_ID.to_le_bytes()
-        {
-            return Err(PendingChannelFailure::Request(
-                JoinRequestError::UnsupportedExtendedAck,
-            ));
-        }
+        player
+            .channel
+            .process_inbound_acks(header, extension, now_us);
 
         // 4. Reply-required (0x0200 -> 0x0400) vs channel-state-only update.
         if header.requests_control_ack() {
@@ -3162,9 +3228,11 @@ impl<N> WindowsInputManager<N> {
                     sink,
                 )
                 .map_err(PendingChannelFailure::Reply)?;
-            if outcome != (RawSendOutcome::Positive {
-                bytes: CONTROL_HEADER_WIRE_LEN,
-            }) {
+            if outcome
+                != (RawSendOutcome::Positive {
+                    bytes: CONTROL_HEADER_WIRE_LEN,
+                })
+            {
                 return Err(PendingChannelFailure::Reply(
                     JoinChallengeOutputError::IncompleteSubmit(outcome),
                 ));
@@ -3179,7 +3247,7 @@ impl<N> WindowsInputManager<N> {
                 player.channel.rx_reliable_pending = 0;
                 player.channel.last_tx_us = now_us;
             }
-            if header.payload_length == 0 {
+            if header.payload_length == 0 || extension.is_some() {
                 return Ok(Some((
                     header,
                     MatchedControlDisposition::RttEchoReplied,
@@ -3202,7 +3270,7 @@ impl<N> WindowsInputManager<N> {
 
     fn verified_pending_session(
         &self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         context: ServiceContext,
     ) -> Result<SessionId, JoinRequestError> {
         let receive = context.input.receive;
@@ -3215,7 +3283,7 @@ impl<N> WindowsInputManager<N> {
             return Err(JoinRequestError::PeerUnavailable);
         };
         if self.owner.established_for_source(source) != receive.selected
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(source))
+            || self.owner.sessions.peer(session) != Some(source)
             || !self
                 .owner
                 .sessions
@@ -3229,7 +3297,7 @@ impl<N> WindowsInputManager<N> {
 
     fn push_pending_ticket_fragment<'a>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &'a [u8],
         context: ServiceContext,
     ) -> Result<Option<(SessionId, AuthTicketFragment<'a>, TicketAssemblyStatus)>, JoinRequestError>
@@ -3259,7 +3327,7 @@ impl<N> WindowsInputManager<N> {
 
     fn reject_pending_ticket(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
     ) -> Result<(), JoinRequestError> {
@@ -3276,7 +3344,7 @@ impl<N> WindowsInputManager<N> {
 
     fn handle_pending_ticket_auth(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
     ) -> Result<Option<OutputDisposition>, JoinRequestError> {
@@ -3347,7 +3415,7 @@ impl<N> WindowsInputManager<N> {
 
     fn handle_pending_disconnect_message(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
     ) -> Result<Option<(SessionId, u32, u8)>, JoinRequestError> {
@@ -3378,7 +3446,7 @@ impl<N> WindowsInputManager<N> {
 
     fn handle_pending_segmented_data(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
     ) -> Result<Option<(SessionId, SegmentedMessageSummary)>, JoinRequestError> {
@@ -3417,7 +3485,7 @@ impl<N> WindowsInputManager<N> {
     /// fragments on independent `normal` vs `FLAG_URGENT` lanes (`DayZServer_x64.exe!0x1408B8870`).
     fn extract_pending_game_message(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         frame: &[u8],
         context: ServiceContext,
         now_us: u64,
@@ -3438,7 +3506,7 @@ impl<N> WindowsInputManager<N> {
             return Ok(None);
         };
         if self.owner.established_for_source(source) != receive.selected
-            || self.owner.sessions.peer(session) != Some(SocketAddr::V4(source))
+            || self.owner.sessions.peer(session) != Some(source)
         {
             return Ok(None);
         }
@@ -3545,9 +3613,7 @@ impl<N> WindowsInputManager<N> {
                 .push((req.expected_steam_id, req.request_id));
         }
         self.admission_gate.retire_session(id);
-        if self.auth_queue.waiting == Some(id) {
-            self.auth_queue.waiting = self.next_waiting_session(Some(id));
-        }
+        self.auth_queue.waiting.retain(|&queued| queued != id);
         if self.auth_queue.active == Some(id) {
             self.auth_queue.active = self.owner.bindings.established.iter().find_map(|binding| {
                 if binding.id == id {
@@ -3565,7 +3631,7 @@ impl<N> WindowsInputManager<N> {
         if self
             .cache
             .target
-            .is_some_and(|source| HandshakePeer::from_ipv4(source).same_identity(peer))
+            .is_some_and(|source| HandshakePeer::from(source).same_identity(peer))
         {
             self.cache.target = None;
             self.cache.count = 0;
@@ -3583,7 +3649,7 @@ enum PendingChannelFailure<E> {
 impl<N: ControlNotifier> WindowsInputManager<N> {
     fn effects<R: ReplySink, C: ProcessedServices>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         input: InputOutcome,
         handler: Option<HandlerOutput>,
         output: &[u8],
@@ -3678,7 +3744,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                     })?;
                 self.outer
                     .register(
-                        HandshakePeer::from_ipv4(source),
+                        HandshakePeer::from(source),
                         result.metadata.association,
                     )
                     .map_err(|error| {
@@ -3743,7 +3809,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
 
     pub fn process_with_policy<R: ReplySink, C: ProcessedServices>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         policy: &mut dyn super::miss_admission::MissAdmissionPolicy,
         crypto: &mut WindowsHandshakeCrypto<'_>,
         input: &[u8],
@@ -3771,7 +3837,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
 
     pub fn process_with_policy_at<R: ReplySink, C: ProcessedServices>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         policy: &mut dyn super::miss_admission::MissAdmissionPolicy,
         crypto: &mut WindowsHandshakeCrypto<'_>,
         input: &[u8],
@@ -3802,7 +3868,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
     #[allow(clippy::too_many_arguments)]
     pub fn process_with_policy_borrowed<'a, R: ReplySink, C: ProcessedServices>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         policy: &mut dyn super::miss_admission::MissAdmissionPolicy,
         crypto: &mut WindowsHandshakeCrypto<'_>,
         input: &[u8],
@@ -3832,7 +3898,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
     #[allow(clippy::too_many_arguments)]
     pub fn process_with_policy_borrowed_at<'a, R: ReplySink, C: ProcessedServices>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         policy: &mut dyn super::miss_admission::MissAdmissionPolicy,
         crypto: &mut WindowsHandshakeCrypto<'_>,
         input: &[u8],
@@ -3939,7 +4005,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                         handler,
                         outer_metadata: self
                             .outer
-                            .by_peer(HandshakePeer::from_ipv4(request.source)),
+                            .by_peer(HandshakePeer::from(request.source)),
                     };
                     // The validator already proved this readable logical extent.
                     let request_bytes = &mut output[..*count as usize];
@@ -4126,6 +4192,7 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                                     // The consumed challenge still requires a fresh BBBA.
                                     if let Some(entry) = self.owner.sessions.get_mut(session) {
                                         entry.pending_player = None;
+                                        self.auth_queue.waiting.retain(|&id| id != session);
                                     }
                                 } else {
                                     if let Some(player) = self
@@ -4138,9 +4205,6 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                                             .channel
                                             .track_reliable_outbound(1, 0xc001, &payload, now_us);
                                         player.channel.rx_reliable_pending = 0;
-                                    }
-                                    if self.auth_queue.waiting.is_none() {
-                                        self.auth_queue.waiting = Some(session);
                                     }
                                 }
                                 Some(result.map_err(|error| {

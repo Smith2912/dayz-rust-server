@@ -16,6 +16,17 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptImportKeyPair, BCryptOpenAlgorithmProvider,
 };
 
+// Wine 11 requires a valid label pointer even with cbLabel == 0. The
+// caller keeps storage live across the synchronous CNG call. The OAEP
+// label remains the empty byte string on both Windows and Wine.
+fn oaep_sha256(empty_label: &mut u8) -> BCRYPT_OAEP_PADDING_INFO {
+    BCRYPT_OAEP_PADDING_INFO {
+        pszAlgId: BCRYPT_SHA256_ALGORITHM,
+        pbLabel: empty_label,
+        cbLabel: 0,
+    }
+}
+
 /// Errors admitting a Rust-owned public key; these are not DayZ return codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicKeyImportError {
@@ -103,11 +114,8 @@ impl KeyHandle {
         if capacity > buffer.len() as u64 {
             return Err(RsaDecodeSafetyError::InvalidCapacity);
         }
-        let padding = BCRYPT_OAEP_PADDING_INFO {
-            pszAlgId: BCRYPT_SHA256_ALGORITHM,
-            pbLabel: core::ptr::null_mut(),
-            cbLabel: 0,
-        };
+        let mut empty_label = 0;
+        let padding = oaep_sha256(&mut empty_label);
         let mut bytes = 0;
         // SAFETY: owned key and provider remain alive, both input/output
         // extents fit this allocation, and CNG permits identical pointers.
@@ -345,11 +353,8 @@ impl OwnedRsaKeyPair {
         if capacity > buffer.len() as u64 {
             return Err(RsaDecodeSafetyError::InvalidCapacity);
         }
-        let padding = BCRYPT_OAEP_PADDING_INFO {
-            pszAlgId: BCRYPT_SHA256_ALGORITHM,
-            pbLabel: core::ptr::null_mut(),
-            cbLabel: 0,
-        };
+        let mut empty_label = 0;
+        let padding = oaep_sha256(&mut empty_label);
         let mut bytes = 0;
         // SAFETY: owned finalized key and retained algorithm; initialized exact
         // SDK padding structure and ULONG. Both input and output extents fit
@@ -659,11 +664,8 @@ mod tests {
         let key = binding.right().unwrap();
         let mut plain = fixtures::material().to_vec();
         plain.extend_from_slice(&[0x20, 72]);
-        let padding = BCRYPT_OAEP_PADDING_INFO {
-            pszAlgId: BCRYPT_SHA256_ALGORITHM,
-            pbLabel: core::ptr::null_mut(),
-            cbLabel: 0,
-        };
+        let mut empty_label = 0;
+        let padding = oaep_sha256(&mut empty_label);
         for mode in [HashMode::Ephemeral, HashMode::Reusable] {
             let mut local = [0; 512];
             let mut size = 0;
@@ -726,11 +728,8 @@ mod tests {
         // Synthetic local content, not a proposed peer key record format.
         let plain = b"owned local OAEP input\x20\x16";
         assert_eq!(plain.len() - 2, 0x16);
-        let padding = BCRYPT_OAEP_PADDING_INFO {
-            pszAlgId: BCRYPT_SHA256_ALGORITHM,
-            pbLabel: core::ptr::null_mut(),
-            cbLabel: 0,
-        };
+        let mut empty_label = 0;
+        let padding = oaep_sha256(&mut empty_label);
         let mut cipher = [0_u8; EXPORT_SCRATCH_BYTES];
         let mut cipher_len = 0;
         // SAFETY: actual owned RSA key, exact known plaintext/cipher extents and

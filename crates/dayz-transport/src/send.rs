@@ -6,11 +6,12 @@ use std::{
     error::Error,
     fmt,
     mem::size_of,
-    net::{SocketAddrV4, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     os::windows::io::AsRawSocket,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, SOCKADDR, SOCKADDR_IN, SOCKET, WSAEWOULDBLOCK, WSAGetLastError, sendto,
+    AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, WSAEWOULDBLOCK,
+    WSAGetLastError, sendto,
 };
 
 /// A positive local submission count or a nonblocking would-block result.
@@ -51,7 +52,7 @@ trait SendBackend {
     fn send(
         &mut self,
         input: &[u8],
-        destination: &SOCKADDR_IN,
+        destination: &SOCKADDR_INET,
         flags: i32,
         address_len: i32,
     ) -> BackendResult;
@@ -65,7 +66,7 @@ impl SendBackend for SocketBackend<'_> {
     fn send(
         &mut self,
         input: &[u8],
-        destination: &SOCKADDR_IN,
+        destination: &SOCKADDR_INET,
         flags: i32,
         address_len: i32,
     ) -> BackendResult {
@@ -78,7 +79,7 @@ impl SendBackend for SocketBackend<'_> {
                 input.as_ptr(),
                 input.len() as i32,
                 flags,
-                (destination as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                (destination as *const SOCKADDR_INET).cast::<SOCKADDR>(),
                 address_len,
             )
         };
@@ -97,26 +98,42 @@ fn clamped_length(length: usize) -> usize {
     length.min(i32::MAX as usize)
 }
 
-fn socket_address(destination: SocketAddrV4) -> SOCKADDR_IN {
-    let mut address = SOCKADDR_IN {
-        sin_family: AF_INET,
-        sin_port: destination.port().to_be(),
-        ..SOCKADDR_IN::default()
-    };
-    // Writing a union integer view is safe; from_ne_bytes preserves the four
-    // IPv4 octets in memory regardless of host byte order.
-    address.sin_addr.S_un.S_addr = u32::from_ne_bytes(destination.ip().octets());
-    address
+fn socket_address(destination: SocketAddr) -> (SOCKADDR_INET, i32) {
+    match destination {
+        SocketAddr::V4(addr) => {
+            let mut raw = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: addr.port().to_be(),
+                ..Default::default()
+            };
+            raw.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.ip().octets());
+            (SOCKADDR_INET { Ipv4: raw }, size_of::<SOCKADDR_IN>() as i32)
+        }
+        SocketAddr::V6(addr) => {
+            let mut raw = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: addr.port().to_be(),
+                sin6_flowinfo: addr.flowinfo().to_be(),
+                ..Default::default()
+            };
+            raw.sin6_addr.u.Byte = addr.ip().octets();
+            raw.Anonymous.sin6_scope_id = addr.scope_id();
+            (
+                SOCKADDR_INET { Ipv6: raw },
+                size_of::<SOCKADDR_IN6>() as i32,
+            )
+        }
+    }
 }
 
 fn send_with_backend(
     backend: &mut impl SendBackend,
-    destination: SocketAddrV4,
+    destination: SocketAddr,
     input: &[u8],
 ) -> Result<RawSendOutcome, RawSendError> {
     let prefix = &input[..clamped_length(input.len())];
-    let address = socket_address(destination);
-    match backend.send(prefix, &address, 0, size_of::<SOCKADDR_IN>() as i32) {
+    let (address, length) = socket_address(destination);
+    match backend.send(prefix, &address, 0, length) {
         BackendResult::Count(count) => {
             if count <= 0 || count as usize > prefix.len() {
                 return Err(RawSendError::InvalidCount {
@@ -150,7 +167,7 @@ fn send_with_backend(
 /// remote delivery, retry, socket lifecycle or game-protocol claim follows.
 pub(crate) fn send_on_socket(
     socket: &UdpSocket,
-    destination: SocketAddrV4,
+    destination: SocketAddr,
     input: &[u8],
 ) -> Result<RawSendOutcome, RawSendError> {
     send_with_backend(&mut SocketBackend { socket }, destination, input)
@@ -165,7 +182,7 @@ mod tests {
         response: BackendResult,
         calls: usize,
         bytes: Vec<u8>,
-        address: Option<SOCKADDR_IN>,
+        address: Option<SOCKADDR_INET>,
         flags: i32,
         address_len: i32,
     }
@@ -185,7 +202,7 @@ mod tests {
         fn send(
             &mut self,
             input: &[u8],
-            destination: &SOCKADDR_IN,
+            destination: &SOCKADDR_INET,
             flags: i32,
             address_len: i32,
         ) -> BackendResult {
@@ -197,8 +214,8 @@ mod tests {
             self.response
         }
     }
-    fn destination() -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 0x1234)
+    fn destination() -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::new(192, 0, 2, 7).into(), 0x1234)
     }
 
     #[test]
@@ -219,7 +236,7 @@ mod tests {
         assert_eq!(backend.bytes, [4, 5, 6]);
         assert_eq!(backend.flags, 0);
         assert_eq!(backend.address_len, 16);
-        let address = backend.address.unwrap();
+        let address = unsafe { backend.address.unwrap().Ipv4 };
         assert_eq!(size_of::<SOCKADDR_IN>(), 16);
         assert_eq!(address.sin_family, AF_INET);
         assert_eq!(address.sin_port.to_ne_bytes(), [0x12, 0x34]);

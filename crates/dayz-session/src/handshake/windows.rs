@@ -82,10 +82,10 @@ type MigrationResult = Result<u64, OwnerStateError<StateSessionError<MigrationCr
 
 impl HandshakeOwner<OwnedPeerKey> {
     /// Receive using the actual established record's owned CNG key and state.
-    /// The supplied bytes/source must come from one fresh positive IPv4 read.
+    /// The supplied bytes/source must come from one fresh positive UDP read.
     pub fn receive_local(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         input: &[u8],
         output: &mut [u8],
         count: &mut u64,
@@ -199,8 +199,8 @@ mod tests {
     };
     use std::rc::Rc;
 
-    fn source(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), port)
+    fn source(port: u16) -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), port)
     }
     fn record(
         state: u32,
@@ -441,7 +441,7 @@ mod tests {
                 );
                 let selection = Selection {
                     id,
-                    peer: HandshakePeer::from_ipv4(source(port)),
+                    peer: HandshakePeer::from(source(port)),
                     pending: PendingSelector(port + 7),
                 };
                 owner
@@ -536,7 +536,7 @@ mod tests {
             let id = admit(&mut owner, 1, 7, record(5, 0x10065, Some(receiver)));
             let selection = Selection {
                 id,
-                peer: HandshakePeer::from_ipv4(source(1)),
+                peer: HandshakePeer::from(source(1)),
                 pending: PendingSelector(7),
             };
             owner
@@ -797,7 +797,7 @@ mod tests {
             assert_eq!(owner.record(id).unwrap().reset_words, [0, 0]);
             assert_eq!(
                 owner.record(id).unwrap().metadata.auxiliary,
-                HandshakePeer::from_ipv4(request.source).0
+                HandshakePeer::from(request.source).auxiliary()
             );
             output.fill(0xaa);
             count = 512;

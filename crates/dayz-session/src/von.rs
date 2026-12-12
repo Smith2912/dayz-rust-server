@@ -18,7 +18,7 @@ pub const FLAG_VON_VOICE: u16 = 0x0008;
 /// Magic prefix (`27 A0 C1 C1`) for inner `VoNMessage` packets (`0xC1C1A027`).
 pub const VON_MESSAGE_MAGIC: u32 = 0xC1C1_A027;
 /// Magic word for `VoNChannel` ACK/feedback frames (`flags & 0x0040`).
-pub const VON_CHANNEL_ACK_MAGIC: u32 = 0xB18A_C212;
+pub use crate::handshake::ack::EXTENDED_ACK_CONTROL_ID as VON_CHANNEL_ACK_MAGIC;
 /// Fixed length of inner `VoNMessage` header (`magic + dpnid + opcode + inner_len`).
 pub const VON_HEADER_LEN: usize = 11;
 /// Client -> Server `opcode = 7` header (`20`B channel header + `4`B `f32 inputRange`).

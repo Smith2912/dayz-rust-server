@@ -15,7 +15,7 @@ use dayz_transport::{
     },
 };
 use std::{
-    net::SocketAddrV4,
+    net::SocketAddr,
     num::NonZeroU8,
     sync::{Arc, Mutex, TryLockError},
 };
@@ -66,7 +66,7 @@ struct State<C> {
 pub enum BoundSource {
     Unavailable,
     Observed {
-        peer: SocketAddrV4,
+        peer: SocketAddr,
         source8: [u8; 8],
     },
 }
@@ -152,7 +152,7 @@ impl<C: PacketClock> ServiceOwner for MaterializingService<C> {
     type Error = MaterializingServiceError<C::Error>;
     fn consume(
         &self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         _context: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -199,8 +199,8 @@ impl<C: PacketClock> ServiceOwner for MaterializingService<C> {
                 }
                 let source_observation = match config.source {
                     BoundSource::Observed { peer, source8 }
-                        if peer == *source
-                            && source8[..6] == HandshakePeer::from_ipv4(peer).0[..6] =>
+                        if peer.is_ipv4() && peer == *source
+                            && source8[..6] == HandshakePeer::from(peer).auxiliary()[..6] =>
                     {
                         SourceObservation::Observed(source8)
                     }
@@ -304,8 +304,8 @@ mod tests {
             outer_metadata: None,
         }
     }
-    fn source() -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), 1234)
+    fn source() -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), 1234)
     }
     fn packet(length: usize, declared: u16, byte: u8) -> Vec<u8> {
         let mut bytes = vec![byte; length];
@@ -507,7 +507,7 @@ mod tests {
             service.inspect(&mut [0; 32]),
             Err(InspectionError::Busy)
         ));
-        let mut source = SocketAddrV4::new([127, 0, 0, 1].into(), 1);
+        let mut source = SocketAddr::new([127, 0, 0, 1].into(), 1);
         let mut data = [0u8; 24];
         assert!(matches!(
             service.consume(&mut source, &mut data, context()),

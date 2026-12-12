@@ -4,13 +4,13 @@ use super::manager_windows::{
     OwnerSelection, ProcessedServices, ServiceContext, ServiceDisposition, ServiceKind, ServiceSkip,
 };
 use crate::service_owners::{ServiceInsertError, ServiceKey, ServiceOwners};
-use std::{net::SocketAddrV4, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 pub trait ServiceOwner {
     type Error;
     fn consume(
         &self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<(), Self::Error>;
@@ -19,14 +19,14 @@ pub trait ServiceOwner {
 /// An explicitly constructed Rust endpoint and its required actual service.
 /// The endpoint is not a recovered native getter or authenticated identity.
 pub struct EndpointService<T> {
-    source: SocketAddrV4,
+    source: SocketAddr,
     service: T,
 }
 impl<T> EndpointService<T> {
-    pub fn new(source: SocketAddrV4, service: T) -> Self {
+    pub fn new(source: SocketAddr, service: T) -> Self {
         Self { source, service }
     }
-    pub fn source(&self) -> SocketAddrV4 {
+    pub fn source(&self) -> SocketAddr {
         self.source
     }
     pub fn service(&self) -> &T {
@@ -37,7 +37,7 @@ impl<T: ServiceOwner> ServiceOwner for EndpointService<T> {
     type Error = T::Error;
     fn consume(
         &self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -49,7 +49,7 @@ pub trait AlternateService {
     type Error;
     fn consume(
         &mut self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<(), Self::Error>;
@@ -64,7 +64,7 @@ impl ServiceOwner for UnavailableServiceOwner {
     type Error = MissingServiceImplementation;
     fn consume(
         &self,
-        _: &mut SocketAddrV4,
+        _: &mut SocketAddr,
         _: &mut [u8],
         _: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -77,7 +77,7 @@ impl AlternateService for UnavailableAlternateService {
     type Error = MissingServiceImplementation;
     fn consume(
         &mut self,
-        _: &mut SocketAddrV4,
+        _: &mut SocketAddr,
         _: &mut [u8],
         _: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -139,14 +139,14 @@ impl<T, A> OwnedProcessedServices<EndpointService<T>, A> {
         owner: Arc<EndpointService<T>>,
     ) -> Result<(), ServiceInsertError<EndpointService<T>>> {
         self.owners
-            .insert(ServiceKey::from_ipv4(owner.source()), owner)
+            .insert(ServiceKey::from(owner.source()), owner)
     }
 
     /// Remove by endpoint key while holding a temporary input lease.
     /// This models the null-output branch, not native locking or destruction timing.
     pub fn unregister_endpoint(&mut self, owner: &Arc<EndpointService<T>>) -> bool {
         let held = Arc::clone(owner);
-        let removed = self.owners.remove(ServiceKey::from_ipv4(held.source()));
+        let removed = self.owners.remove(ServiceKey::from(held.source()));
         let found = removed.is_some();
         drop(removed);
         drop(held);
@@ -159,7 +159,7 @@ impl<O: ServiceOwner, A: AlternateService> ProcessedServices for OwnedProcessedS
     fn consume(
         &mut self,
         kind: ServiceKind,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<ServiceDisposition, Self::Error> {
@@ -182,7 +182,7 @@ impl<O: ServiceOwner, A: AlternateService> ProcessedServices for OwnedProcessedS
         let mut selected = None;
         let found = self
             .owners
-            .lookup_replace(ServiceKey::from_ipv4(*source), &mut selected);
+            .lookup_replace(ServiceKey::from(*source), &mut selected);
         let forced = u16::from_le_bytes([bytes[2], bytes[3]]) & 0x800 != 0;
         let selection = if forced || !found {
             // Acquire fallback before dropping the lookup reference, even when
