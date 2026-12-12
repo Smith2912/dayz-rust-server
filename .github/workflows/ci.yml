@@ -28,3 +28,16 @@ jobs:
 
       - name: Build release server and query probe
         run: cargo build --release --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
+
+  bullet:
+    name: Static collision (Bullet)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Bullet headers and libraries
+        run: sudo apt-get update && sudo apt-get install -y libbullet-dev
+      - name: Exercise native raycasts and sweeps
+        env:
+          BULLET_ROOT: /usr
+        run: cargo test --locked -p dayz-world --lib

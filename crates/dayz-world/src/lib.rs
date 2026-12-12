@@ -19,6 +19,7 @@ pub mod world_runtime;
 pub mod wrp32;
 pub mod wrp32_record;
 pub mod traversal;
+mod static_mesh;
 pub mod wrp_doors;
 pub mod wrp_loader;
 

@@ -75,7 +75,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 1 | Transport, Framing, Crypto & Session Handshake | ✅ Mostly Done | Core `.423` transport, RSA/XOR, CRC-32 batch fix, and `clientState` flow work live; IPv6 & Extended-ACK open |
 | 2 | Auth, PBO Signatures, Query & Anti-Cheat | ✅ Functional (LAN/Direct) | Steam auth, PBO SigVer, `A2S`, BERCon, and server-side AC work; public Steam Master & BattlEye open |
 | 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
-| 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
+| 4 | World, Terrain, Static Doors & NavMesh | 🟡 Retail verification pending | WRP32, multi-wing gates, restart tests, Detour and static triangle collision with optional Bullet. [Coverage and checks](docs/WORLD_COLLISION.md) |
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
 | 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
@@ -116,10 +116,11 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 ### 4. World, Terrain, Static Buildings/Doors & NavMesh
 - ✅ **DONE** — Retail WRP32 terrain heightfield bilinear interpolation (`dayz-world`)
-- ✅ **DONE** — Static P3D `GetDoorIndex` and OBB index (`229` models, `11,476` ChernarusPlus buildings) with `UpdateBuilding(99)` / `InteractBuilding(100)` sync (~90% of doors opening live)
-- ✅ **DONE** — Demand-paged Recast/Detour `.navmesh` (`navmesh.nm`, `94,249` ChernarusPlus tiles), A* + funnel pathing, `move_along_surface`, terrain grounding, and dynamic closed-door blocking
-- 🟡 **PARTIAL / PLAYTEST** — Remaining ~10% edge-case doors / multi-wing gates and full door-state persistence verification across server restarts
-- ⏳ **TODO** — Full Bullet physics / exact P3D collision geometry (doorless buildings, trees, rocks, ladders, and proxies) for raycasts, LOS, and movement collision
+- ✅ **DONE** — Demand-paged Recast/Detour `.navmesh` loading, A* and funnel pathfinding, surface movement, terrain grounding and dynamic door blocking
+- ✅ **TESTED** — Static component resolution, multiple gate leaves and independent animation sources. The server handles direct `InteractBuilding(100)` requests and sends `UpdateBuilding(99)` on entry to the replication radius.
+- ✅ **TESTED** — Door flags and positions for both open and closed portals survive two storage restarts. Older `DR01` and `DR02` records remain readable.
+- ✅ **TESTED** — Rust and optional Bullet raycasts and movement sweeps against synthetic ODOL geometry, including doorless structures, trees, rocks, ladders and transformed proxies
+- 🟡 **RETAIL PLAYTEST** — Verify model coverage, gate animations, movement and navigation across restarts on retail ChernarusPlus. See [collision setup, limits and verification](docs/WORLD_COLLISION.md).
 
 ### 5. Central Economy (CE) Loot, Dynamic Events & Weather
 - ✅ **DONE** — Vanilla XML parsers (`serverDZ.cfg`, `types.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgplayerspawnpoints.xml`, `cfgeconomycore.xml`, `cfgweather.xml`, `*_territories.xml`, `mapgrouppos.xml`, `mapgroupproto.xml`)

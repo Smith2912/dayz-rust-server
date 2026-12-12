@@ -7654,6 +7654,17 @@ fn static_wrp_door_action_and_live_infected_locomotion() {
         "expected UpdateBuilding(99) with static WRP door phase 0.0 on close"
     );
 
+    // Message 100 addresses logical doors directly. It must never use
+    // ViewGeometry component 56 as a fallback for an invalid door index.
+    for (door, expected) in [(0, true), (56, true), (-1, true), (0, false)] {
+        let pkt = ReplicationMessage::InteractBuilding(
+            dayz_world::replication_wire::InteractBuildingMsg { building: static_oid, door },
+        ).encode_framed().unwrap();
+        coord.handle_game_message(&mut input, peers[0].session, peers[0].source, &pkt, &journal);
+        assert_eq!(coord.static_door_states[&static_oid], [expected, false]);
+    }
+    assert_eq!(coord.door_events_broadcast, 4);
+
     // Spawn a nearby infected, let bubble replicate it, clear spawn protection, and verify animated chase!
     let zmb_id = coord
         .creature_ai
