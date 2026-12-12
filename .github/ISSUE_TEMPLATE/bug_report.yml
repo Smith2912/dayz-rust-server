@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a crash, protocol mismatch, gameplay bug, or server regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please **never** attach copyrighted Bohemia Interactive assets (`.pbo`, `.wrp`, `.nm`, `.p3d`, `.exe`, `.dll`, retail `.c` dumps), private keys, RCON passwords, or real player SteamIDs.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug or client/server issue.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Client / Server Version & Commit
+      description: E.g., DayZ 1.30.164446 client, commit SHA on `main`
+      placeholder: "DayZ 1.30.164446 / main"
+    validations:
+      required: true
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      options:
+        - Transport / Handshake / Session
+        - Query (A2S) / Launcher / Steam Auth
+        - Wire Protocol / Replication
+        - World / Doors / NavMesh / Terrain
+        - Central Economy / Loot / Events
+        - Player / Inventory / Actions / Survival
+        - Combat / Firearms / Ballistics
+        - Infected AI / Wildlife
+        - Crafting / Fireplaces / Base Building
+        - Vehicles
+        - Persistence / Modding / Enforce VM
+        - CLI / Ops / Build
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Clear steps to reproduce the issue on a local server.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Server Log Output
+      description: Paste only clean log excerpts (scrub local paths/SteamIDs first).
+      render: text

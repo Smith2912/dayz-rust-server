@@ -1,0 +1,2314 @@
+//! Full DayZ 1.30 `ActionConstructor` (`338` retail actions) and `ActionManagerServer` UDT decoder/state machine.
+
+use dayz_enforce::ConsumableEffect;
+use dayz_world::replication_wire::{
+    AT_WPN_ATTACH_MAGAZINE, AT_WPN_DETACH_MAGAZINE, AT_WPN_LOAD_BULLET,
+    AT_WPN_LOAD_MULTI_BULLETS_START, AT_WPN_SWAP_MAGAZINE, INPUT_UDT_ADVANCED_PLACEMENT,
+    INPUT_UDT_GESTURE, INPUT_UDT_HAND_REMOTE_EVENT, INPUT_UDT_INVENTORY,
+    INPUT_UDT_INVENTORY_CHECK, INPUT_UDT_ITEM_MANIPULATION, INPUT_UDT_MELEE_TARGET,
+    INPUT_UDT_QUICKABARSHORTCUT, INPUT_UDT_RESET_ADS, INPUT_UDT_STANDARD_ACTION_END_REQUEST,
+    INPUT_UDT_STANDARD_ACTION_INPUT_END, INPUT_UDT_STANDARD_ACTION_START,
+    INPUT_UDT_UNDERGROUND_SYNC, INPUT_UDT_USER_MUTE_XBOX, INPUT_UDT_WEAPON_ACTION,
+    INPUT_UDT_WEAPON_LIFT_EVENT, INPUT_UDT_WEAPON_REMOTE_EVENT,
+};
+use dayz_world::wire_codec::{ParamsReader, ParamsWriter};
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const CMD_ACTIONINT_INTERRUPT: i32 = -2;
+#[allow(dead_code)]
+pub(super) const CMD_ACTIONINT_END: i32 = 0;
+#[allow(dead_code)]
+pub(super) const CMD_ACTIONINT_FINISH: i32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActionCategory {
+    OpenDoor,
+    CloseDoor,
+    LockedDoor,
+    OpenFence,
+    CloseFence,
+    TakeItem,
+    TakeItemToHands,
+    DropItem,
+    SwapItem,
+    Eat,
+    Drink,
+    DrinkWell,
+    DrinkPond,
+    BandageSelf,
+    BandageTarget,
+    ForceFeedTarget,
+    EatSnow,
+    MedicalInjectable,
+    WashHands,
+    EnterLadder,
+    ExitLadder,
+    Craft,
+    PlaceFireplace,
+    IgniteFireplace,
+    ExtinguishFireplace,
+    CookOnStick,
+    BuildOrDismantle,
+    RepairItem,
+    FirearmAction,
+    Splint,
+    Restrain,
+    Unrestrain,
+    GiveBloodOrSaline,
+    CheckPulse,
+    ComboLockDial,
+    VehicleGetIn,
+    VehicleGetOut,
+    VehicleSwitchSeat,
+    VehicleStartEngine,
+    VehicleStopEngine,
+    VehicleFillFluid,
+    VehicleDoor,
+    VehicleLights,
+    VehicleHorn,
+    VehiclePush,
+    VehicleRepair,
+    OpenItem,
+    TurnOnInHands,
+    TurnOffInHands,
+    UnpinOrArmExplosive,
+    PinExplosive,
+    GenericSingleUse,
+    GenericInteract,
+    GenericContinuous,
+}
+
+impl ActionCategory {
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenDoor => "OpenDoor",
+            Self::CloseDoor => "CloseDoor",
+            Self::LockedDoor => "LockedDoor",
+            Self::OpenFence => "OpenFence",
+            Self::CloseFence => "CloseFence",
+            Self::TakeItem => "TakeItem",
+            Self::TakeItemToHands => "TakeItemToHands",
+            Self::DropItem => "DropItem",
+            Self::SwapItem => "SwapItem",
+            Self::Eat => "Eat",
+            Self::Drink => "Drink",
+            Self::DrinkWell => "DrinkWell",
+            Self::DrinkPond => "DrinkPond",
+            Self::BandageSelf => "BandageSelf",
+            Self::BandageTarget => "BandageTarget",
+            Self::ForceFeedTarget => "ForceFeedTarget",
+            Self::EatSnow => "EatSnow",
+            Self::MedicalInjectable => "MedicalInjectable",
+            Self::WashHands => "WashHands",
+            Self::EnterLadder => "EnterLadder",
+            Self::ExitLadder => "ExitLadder",
+            Self::Craft => "Craft",
+            Self::PlaceFireplace => "PlaceFireplace",
+            Self::IgniteFireplace => "IgniteFireplace",
+            Self::ExtinguishFireplace => "ExtinguishFireplace",
+            Self::CookOnStick => "CookOnStick",
+            Self::BuildOrDismantle => "BuildOrDismantle",
+            Self::RepairItem => "RepairItem",
+            Self::FirearmAction => "FirearmAction",
+            Self::Splint => "Splint",
+            Self::Restrain => "Restrain",
+            Self::Unrestrain => "Unrestrain",
+            Self::GiveBloodOrSaline => "GiveBloodOrSaline",
+            Self::CheckPulse => "CheckPulse",
+            Self::ComboLockDial => "ComboLockDial",
+            Self::VehicleGetIn => "VehicleGetIn",
+            Self::VehicleGetOut => "VehicleGetOut",
+            Self::VehicleSwitchSeat => "VehicleSwitchSeat",
+            Self::VehicleStartEngine => "VehicleStartEngine",
+            Self::VehicleStopEngine => "VehicleStopEngine",
+            Self::VehicleFillFluid => "VehicleFillFluid",
+            Self::VehicleDoor => "VehicleDoor",
+            Self::VehicleLights => "VehicleLights",
+            Self::VehicleHorn => "VehicleHorn",
+            Self::VehiclePush => "VehiclePush",
+            Self::VehicleRepair => "VehicleRepair",
+            Self::OpenItem => "OpenItem",
+            Self::TurnOnInHands => "TurnOnInHands",
+            Self::TurnOffInHands => "TurnOffInHands",
+            Self::UnpinOrArmExplosive => "UnpinOrArmExplosive",
+            Self::PinExplosive => "PinExplosive",
+            Self::GenericSingleUse => "GenericSingleUse",
+            Self::GenericInteract => "GenericInteract",
+            Self::GenericContinuous => "GenericContinuous",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(super) struct ActionMeta {
+    pub ci_id: i32,
+    pub ascii_id: i32,
+    pub name: &'static str,
+    pub category: ActionCategory,
+    pub use_main_item: bool,
+    pub has_target: bool,
+    pub use_proxies: bool,
+    pub use_ack: bool,
+    pub default_duration_ms: u64,
+}
+
+pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
+    ActionMeta { ci_id: 0, ascii_id: 0, name: "ActionOpen", category: ActionCategory::OpenItem, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 1, ascii_id: 1, name: "ActionClose", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 2, ascii_id: 2, name: "ActionConsumeSingle", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 3, ascii_id: 3, name: "ActionForceConsumeSingle", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 4, ascii_id: 4, name: "ActionMeasureTemperatureSelf", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 5, ascii_id: 5, name: "ActionMeasureTemperatureTarget", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 6, ascii_id: 6, name: "ActionDisinfectSelf", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 7, ascii_id: 7, name: "ActionDisinfectTarget", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 8, ascii_id: 8, name: "ActionPlugIn", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 9, ascii_id: 9, name: "ActionTogglePlaceObject", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 10, ascii_id: 10, name: "ActionTogglePlaceObjectDigging", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 11, ascii_id: 11, name: "ActionTurnOnWhileInHands", category: ActionCategory::TurnOnInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 12, ascii_id: 12, name: "ActionTurnOffWhileInHands", category: ActionCategory::TurnOffInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 13, ascii_id: 13, name: "ActionPlantSeed", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 14, ascii_id: 14, name: "ActionAttachSeeds", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 15, ascii_id: 15, name: "ActionDisinfectPlantBit", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 16, ascii_id: 16, name: "ActionTurnOnHeatpack", category: ActionCategory::TurnOnInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 17, ascii_id: 17, name: "ActionTurnOnTransmitter", category: ActionCategory::TurnOnInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 18, ascii_id: 18, name: "ActionTurnOffTransmitter", category: ActionCategory::TurnOffInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 19, ascii_id: 19, name: "ActionPlaceFireplaceIndoor", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 20, ascii_id: 20, name: "ActionPlaceOvenIndoor", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 21, ascii_id: 21, name: "ActionCreateIndoorFireplace", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 22, ascii_id: 22, name: "ActionCreateGreenhouseGardenPlot", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 23, ascii_id: 23, name: "ActionCreateIndoorOven", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 24, ascii_id: 24, name: "ActionAttach", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 25, ascii_id: 25, name: "ActionAttachOnProxy", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 26, ascii_id: 26, name: "ActionAttachOnTrap", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 27, ascii_id: 27, name: "ActionPlugTargetIntoThis", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 28, ascii_id: 28, name: "ActionEmptySeedsPack", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 29, ascii_id: 29, name: "ActionInjectSelf", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 30, ascii_id: 30, name: "ActionInjectTarget", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 31, ascii_id: 31, name: "ActionInjectEpinephrineSelf", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 32, ascii_id: 32, name: "ActionInjectEpinephrineTarget", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 33, ascii_id: 33, name: "ActionInjectMorphineSelf", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 34, ascii_id: 34, name: "ActionInjectMorphineTarget", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 35, ascii_id: 35, name: "ActionAttachOnSelection", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 36, ascii_id: 36, name: "ActionTurnOnWeaponFlashlight", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 37, ascii_id: 37, name: "ActionTurnOffWeaponFlashlight", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 38, ascii_id: 38, name: "ActionNextCombinationLockDial", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 39, ascii_id: 39, name: "ActionCombinationLockUnlock", category: ActionCategory::ComboLockDial, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 40, ascii_id: 40, name: "ActionAttachToConstruction", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 41, ascii_id: 41, name: "ActionClapBearTrapWithThisItem", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 42, ascii_id: 42, name: "ActionDisarmMine", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 43, ascii_id: 43, name: "ActionPlaceFireplaceIntoBarrel", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 44, ascii_id: 44, name: "ActionStopEngine", category: ActionCategory::VehicleStopEngine, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 45, ascii_id: 45, name: "ActionStopEngineBoat", category: ActionCategory::VehicleStopEngine, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 46, ascii_id: 46, name: "ActionStopEngineMotorbike", category: ActionCategory::VehicleStopEngine, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 47, ascii_id: 47, name: "ActionUnfoldMap", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 48, ascii_id: 48, name: "ActionFoldMap", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 49, ascii_id: 49, name: "ActionDropItem", category: ActionCategory::DropItem, use_main_item: true, has_target: false, use_proxies: false, use_ack: false, default_duration_ms: 0  },
+    ActionMeta { ci_id: 50, ascii_id: 50, name: "ActionDropItemSimple", category: ActionCategory::DropItem, use_main_item: true, has_target: false, use_proxies: false, use_ack: false, default_duration_ms: 0  },
+    ActionMeta { ci_id: 51, ascii_id: 51, name: "ActionSwitchSeats", category: ActionCategory::VehicleSwitchSeat, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 52, ascii_id: 52, name: "ActionTurnOnHeadtorch", category: ActionCategory::TurnOnInHands, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 53, ascii_id: 53, name: "ActionTurnOffHeadtorch", category: ActionCategory::TurnOffInHands, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 54, ascii_id: 54, name: "ActionTurnOnHelmetFlashlight", category: ActionCategory::GenericSingleUse, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 55, ascii_id: 55, name: "ActionTurnOffHelmetFlashlight", category: ActionCategory::GenericSingleUse, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 56, ascii_id: 56, name: "ActionToggleNVG", category: ActionCategory::GenericSingleUse, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 57, ascii_id: 57, name: "ActionAttachOnTentProxy", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 58, ascii_id: 58, name: "ActionTriggerRemotely", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 59, ascii_id: 59, name: "ActionDisarmExplosive", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 60, ascii_id: 60, name: "ActionDisarmExplosiveWithRemoteDetonator", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 61, ascii_id: 61, name: "ActionDisarmExplosiveWithRemoteDetonatorUnpaired", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 62, ascii_id: 62, name: "ActionEatPillFromBottle", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 63, ascii_id: 63, name: "ActionEatTabletFromWrapper", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 64, ascii_id: 64, name: "ActionWorldCraft", category: ActionCategory::Craft, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 65, ascii_id: 65, name: "ActionCraftImprovisedHandsCover", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 66, ascii_id: 66, name: "ActionCraftImprovisedHeadCover", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 67, ascii_id: 67, name: "ActionCraftImprovisedFeetCover", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 68, ascii_id: 68, name: "ActionCraftImprovisedFaceCover", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 69, ascii_id: 69, name: "ActionCraftImprovisedTorsoCover", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 70, ascii_id: 70, name: "ActionCraftImprovisedLegsCover", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 71, ascii_id: 71, name: "ActionCraftImprovisedEyePatch", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 72, ascii_id: 72, name: "ActionCraftRopeBelt", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 73, ascii_id: 73, name: "ActionDeCraftRopeBelt", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 74, ascii_id: 74, name: "ActionCraftBoneKnife", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 75, ascii_id: 75, name: "ActionCraftArmband", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 76, ascii_id: 76, name: "ActionCraftBoneKnifeEnv", category: ActionCategory::Craft, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 77, ascii_id: 77, name: "ActionCraftStoneKnifeEnv", category: ActionCategory::Craft, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 78, ascii_id: 78, name: "ActionSkinning", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 79, ascii_id: 79, name: "ActionPlaceObject", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 80, ascii_id: 80, name: "ActionDeployObject", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 81, ascii_id: 81, name: "ActionDeployHuntingTrap", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 82, ascii_id: 82, name: "ActionMineTree", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 83, ascii_id: 83, name: "ActionMineBush", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 84, ascii_id: 84, name: "ActionMineRock", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 85, ascii_id: 85, name: "ActionMineRock1H", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 86, ascii_id: 86, name: "ActionDigGardenPlot", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 87, ascii_id: 87, name: "ActionDismantleGardenPlot", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 88, ascii_id: 88, name: "ActionWaterPlant", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 89, ascii_id: 89, name: "ActionFertilizeSlot", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 90, ascii_id: 90, name: "ActionDisinfectPlant", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 91, ascii_id: 91, name: "ActionFillObject", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 92, ascii_id: 92, name: "ActionDefibrilateSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 93, ascii_id: 93, name: "ActionDefibrilateTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 94, ascii_id: 94, name: "ActionTestBloodSelf", category: ActionCategory::CheckPulse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 95, ascii_id: 95, name: "ActionTestBloodTarget", category: ActionCategory::CheckPulse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 96, ascii_id: 96, name: "ActionGiveBloodSelf", category: ActionCategory::GiveBloodOrSaline, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 97, ascii_id: 97, name: "ActionGiveBloodTarget", category: ActionCategory::GiveBloodOrSaline, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 98, ascii_id: 98, name: "ActionGiveSalineSelf", category: ActionCategory::GiveBloodOrSaline, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 99, ascii_id: 99, name: "ActionGiveSalineTarget", category: ActionCategory::GiveBloodOrSaline, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 100, ascii_id: 100, name: "ActionCollectBloodSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 101, ascii_id: 101, name: "ActionCollectBloodTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 102, ascii_id: 102, name: "ActionCollectSampleSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 103, ascii_id: 103, name: "ActionCollectSampleTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 104, ascii_id: 104, name: "ActionCoverHeadSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 105, ascii_id: 105, name: "ActionUncoverHeadSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 106, ascii_id: 106, name: "ActionCoverHeadTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 107, ascii_id: 107, name: "ActionShave", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 108, ascii_id: 108, name: "ActionSplintSelf", category: ActionCategory::Splint, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 109, ascii_id: 109, name: "ActionSplintTarget", category: ActionCategory::Splint, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 110, ascii_id: 110, name: "ActionForceDrink", category: ActionCategory::Drink, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 111, ascii_id: 111, name: "ActionForceFeed", category: ActionCategory::ForceFeedTarget, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 112, ascii_id: 112, name: "ActionForceFeedSmall", category: ActionCategory::ForceFeedTarget, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 113, ascii_id: 113, name: "ActionEatBig", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 114, ascii_id: 114, name: "ActionEatMeat", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 115, ascii_id: 115, name: "ActionEatFruit", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 116, ascii_id: 116, name: "ActionDrink", category: ActionCategory::Drink, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 117, ascii_id: 117, name: "ActionDrinkCookingPot", category: ActionCategory::Drink, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 118, ascii_id: 118, name: "ActionBandageSelf", category: ActionCategory::BandageSelf, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 119, ascii_id: 119, name: "ActionBandageTarget", category: ActionCategory::BandageTarget, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 120, ascii_id: 120, name: "ActionRestrainTarget", category: ActionCategory::Restrain, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 121, ascii_id: 121, name: "ActionRestrainSelf", category: ActionCategory::Restrain, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 122, ascii_id: 122, name: "ActionUnrestrainTarget", category: ActionCategory::Unrestrain, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 123, ascii_id: 123, name: "ActionUnrestrainSelf", category: ActionCategory::Unrestrain, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 124, ascii_id: 124, name: "ActionObtainLiquidBase", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 125, ascii_id: 125, name: "ActionMixMortarAtWater", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 126, ascii_id: 126, name: "ActionMixMortarAtWell", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 127, ascii_id: 127, name: "ActionFillBottleSnow", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 128, ascii_id: 128, name: "ActionUpgradeTorchFromGasPump", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 129, ascii_id: 129, name: "ActionRefuelTorch", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 130, ascii_id: 130, name: "ActionTuneFrequency", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 131, ascii_id: 131, name: "ActionTuneRadioStation", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 132, ascii_id: 132, name: "ActionIgniteFireplaceByAir", category: ActionCategory::IgniteFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 133, ascii_id: 133, name: "ActionLightItemOnFire", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 134, ascii_id: 134, name: "ActionLightItemOnFireWithBlowtorch", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 135, ascii_id: 135, name: "ActionExtinguishFireplaceByLiquid", category: ActionCategory::ExtinguishFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 136, ascii_id: 136, name: "ActionExtinguishFireplaceByExtinguisher", category: ActionCategory::ExtinguishFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 137, ascii_id: 137, name: "ActionSewSelf", category: ActionCategory::BandageSelf, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 138, ascii_id: 138, name: "ActionSewTarget", category: ActionCategory::BandageTarget, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 139, ascii_id: 139, name: "ActionBuryAshes", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 140, ascii_id: 140, name: "ActionCookOnStick", category: ActionCategory::CookOnStick, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 141, ascii_id: 141, name: "ActionFillGeneratorTank", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 142, ascii_id: 142, name: "ActionSawPlanks", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 143, ascii_id: 143, name: "ActionPickUpBricks", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 144, ascii_id: 144, name: "ActionBuryBody", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 145, ascii_id: 145, name: "ActionEatCan", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 146, ascii_id: 146, name: "ActionEatSmallCan", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 147, ascii_id: 147, name: "ActionForceFeedCan", category: ActionCategory::ForceFeedTarget, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 148, ascii_id: 148, name: "ActionWaterGardenSlot", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 149, ascii_id: 149, name: "ActionWringClothes", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 150, ascii_id: 150, name: "ActionWashHandsItemContinuous", category: ActionCategory::WashHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 151, ascii_id: 151, name: "ActionWashHeadItemContinuous", category: ActionCategory::WashHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 152, ascii_id: 152, name: "ActionLoadMagazine", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 153, ascii_id: 153, name: "ActionEmptyMagazine", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 154, ascii_id: 154, name: "ActionBuildPart", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 155, ascii_id: 155, name: "ActionBuildPartHandsGeneric", category: ActionCategory::BuildOrDismantle, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 156, ascii_id: 156, name: "ActionDismantlePart", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 157, ascii_id: 157, name: "ActionDestroyPart", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 158, ascii_id: 158, name: "ActionCPR", category: ActionCategory::MedicalInjectable, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 159, ascii_id: 159, name: "ActionDrinkPondContinuous", category: ActionCategory::DrinkPond, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 160, ascii_id: 160, name: "ActionEatSnowContinuous", category: ActionCategory::EatSnow, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 161, ascii_id: 161, name: "ActionDrinkThroughContinuous", category: ActionCategory::DrinkWell, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 162, ascii_id: 162, name: "ActionDrinkWellContinuousBucket", category: ActionCategory::DrinkWell, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 163, ascii_id: 163, name: "ActionEat", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 164, ascii_id: 164, name: "ActionEatSmall", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 165, ascii_id: 165, name: "ActionMineTreeBark", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 166, ascii_id: 166, name: "ActionDigWorms", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 167, ascii_id: 167, name: "ActionShaveTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 168, ascii_id: 168, name: "ActionDrinkWellContinuous", category: ActionCategory::DrinkWell, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 169, ascii_id: 169, name: "ActionUncoverHeadTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 170, ascii_id: 170, name: "ActionLockDoors", category: ActionCategory::CloseDoor, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 171, ascii_id: 171, name: "ActionUnlockDoors", category: ActionCategory::OpenDoor, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 172, ascii_id: 172, name: "ActionUnpackBox", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 173, ascii_id: 173, name: "ActionWashHandsWater", category: ActionCategory::WashHands, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 174, ascii_id: 174, name: "ActionWashHandsSnow", category: ActionCategory::WashHands, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 175, ascii_id: 175, name: "ActionWashHandsWell", category: ActionCategory::WashHands, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 176, ascii_id: 176, name: "ActionDrinkCan", category: ActionCategory::Drink, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 177, ascii_id: 177, name: "ActionWashHeadWater", category: ActionCategory::WashHands, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 178, ascii_id: 178, name: "ActionWashHeadWell", category: ActionCategory::WashHands, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
+    ActionMeta { ci_id: 179, ascii_id: 179, name: "ActionWetClothingInHandsWater", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 180, ascii_id: 180, name: "ActionWetClothingInHandsWell", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 181, ascii_id: 181, name: "ActionWetClothingFromContainer", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 182, ascii_id: 182, name: "ActionBuildOven", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 183, ascii_id: 183, name: "ActionDismantleOven", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 184, ascii_id: 184, name: "ActionBuildStoneCircle", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 185, ascii_id: 185, name: "ActionDismantleStoneCircle", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 186, ascii_id: 186, name: "ActionFillFuel", category: ActionCategory::VehicleFillFluid, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 187, ascii_id: 187, name: "ActionDrainLiquid", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 188, ascii_id: 188, name: "ActionPourLiquid", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 189, ascii_id: 189, name: "ActionStartEngine", category: ActionCategory::VehicleStartEngine, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 1000  },
+    ActionMeta { ci_id: 190, ascii_id: 190, name: "ActionStartEngineBoat", category: ActionCategory::VehicleStartEngine, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 1000  },
+    ActionMeta { ci_id: 191, ascii_id: 191, name: "ActionStartEngineMotorbike", category: ActionCategory::VehicleStartEngine, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 1000  },
+    ActionMeta { ci_id: 192, ascii_id: 192, name: "ActionRaiseMegaphone", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 193, ascii_id: 193, name: "ActionActivateTrap", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 194, ascii_id: 194, name: "ActionEmptyBottleBase", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 195, ascii_id: 195, name: "ActionEmptyCookingPot", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 196, ascii_id: 196, name: "ActionViewOptics", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 197, ascii_id: 197, name: "ActionToggleNVMode", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 198, ascii_id: 198, name: "ActionViewBinoculars", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 199, ascii_id: 199, name: "ActionFoldBaseBuildingObject", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 200, ascii_id: 200, name: "ActionMountBarbedWire", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 201, ascii_id: 201, name: "ActionUnmountBarbedWire", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 202, ascii_id: 202, name: "ActionDialCombinationLock", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 1200  },
+    ActionMeta { ci_id: 203, ascii_id: 203, name: "ActionDialCombinationLockOnTarget", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 1200  },
+    ActionMeta { ci_id: 204, ascii_id: 204, name: "ActionFillCoolant", category: ActionCategory::VehicleFillFluid, use_main_item: true, has_target: true, use_proxies: true, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 205, ascii_id: 205, name: "ActionFillOil", category: ActionCategory::VehicleFillFluid, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 206, ascii_id: 206, name: "ActionGagSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 207, ascii_id: 207, name: "ActionGagTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 208, ascii_id: 208, name: "ActionUngagSelf", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 209, ascii_id: 209, name: "ActionUngagTarget", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 210, ascii_id: 210, name: "ActionDigInStash", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 211, ascii_id: 211, name: "ActionDigOutStash", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 212, ascii_id: 212, name: "ActionMineBushByHand", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 213, ascii_id: 213, name: "ActionBreakLongWoodenStick", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 214, ascii_id: 214, name: "ActionFishingNew", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 215, ascii_id: 215, name: "ActionRepairTent", category: ActionCategory::RepairItem, use_main_item: true, has_target: true, use_proxies: true, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 216, ascii_id: 216, name: "ActionRepairTentPart", category: ActionCategory::RepairItem, use_main_item: true, has_target: true, use_proxies: true, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 217, ascii_id: 217, name: "ActionRepairPart", category: ActionCategory::RepairItem, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 218, ascii_id: 218, name: "ActionRepairCarPart", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 219, ascii_id: 219, name: "ActionRepairCarPartWithBlowtorch", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 220, ascii_id: 220, name: "ActionRepairMotorbikePart", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 221, ascii_id: 221, name: "ActionRepairMotorbikePartWithBlowTorch", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 222, ascii_id: 222, name: "ActionRepairCarChassis", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 223, ascii_id: 223, name: "ActionRepairMotorbikeChassis", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 224, ascii_id: 224, name: "ActionRepairBoatChassis", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 225, ascii_id: 225, name: "ActionRepairCarChassisWithBlowtorch", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 226, ascii_id: 226, name: "ActionRepairCarEngineWithBlowtorch", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 227, ascii_id: 227, name: "ActionRepairMotorbikeChassisWithBlowtorch", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 228, ascii_id: 228, name: "ActionRepairMotorbikeEngineWithBlowtorch", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 229, ascii_id: 229, name: "ActionRepairBoatEngine", category: ActionCategory::VehicleRepair, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 230, ascii_id: 230, name: "ActionRepairShelter", category: ActionCategory::RepairItem, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 231, ascii_id: 231, name: "ActionRepairItemWithBlowtorch", category: ActionCategory::RepairItem, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 232, ascii_id: 232, name: "ActionLockAttachment", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 233, ascii_id: 233, name: "ActionUnpackGift", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 234, ascii_id: 234, name: "ActionPackGift", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 235, ascii_id: 235, name: "ActionAttachExplosivesTrigger", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 236, ascii_id: 236, name: "ActionArmExplosive", category: ActionCategory::UnpinOrArmExplosive, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 237, ascii_id: 237, name: "ActionTurnValve", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 238, ascii_id: 238, name: "ActionTurnValveUndergroundReservoir", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 239, ascii_id: 239, name: "ActionEatCereal", category: ActionCategory::Eat, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 240, ascii_id: 240, name: "ActionUnlockShippingContainer", category: ActionCategory::OpenDoor, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 241, ascii_id: 241, name: "ActionPullOutPlug", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 242, ascii_id: 242, name: "ActionUnplugThisByCord", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 243, ascii_id: 243, name: "ActionTurnOnWhileOnGround", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 244, ascii_id: 244, name: "ActionTurnOffWhileOnGround", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 245, ascii_id: 245, name: "ActionTurnOnPowerGenerator", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 246, ascii_id: 246, name: "ActionTurnOffPowerGenerator", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 247, ascii_id: 247, name: "ActionTurnOnSpotlight", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 248, ascii_id: 248, name: "ActionTurnOffSpotlight", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 249, ascii_id: 249, name: "ActionRemoveSeed", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 250, ascii_id: 250, name: "ActionRemovePlant", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 251, ascii_id: 251, name: "ActionHarvestCrops", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 252, ascii_id: 252, name: "ActionFoldObject", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 253, ascii_id: 253, name: "ActionRepositionPluggedItem", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 254, ascii_id: 254, name: "ActionTurnOnTransmitterOnGround", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 255, ascii_id: 255, name: "ActionTurnOffTransmitterOnGround", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 256, ascii_id: 256, name: "ActionTuneFrequencyOnGround", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 257, ascii_id: 257, name: "ActionToggleTentOpen", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: true, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 258, ascii_id: 258, name: "ActionPackTent", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: true, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 259, ascii_id: 259, name: "ActionOpenBarrel", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 260, ascii_id: 260, name: "ActionCloseBarrel", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 261, ascii_id: 261, name: "ActionOpenBarrelHoles", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 262, ascii_id: 262, name: "ActionCloseBarrelHoles", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 263, ascii_id: 263, name: "ActionOpenDoors", category: ActionCategory::OpenDoor, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 264, ascii_id: 264, name: "ActionCloseDoors", category: ActionCategory::CloseDoor, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 265, ascii_id: 265, name: "ActionLockedDoors", category: ActionCategory::LockedDoor, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 266, ascii_id: 266, name: "ActionEnterLadder", category: ActionCategory::EnterLadder, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 120_000  },
+    ActionMeta { ci_id: 267, ascii_id: 267, name: "ActionExitLadder", category: ActionCategory::ExitLadder, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 268, ascii_id: 268, name: "ActionGetInTransport", category: ActionCategory::VehicleGetIn, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 269, ascii_id: 269, name: "ActionTakeItem", category: ActionCategory::TakeItem, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 270, ascii_id: 270, name: "ActionDetachPowerSourceFromPanel", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 271, ascii_id: 271, name: "ActionSwapItemToHands", category: ActionCategory::SwapItem, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 272, ascii_id: 272, name: "ActionTakeItemToHands", category: ActionCategory::TakeItemToHands, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 273, ascii_id: 273, name: "ActionOpenCarDoors", category: ActionCategory::VehicleDoor, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 274, ascii_id: 274, name: "ActionCloseCarDoors", category: ActionCategory::VehicleDoor, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 275, ascii_id: 275, name: "ActionOpenCarDoorsOutside", category: ActionCategory::VehicleDoor, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 276, ascii_id: 276, name: "ActionCloseCarDoorsOutside", category: ActionCategory::VehicleDoor, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 277, ascii_id: 277, name: "ActionGetOutTransport", category: ActionCategory::VehicleGetOut, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 278, ascii_id: 278, name: "ActionAnimateSeats", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 279, ascii_id: 279, name: "ActionAnimateMotorbikeSeat", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 280, ascii_id: 280, name: "ActionSidePlateInteract", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 281, ascii_id: 281, name: "ActionDetach", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 282, ascii_id: 282, name: "ActionOpenFence", category: ActionCategory::OpenFence, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 283, ascii_id: 283, name: "ActionCloseFence", category: ActionCategory::CloseFence, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 284, ascii_id: 284, name: "ActionNextCombinationLockDialOnTarget", category: ActionCategory::ComboLockDial, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 285, ascii_id: 285, name: "ActionCheckPulseTarget", category: ActionCategory::CheckPulse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 286, ascii_id: 286, name: "ActionUnpin", category: ActionCategory::UnpinOrArmExplosive, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 287, ascii_id: 287, name: "ActionPin", category: ActionCategory::PinExplosive, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 288, ascii_id: 288, name: "ActionRaiseFlag", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 289, ascii_id: 289, name: "ActionLowerFlag", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 290, ascii_id: 290, name: "ActionDeconstructShelter", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 291, ascii_id: 291, name: "ActionDetachFromTarget", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 292, ascii_id: 292, name: "ActionDetachFromTarget_SpecificSlot_WoodenLogs", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 293, ascii_id: 293, name: "ActionDetachFromTarget_SpecificSlot_WoodenPlanks", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 294, ascii_id: 294, name: "ActionDetachFromTarget_SpecificSlot_MetalSheets", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 295, ascii_id: 295, name: "ActionDetachFromTarget_SpecificSlotsCategory_Barrel", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 296, ascii_id: 296, name: "ActionDetachFromTarget_SpecificSlotsCategory_WoodenCrate", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 297, ascii_id: 297, name: "ActionTakeArrow", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 298, ascii_id: 298, name: "ActionTakeArrowToHands", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 299, ascii_id: 299, name: "ActionOperatePanelPowerStation", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 300, ascii_id: 300, name: "ActionInteractCodeLockItem", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 301, ascii_id: 301, name: "ActionResetCodeOnCodeLock", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 302, ascii_id: 302, name: "ActionDetachBattery", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 303, ascii_id: 303, name: "ActionSwitchLights", category: ActionCategory::VehicleLights, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 304, ascii_id: 304, name: "ActionVehicleHornShort", category: ActionCategory::VehicleHorn, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 305, ascii_id: 305, name: "ActionVehicleHornLong", category: ActionCategory::VehicleHorn, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 306, ascii_id: 306, name: "ActionCarHornShort", category: ActionCategory::VehicleHorn, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 307, ascii_id: 307, name: "ActionCarHornLong", category: ActionCategory::VehicleHorn, use_main_item: false, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 308, ascii_id: 308, name: "ActionPushCar", category: ActionCategory::VehiclePush, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 309, ascii_id: 309, name: "ActionPushBoat", category: ActionCategory::VehiclePush, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 310, ascii_id: 310, name: "ActionPickUpMotorbike", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 311, ascii_id: 311, name: "FirearmActionAttachMagazine", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 312, ascii_id: 312, name: "FirearmActionLoadMultiBullet", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 313, ascii_id: 313, name: "FirearmActionLoadBullet", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 314, ascii_id: 314, name: "ActionLoadMagazineQuick", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 315, ascii_id: 315, name: "FirearmActionAttachMagazineQuick", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 316, ascii_id: 316, name: "FirearmActionMechanicManipulate", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 317, ascii_id: 317, name: "FirearmActionUnjam", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 318, ascii_id: 318, name: "FirearmActionDetachMagazine", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 319, ascii_id: 319, name: "FirearmActionLoadBulletQuick", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 320, ascii_id: 320, name: "FirearmActionLoadMultiBulletQuick", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 321, ascii_id: 321, name: "FirearmActionLoadMultiBulletRadial", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 322, ascii_id: 322, name: "ActionPullBodyFromTransport", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 323, ascii_id: 323, name: "ActionSetAlarmClock", category: ActionCategory::GenericInteract, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 324, ascii_id: 324, name: "ActionTurnOnAlarmClock", category: ActionCategory::GenericInteract, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 325, ascii_id: 325, name: "ActionTurnOffAlarmClock", category: ActionCategory::GenericInteract, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 326, ascii_id: 326, name: "ActionAttachWithSwitch", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 327, ascii_id: 327, name: "ActionSetKitchenTimer", category: ActionCategory::GenericInteract, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 328, ascii_id: 328, name: "ActionResetKitchenTimer", category: ActionCategory::GenericInteract, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 329, ascii_id: 329, name: "ActionUseUndergroundPanel", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 330, ascii_id: 330, name: "ActionUseUndergroundLever", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 331, ascii_id: 331, name: "ActionUnrestrainTargetHands", category: ActionCategory::Unrestrain, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 332, ascii_id: 332, name: "ActionCraftBolts", category: ActionCategory::Craft, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 333, ascii_id: 333, name: "ActionCraftBoltsFeather", category: ActionCategory::Craft, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 334, ascii_id: 334, name: "ActionDeCraftWitchHoodCoif", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 335, ascii_id: 335, name: "ActionDeCraftDrysackBag", category: ActionCategory::Craft, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 336, ascii_id: 336, name: "ActionDummyContinuousRelease", category: ActionCategory::GenericInteract, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 337, ascii_id: 337, name: "ActionConstructionPartInfoContinuous", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+];
+
+/// Look up an `ActionConstructor` entry by DayZ 1.30 `ActionConstructor` insertion index.
+pub(super) fn lookup_action_meta(action_id: i32) -> Option<&'static ActionMeta> {
+    usize::try_from(action_id)
+        .ok()
+        .and_then(|idx| ACTION_CONSTRUCTOR_TABLE.get(idx))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct StandardActionStartPayload {
+    pub action_id: i32,
+    pub main_item_oid: Option<u64>,
+    pub target_oid: Option<u64>,
+    pub target_parent_oid: Option<u64>,
+    pub component_idx: Option<i32>,
+    pub cursor_hit_pos: Option<[f32; 3]>,
+    pub ack_id: Option<i32>,
+    pub recipe_id: Option<i32>,
+    pub part_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct MeleeTargetPayload {
+    pub target_oid: u64,
+    pub hit_pos: [f32; 3],
+    pub hit_zone_idx: i32,
+    pub finisher_type: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct GesturePayload {
+    pub gesture_id: i32,
+    pub cancel_id: i32,
+    pub forced: i32,
+    pub guaranteed: bool,
+    pub random: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) enum WireInventoryLocation {
+    Unknown,
+    Ground {
+        item_oid: u64,
+        position: [f32; 3],
+        dir: [f32; 4],
+    },
+    Attachment {
+        parent_oid: u64,
+        item_oid: u64,
+        slot: i32,
+    },
+    Cargo {
+        parent_oid: u64,
+        item_oid: u64,
+        idx: i32,
+        row: i32,
+        col: i32,
+        flip: bool,
+    },
+    Hands {
+        parent_oid: u64,
+        item_oid: u64,
+    },
+    ProxyCargo {
+        parent_oid: u64,
+        item_oid: u64,
+        idx: i32,
+        row: i32,
+        col: i32,
+        flip: bool,
+    },
+    Vehicle {
+        parent_oid: u64,
+        item_oid: u64,
+        idx: i32,
+    },
+}
+
+impl WireInventoryLocation {
+    #[allow(dead_code)]
+    pub fn item_oid(&self) -> Option<u64> {
+        let oid = match self {
+            Self::Unknown => 0,
+            Self::Ground { item_oid, .. }
+            | Self::Attachment { item_oid, .. }
+            | Self::Cargo { item_oid, .. }
+            | Self::Hands { item_oid, .. }
+            | Self::ProxyCargo { item_oid, .. }
+            | Self::Vehicle { item_oid, .. } => *item_oid,
+        };
+        (oid != 0).then_some(oid)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct InventoryUdtMove {
+    pub item_oid: u64,
+    pub src: Option<WireInventoryLocation>,
+    pub dst: WireInventoryLocation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct InventoryUdtPayload {
+    pub command_type: i32,
+    pub hand_event_id: Option<i32>,
+    pub primary: Option<InventoryUdtMove>,
+    pub secondary: Option<InventoryUdtMove>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum DecodedUdt {
+    StandardActionStart(StandardActionStartPayload),
+    StandardActionEndRequest,
+    StandardActionInputEnd,
+    QuickbarShortcut {
+        slot: i32,
+        item_oid: u64,
+        force: bool,
+    },
+    MeleeTarget {
+        target_oid: u64,
+        component_idx: i32,
+        hit_pos: Option<[f32; 3]>,
+        hit_zone_idx: i32,
+        finisher_type: i32,
+        raw_len: usize,
+    },
+    ItemManipulation { raw: Vec<u8> },
+    WeaponAction {
+        action_id: i32,
+        ack_id: i32,
+        target_mag_oid: Option<u64>,
+        inv_loc: Option<WireInventoryLocation>,
+    },
+    WeaponRemoteEvent {
+        packed_type: i32,
+        event_id: i32,
+        anim_event: i32,
+        player_oid: u64,
+        mag_oid: u64,
+        raw: Vec<u8>,
+    },
+    WeaponLift {
+        lifted: bool,
+        obstruct: f32,
+    },
+    AdvancedPlacement,
+    UserMuteXbox {
+        uid: String,
+        mute: bool,
+    },
+    ResetAds,
+    Inventory { raw: Vec<u8> },
+    HandRemoteEvent { raw: Vec<u8> },
+    Gesture { gesture_id: i32 },
+    InventoryCheck { raw: Vec<u8> },
+    UndergroundSync { raw: Vec<u8> },
+    Unknown { udt_type: i32, raw_hex_prefix: String },
+}
+
+pub(super) fn hex_prefix(bytes: &[u8], limit: usize) -> String {
+    let mut s = String::new();
+    for (i, b) in bytes.iter().take(limit).enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+#[inline]
+fn is_static_wrp_bit63(oid: u64) -> bool {
+    oid != 0 && (oid & (1u64 << 63)) != 0
+}
+
+#[inline]
+fn try_parse_target_tuple(
+    rd: &mut ParamsReader<'_>,
+    use_ack: bool,
+) -> Option<(u64, u64, i32, [f32; 3], Option<i32>)> {
+    let target_oid = rd.read_network_id().ok()?;
+    let target_parent_oid = rd.read_network_id().ok()?;
+    let component_idx = rd.read_int().ok()?;
+    let hit_pos = rd.read_vec3().ok()?;
+    let ack_id = if use_ack { rd.read_int().ok() } else { None };
+    Some((target_oid, target_parent_oid, component_idx, hit_pos, ack_id))
+}
+
+pub(super) fn parse_action_start_params(entry: &[u8]) -> Option<StandardActionStartPayload> {
+    let mut rd = ParamsReader::new(entry);
+    if rd.read_int().ok()? != INPUT_UDT_STANDARD_ACTION_START {
+        return None;
+    }
+    let action_id = rd.read_int().ok()?;
+    let after_action = rd.clone();
+
+    let meta = lookup_action_meta(action_id);
+    if let Some(m) = meta {
+        let mut r = after_action.clone();
+        let main_item_oid = if m.use_main_item {
+            r.read_network_id().ok()
+        } else {
+            None
+        };
+        if m.has_target {
+            if action_id == 159
+                || action_id == 161
+                || matches!(m.category, ActionCategory::DrinkPond | ActionCategory::DrinkWell)
+            {
+                let mut r_extra = r.clone();
+                if let Some((target_oid, target_parent_oid, component_idx, _hit_pos, _)) =
+                    try_parse_target_tuple(&mut r_extra, false)
+                    && let Ok(extra_pos) = r_extra.read_vec3()
+                {
+                    let ack_id = if m.use_ack {
+                        r_extra.read_int().ok()
+                    } else {
+                        None
+                    };
+                    if r_extra.is_empty() {
+                        return Some(StandardActionStartPayload {
+                            action_id,
+                            main_item_oid,
+                            target_oid: Some(target_oid),
+                            target_parent_oid: Some(target_parent_oid),
+                            component_idx: Some(component_idx),
+                            cursor_hit_pos: Some(extra_pos),
+                            ack_id,
+                            recipe_id: None,
+                            part_type: None,
+                        });
+                    }
+                }
+            }
+            if let Some((target_oid, target_parent_oid, component_idx, hit_pos, ack_id)) =
+                try_parse_target_tuple(&mut r, m.use_ack)
+            {
+                let (recipe_id, part_type) = match m.category {
+                    ActionCategory::Craft if !r.is_empty() => (r.read_int().ok(), None),
+                    ActionCategory::BuildOrDismantle if !r.is_empty() => {
+                        (None, r.read_string().ok())
+                    }
+                    _ => (None, None),
+                };
+                if r.is_empty()
+                    || recipe_id.is_some()
+                    || part_type.is_some()
+                    || matches!(
+                        m.category,
+                        ActionCategory::VehicleGetIn | ActionCategory::VehicleSwitchSeat
+                    )
+                {
+                    return Some(StandardActionStartPayload {
+                        action_id,
+                        main_item_oid,
+                        target_oid: Some(target_oid),
+                        target_parent_oid: Some(target_parent_oid),
+                        component_idx: Some(component_idx),
+                        cursor_hit_pos: Some(hit_pos),
+                        ack_id,
+                        recipe_id,
+                        part_type,
+                    });
+                }
+            }
+        } else if !is_static_wrp_bit63(main_item_oid.unwrap_or(0)) {
+            let ack_id = if m.use_ack { r.read_int().ok() } else { None };
+            if m.category == ActionCategory::VehicleGetOut && !r.is_empty() {
+                let _ = r.read_bool();
+            }
+            if r.is_empty() && (main_item_oid.is_some() || ack_id.is_some()) {
+                return Some(StandardActionStartPayload {
+                    action_id,
+                    main_item_oid,
+                    target_oid: None,
+                    target_parent_oid: None,
+                    component_idx: None,
+                    cursor_hit_pos: None,
+                    ack_id,
+                    recipe_id: None,
+                    part_type: None,
+                });
+            }
+        }
+    }
+
+    // Structural fallback 1: ActionInteractBase layout `(target, parent, component, hitPos, ack)`.
+    {
+        let mut r = after_action.clone();
+        if let Some((target_oid, target_parent_oid, component_idx, hit_pos, ack_opt)) =
+            try_parse_target_tuple(&mut r, true)
+            && (target_oid != 0 || component_idx >= 0)
+        {
+            return Some(StandardActionStartPayload {
+                action_id,
+                main_item_oid: None,
+                target_oid: Some(target_oid),
+                target_parent_oid: Some(target_parent_oid),
+                component_idx: Some(component_idx),
+                cursor_hit_pos: Some(hit_pos),
+                ack_id: ack_opt,
+                recipe_id: None,
+                part_type: None,
+            });
+        }
+    }
+
+    // Structural fallback 2: ActionBase with mainItem `(mainItem, target, parent, component, hitPos, ack)`.
+    {
+        let mut r = after_action.clone();
+        if let Ok(main_item_oid) = r.read_network_id() {
+            if let Some((target_oid, target_parent_oid, component_idx, hit_pos, ack_opt)) =
+                try_parse_target_tuple(&mut r, true)
+            {
+                return Some(StandardActionStartPayload {
+                    action_id,
+                    main_item_oid: Some(main_item_oid),
+                    target_oid: Some(target_oid),
+                    target_parent_oid: Some(target_parent_oid),
+                    component_idx: Some(component_idx),
+                    cursor_hit_pos: Some(hit_pos),
+                    ack_id: ack_opt,
+                    recipe_id: None,
+                    part_type: None,
+                });
+            }
+            let mut r2 = after_action.clone();
+            if let Ok(m_oid) = r2.read_network_id() {
+                let ack_id = r2.read_int().ok();
+                return Some(StandardActionStartPayload {
+                    action_id,
+                    main_item_oid: Some(m_oid),
+                    target_oid: None,
+                    target_parent_oid: None,
+                    component_idx: None,
+                    cursor_hit_pos: None,
+                    ack_id,
+                    recipe_id: None,
+                    part_type: None,
+                });
+            }
+        }
+    }
+
+    // Structural fallback 3: ack only / bare action_id.
+    let mut r3 = after_action;
+    let ack_id = r3.read_int().ok();
+    Some(StandardActionStartPayload {
+        action_id,
+        main_item_oid: None,
+        target_oid: None,
+        target_parent_oid: None,
+        component_idx: None,
+        cursor_hit_pos: None,
+        ack_id,
+        recipe_id: None,
+        part_type: None,
+    })
+}
+
+fn parse_action_start_legacy_le(entry: &[u8]) -> Option<StandardActionStartPayload> {
+    let action_tag = INPUT_UDT_STANDARD_ACTION_START.to_le_bytes();
+    if entry.len() < 12 || !entry.starts_with(&action_tag) {
+        return None;
+    }
+    let action_id = i32::from_le_bytes(entry[4..8].try_into().ok()?);
+    let ack_id = i32::from_le_bytes(entry[entry.len() - 4..].try_into().ok()?);
+    if entry.len() >= 28 {
+        let target_oid = u64::from_le_bytes(entry[8..16].try_into().ok()?);
+        let component_idx = i32::from_le_bytes(entry[24..28].try_into().ok()?);
+        return Some(StandardActionStartPayload {
+            action_id,
+            main_item_oid: None,
+            target_oid: Some(target_oid),
+            target_parent_oid: None,
+            component_idx: Some(component_idx),
+            cursor_hit_pos: None,
+            ack_id: Some(ack_id),
+            recipe_id: None,
+            part_type: None,
+        });
+    }
+    Some(StandardActionStartPayload {
+        action_id,
+        main_item_oid: None,
+        target_oid: None,
+        target_parent_oid: None,
+        component_idx: None,
+        cursor_hit_pos: None,
+        ack_id: Some(ack_id),
+        recipe_id: None,
+        part_type: None,
+    })
+}
+
+/// Parse retail `INPUT_UDT_STANDARD_ACTION_END_REQUEST(2)` (`ActionManagerServer.c:85-97`):
+/// `(type = 2: i32, command_id: i32)` where `CMD_ACTIONINT_INTERRUPT = -2`, `END = 0`, `FINISH = 1`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_action_end_request_command_id(entry: &[u8]) -> Option<i32> {
+    let mut rd = ParamsReader::new(entry);
+    if rd.read_int().ok()? != INPUT_UDT_STANDARD_ACTION_END_REQUEST {
+        return None;
+    }
+    Some(rd.read_int().unwrap_or(CMD_ACTIONINT_END))
+}
+
+/// Parse retail `INPUT_UDT_MELEE_TARGET(5)` (`DayZPlayerImplementMeleeCombat.c:237-243`):
+/// `(type = 5: i32, target: Object, hit_pos: vector, hit_zone_idx: i32, finisher_type: i32)`.
+pub(super) fn parse_melee_target_params(entry: &[u8]) -> Option<MeleeTargetPayload> {
+    let mut rd = ParamsReader::new(entry);
+    if rd.read_int().ok()? != INPUT_UDT_MELEE_TARGET {
+        return None;
+    }
+    let target_oid = rd.read_network_id().ok()?;
+    let before_vec = rd.clone();
+    if let Ok(hit_pos) = rd.read_vec3() {
+        let hit_zone_idx = rd.read_int().unwrap_or(-1);
+        let finisher_type = rd.read_int().unwrap_or(-1);
+        return Some(MeleeTargetPayload {
+            target_oid,
+            hit_pos,
+            hit_zone_idx,
+            finisher_type,
+        });
+    }
+    // Legacy synthetic test layout `(5, target_oid, component_idx)` without vec3.
+    let mut rd_legacy = before_vec;
+    let hit_zone_idx = rd_legacy.read_int().unwrap_or(-1);
+    Some(MeleeTargetPayload {
+        target_oid,
+        hit_pos: [0.0; 3],
+        hit_zone_idx,
+        finisher_type: -1,
+    })
+}
+
+/// Parse retail `INPUT_UDT_GESTURE(15)` (`EmoteManager.c`):
+/// `(type = 15: i32, gesture_id: i32, forced: i32, guaranteed: bool[, random: i32])`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_gesture_params(entry: &[u8]) -> Option<GesturePayload> {
+    let mut rd = ParamsReader::new(entry);
+    if rd.read_int().ok()? != INPUT_UDT_GESTURE {
+        return None;
+    }
+    let gesture_id = rd.read_int().unwrap_or(-1);
+    let cancel_id = if gesture_id < 0 { -1 } else { 0 };
+    let forced = rd.read_int().unwrap_or(0);
+    let guaranteed = rd.read_bool().unwrap_or(false);
+    let random = rd.read_int().ok();
+    Some(GesturePayload {
+        gesture_id,
+        cancel_id,
+        forced,
+        guaranteed,
+        random,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_wire_inventory_location(rd: &mut ParamsReader<'_>) -> Option<WireInventoryLocation> {
+    let loc_type = rd.read_int().ok()?;
+    match loc_type {
+        0 => Some(WireInventoryLocation::Unknown),
+        1 => {
+            let item_oid = rd.read_network_id().ok()?;
+            let position = rd.read_vec3().ok()?;
+            let dir = [
+                rd.read_float().ok()?,
+                rd.read_float().ok()?,
+                rd.read_float().ok()?,
+                rd.read_float().ok()?,
+            ];
+            Some(WireInventoryLocation::Ground {
+                item_oid,
+                position,
+                dir,
+            })
+        }
+        2 => {
+            let parent_oid = rd.read_network_id().ok()?;
+            let item_oid = rd.read_network_id().ok()?;
+            let slot = rd.read_int().ok()?;
+            Some(WireInventoryLocation::Attachment {
+                parent_oid,
+                item_oid,
+                slot,
+            })
+        }
+        3 => {
+            let parent_oid = rd.read_network_id().ok()?;
+            let item_oid = rd.read_network_id().ok()?;
+            let idx = rd.read_int().ok()?;
+            let row = rd.read_int().ok()?;
+            let col = rd.read_int().ok()?;
+            let flip = rd.read_bool().ok()?;
+            Some(WireInventoryLocation::Cargo {
+                parent_oid,
+                item_oid,
+                idx,
+                row,
+                col,
+                flip,
+            })
+        }
+        4 => {
+            let parent_oid = rd.read_network_id().ok()?;
+            let item_oid = rd.read_network_id().ok()?;
+            Some(WireInventoryLocation::Hands {
+                parent_oid,
+                item_oid,
+            })
+        }
+        5 => {
+            let parent_oid = rd.read_network_id().ok()?;
+            let item_oid = rd.read_network_id().ok()?;
+            let idx = rd.read_int().ok()?;
+            let row = rd.read_int().ok()?;
+            let col = rd.read_int().ok()?;
+            let flip = rd.read_bool().ok()?;
+            Some(WireInventoryLocation::ProxyCargo {
+                parent_oid,
+                item_oid,
+                idx,
+                row,
+                col,
+                flip,
+            })
+        }
+        6 => {
+            let parent_oid = rd.read_network_id().ok()?;
+            let item_oid = rd.read_network_id().ok()?;
+            let idx = rd.read_int().ok()?;
+            Some(WireInventoryLocation::Vehicle {
+                parent_oid,
+                item_oid,
+                idx,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_optional_wire_inventory_location(
+    rd: &mut ParamsReader<'_>,
+) -> Option<Option<WireInventoryLocation>> {
+    let present = rd.read_bool().ok()?;
+    if !present {
+        return Some(None);
+    }
+    read_wire_inventory_location(rd).map(Some)
+}
+
+/// Parse retail `INPUT_UDT_INVENTORY(8)` (`DayZPlayerInventory.c` / `HandEvent.c`) into
+/// structured source/destination location transitions for server `world_runtime` hands/cargo/ground sync.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
+    let mut rd = ParamsReader::new(entry);
+    if rd.read_int().ok()? != INPUT_UDT_INVENTORY {
+        return None;
+    }
+    let command_type = rd.read_int().ok()?;
+    match command_type {
+        // InventoryCommandType.MOVE (0) / SYNC_MOVE (1)
+        0 | 1 => {
+            let src = read_wire_inventory_location(&mut rd)?;
+            let dst = read_wire_inventory_location(&mut rd)?;
+            let item_oid = dst.item_oid().or_else(|| src.item_oid()).unwrap_or(0);
+            Some(InventoryUdtPayload {
+                command_type,
+                hand_event_id: None,
+                primary: Some(InventoryUdtMove {
+                    item_oid,
+                    src: Some(src),
+                    dst,
+                }),
+                secondary: None,
+            })
+        }
+        // InventoryCommandType.HAND_EVENT (2)
+        2 => {
+            let event_id = rd.read_int().ok()?;
+            let player_oid = rd.read_network_id().ok()?;
+            let src = read_optional_wire_inventory_location(&mut rd)?;
+            let _anim_id = rd.read_int().ok()?;
+            let src_item = src.as_ref().and_then(WireInventoryLocation::item_oid).unwrap_or(0);
+            match event_id {
+                // HandEventID.TAKE (1)
+                1 => {
+                    let dst = WireInventoryLocation::Hands {
+                        parent_oid: player_oid,
+                        item_oid: src_item,
+                    };
+                    Some(InventoryUdtPayload {
+                        command_type,
+                        hand_event_id: Some(event_id),
+                        primary: Some(InventoryUdtMove {
+                            item_oid: src_item,
+                            src,
+                            dst,
+                        }),
+                        secondary: None,
+                    })
+                }
+                // HandEventID.MOVETO (2)
+                2 => {
+                    let dst = read_wire_inventory_location(&mut rd)?;
+                    let item_oid = dst.item_oid().unwrap_or(src_item);
+                    Some(InventoryUdtPayload {
+                        command_type,
+                        hand_event_id: Some(event_id),
+                        primary: Some(InventoryUdtMove {
+                            item_oid,
+                            src,
+                            dst,
+                        }),
+                        secondary: None,
+                    })
+                }
+                // HandEventID.DROP (3) | THROW (4)
+                3 | 4 => {
+                    let _can_drop = rd.read_bool().ok();
+                    let _is_set = rd.read_bool().ok();
+                    let dst_opt = read_optional_wire_inventory_location(&mut rd).flatten();
+                    let dst = dst_opt.unwrap_or(WireInventoryLocation::Ground {
+                        item_oid: src_item,
+                        position: [0.0; 3],
+                        dir: [0.0, 0.0, 0.0, 1.0],
+                    });
+                    let item_oid = dst.item_oid().unwrap_or(src_item);
+                    Some(InventoryUdtPayload {
+                        command_type,
+                        hand_event_id: Some(event_id),
+                        primary: Some(InventoryUdtMove {
+                            item_oid,
+                            src,
+                            dst,
+                        }),
+                        secondary: None,
+                    })
+                }
+                // HandEventID.SWAP (5) | FORCESWAP (6)
+                5 | 6 => {
+                    let src2 = read_wire_inventory_location(&mut rd)?;
+                    let dst = read_wire_inventory_location(&mut rd)?;
+                    let dst2 = read_wire_inventory_location(&mut rd)?;
+                    let item1 = dst.item_oid().unwrap_or(src_item);
+                    let item2 = dst2
+                        .item_oid()
+                        .or_else(|| src2.item_oid())
+                        .unwrap_or(0);
+                    Some(InventoryUdtPayload {
+                        command_type,
+                        hand_event_id: Some(event_id),
+                        primary: Some(InventoryUdtMove {
+                            item_oid: item1,
+                            src,
+                            dst,
+                        }),
+                        secondary: Some(InventoryUdtMove {
+                            item_oid: item2,
+                            src: Some(src2),
+                            dst: dst2,
+                        }),
+                    })
+                }
+                _ => Some(InventoryUdtPayload {
+                    command_type,
+                    hand_event_id: Some(event_id),
+                    primary: None,
+                    secondary: None,
+                }),
+            }
+        }
+        // InventoryCommandType.SWAP (3) | FORCESWAP (4)
+        3 | 4 => {
+            let src1 = read_wire_inventory_location(&mut rd)?;
+            let src2 = read_wire_inventory_location(&mut rd)?;
+            let dst1 = read_wire_inventory_location(&mut rd)?;
+            let dst2 = read_wire_inventory_location(&mut rd)?;
+            let item1 = dst1.item_oid().or_else(|| src1.item_oid()).unwrap_or(0);
+            let item2 = dst2.item_oid().or_else(|| src2.item_oid()).unwrap_or(0);
+            Some(InventoryUdtPayload {
+                command_type,
+                hand_event_id: None,
+                primary: Some(InventoryUdtMove {
+                    item_oid: item1,
+                    src: Some(src1),
+                    dst: dst1,
+                }),
+                secondary: Some(InventoryUdtMove {
+                    item_oid: item2,
+                    src: Some(src2),
+                    dst: dst2,
+                }),
+            })
+        }
+        _ => Some(InventoryUdtPayload {
+            command_type,
+            hand_event_id: None,
+            primary: None,
+            secondary: None,
+        }),
+    }
+}
+
+/// Decode any `ScriptInputUserData` entry from `UpdateNetworkInputActions(9)` (`bit_010` / `bit_020`).
+pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
+    if entry.is_empty() {
+        return DecodedUdt::Unknown {
+            udt_type: -1,
+            raw_hex_prefix: String::new(),
+        };
+    }
+    if let Some(payload) = parse_action_start_legacy_le(entry) {
+        return DecodedUdt::StandardActionStart(payload);
+    }
+    let mut rd = ParamsReader::new(entry);
+    let Ok(udt_type) = rd.read_int() else {
+        return DecodedUdt::Unknown {
+            udt_type: -1,
+            raw_hex_prefix: hex_prefix(entry, 32),
+        };
+    };
+    match udt_type {
+        INPUT_UDT_STANDARD_ACTION_START => {
+            if let Some(payload) = parse_action_start_params(entry) {
+                DecodedUdt::StandardActionStart(payload)
+            } else {
+                DecodedUdt::Unknown {
+                    udt_type,
+                    raw_hex_prefix: hex_prefix(entry, 32),
+                }
+            }
+        }
+        INPUT_UDT_STANDARD_ACTION_END_REQUEST => DecodedUdt::StandardActionEndRequest,
+        INPUT_UDT_STANDARD_ACTION_INPUT_END => DecodedUdt::StandardActionInputEnd,
+        INPUT_UDT_QUICKABARSHORTCUT => {
+            let item_oid = rd.read_network_id().unwrap_or(0);
+            let slot = rd.read_int().unwrap_or(-1);
+            let force = rd.read_bool().unwrap_or(false);
+            DecodedUdt::QuickbarShortcut {
+                slot,
+                item_oid,
+                force,
+            }
+        }
+        INPUT_UDT_MELEE_TARGET => {
+            if let Some(melee) = parse_melee_target_params(entry) {
+                let has_vec = {
+                    let mut check = ParamsReader::new(entry);
+                    let _ = check.read_int();
+                    let _ = check.read_network_id();
+                    check.read_vec3().is_ok()
+                };
+                DecodedUdt::MeleeTarget {
+                    target_oid: melee.target_oid,
+                    component_idx: melee.hit_zone_idx,
+                    hit_pos: has_vec.then_some(melee.hit_pos),
+                    hit_zone_idx: melee.hit_zone_idx,
+                    finisher_type: melee.finisher_type,
+                    raw_len: entry.len(),
+                }
+            } else {
+                DecodedUdt::MeleeTarget {
+                    target_oid: 0,
+                    component_idx: -1,
+                    hit_pos: None,
+                    hit_zone_idx: -1,
+                    finisher_type: -1,
+                    raw_len: entry.len(),
+                }
+            }
+        }
+        INPUT_UDT_WEAPON_ACTION => {
+            let action_id = rd.read_int().unwrap_or(-1);
+            let ack_id = rd.read_int().unwrap_or(-1);
+            let (target_mag_oid, inv_loc) = match action_id {
+                AT_WPN_ATTACH_MAGAZINE
+                | AT_WPN_LOAD_BULLET
+                | AT_WPN_LOAD_MULTI_BULLETS_START => (rd.read_network_id().ok(), None),
+                AT_WPN_SWAP_MAGAZINE => {
+                    let mag = rd.read_network_id().ok();
+                    let loc = read_wire_inventory_location(&mut rd);
+                    (mag, loc)
+                }
+                AT_WPN_DETACH_MAGAZINE => (None, read_wire_inventory_location(&mut rd)),
+                _ => (None, None),
+            };
+            DecodedUdt::WeaponAction {
+                action_id,
+                ack_id,
+                target_mag_oid,
+                inv_loc,
+            }
+        }
+        INPUT_UDT_ITEM_MANIPULATION => DecodedUdt::ItemManipulation {
+            raw: entry.to_vec(),
+        },
+        INPUT_UDT_INVENTORY => DecodedUdt::Inventory {
+            raw: entry.to_vec(),
+        },
+        INPUT_UDT_ADVANCED_PLACEMENT => DecodedUdt::AdvancedPlacement,
+        INPUT_UDT_WEAPON_REMOTE_EVENT => {
+            let packed_type = rd.read_int().unwrap_or(0);
+            let event_id = (packed_type >> 16) & 0xFFFF;
+            let anim_event = packed_type & 0xFFFF;
+            let player_oid = rd.read_network_id().unwrap_or(0);
+            let mag_oid = rd.read_network_id().unwrap_or(0);
+            DecodedUdt::WeaponRemoteEvent {
+                packed_type,
+                event_id,
+                anim_event,
+                player_oid,
+                mag_oid,
+                raw: entry.to_vec(),
+            }
+        }
+        INPUT_UDT_USER_MUTE_XBOX => {
+            let uid = rd.read_string().unwrap_or_default();
+            let mute = rd.read_bool().unwrap_or(false);
+            DecodedUdt::UserMuteXbox { uid, mute }
+        }
+        INPUT_UDT_HAND_REMOTE_EVENT => DecodedUdt::HandRemoteEvent {
+            raw: entry.to_vec(),
+        },
+        INPUT_UDT_WEAPON_LIFT_EVENT => DecodedUdt::WeaponLift {
+            lifted: rd.read_bool().unwrap_or(false),
+            obstruct: rd.read_float().unwrap_or(0.0),
+        },
+        INPUT_UDT_RESET_ADS => DecodedUdt::ResetAds,
+        INPUT_UDT_GESTURE => DecodedUdt::Gesture {
+            gesture_id: rd.read_int().unwrap_or(0),
+        },
+        INPUT_UDT_INVENTORY_CHECK => DecodedUdt::InventoryCheck {
+            raw: entry.to_vec(),
+        },
+        INPUT_UDT_UNDERGROUND_SYNC => DecodedUdt::UndergroundSync {
+            raw: entry.to_vec(),
+        },
+        other => DecodedUdt::Unknown {
+            udt_type: other,
+            raw_hex_prefix: hex_prefix(entry, 32),
+        },
+    }
+}
+
+/// Infer consumable effect from an item classname or action category.
+pub(super) fn consumable_from_classname(classname: &str) -> Option<ConsumableEffect> {
+    let low = classname.trim().to_ascii_lowercase();
+    if low.contains("bandage") || low == "rag" || low.starts_with("rag_") || low.contains("sewing")
+    {
+        return Some(ConsumableEffect::medical_bandage());
+    }
+    if low.contains("saline") || low.contains("bloodbag") {
+        return Some(ConsumableEffect::saline_iv());
+    }
+    if low.contains("morphine") || low.contains("epinephrine") || low.contains("painkiller") {
+        return Some(ConsumableEffect::epi_pen());
+    }
+    if low.contains("tetracycline")
+        || low.contains("charcoal")
+        || low.contains("vitamin")
+        || low.contains("disinfect")
+        || low.contains("iodine")
+        || low.contains("alcohol")
+        || low.contains("antichem")
+        || low.contains("antidote")
+        || low.contains("pox")
+    {
+        return Some(ConsumableEffect::Medical(
+            dayz_enforce::survival::MedicalAction::Epinephrine {
+                shock_reduced: 0.0,
+                stamina_restored: 0.0,
+            },
+        ));
+    }
+    if low.contains("soda")
+        || low.contains("water")
+        || low.contains("canteen")
+        || low.contains("vodka")
+        || low.contains("kvass")
+    {
+        return Some(ConsumableEffect::water_canteen());
+    }
+    if low.contains("apple")
+        || low.contains("pear")
+        || low.contains("plum")
+        || low.contains("tomato")
+        || low.contains("zucchini")
+        || low.contains("pepper")
+        || low.contains("potato")
+        || low.contains("mushroom")
+        || low.contains("berries")
+    {
+        return Some(ConsumableEffect::Eat {
+            energy: 180.0,
+            water: 120.0,
+            blood: 10.0,
+        });
+    }
+    if low.contains("can")
+        || low.contains("bacon")
+        || low.contains("beans")
+        || low.contains("peaches")
+        || low.contains("tuna")
+        || low.contains("sardines")
+        || low.contains("cereal")
+        || low.contains("rice")
+        || low.contains("steak")
+        || low.contains("fillet")
+        || low.contains("powderedmilk")
+        || low.contains("snack")
+        || low.contains("brisket")
+        || low.contains("pate")
+        || low.contains("pajka")
+        || low.contains("lunchmeat")
+        || low.contains("pork")
+        || low.contains("crab")
+        || low.contains("halva")
+        || low.contains("sarma")
+        || low.contains("dogfood")
+        || low.contains("catfood")
+        || low.contains("unknownfood")
+    {
+        return Some(ConsumableEffect::canned_food());
+    }
+    None
+}
+
+/// Map an unopened canned food classname (e.g. `BrisketSpread`, `BakedBeansCan`) to its retail `_Opened` subclass.
+pub(super) fn opened_food_classname(classname: &str) -> Option<&'static str> {
+    match classname.to_ascii_lowercase().as_str() {
+        "bakedbeanscan" => Some("BakedBeansCan_Opened"),
+        "peachescan" => Some("PeachesCan_Opened"),
+        "spaghettican" => Some("SpaghettiCan_Opened"),
+        "tacticalbaconcan" => Some("TacticalBaconCan_Opened"),
+        "sardinescan" => Some("SardinesCan_Opened"),
+        "tunacan" => Some("TunaCan_Opened"),
+        "unknownfoodcan" => Some("UnknownFoodCan_Opened"),
+        "pate" => Some("Pate_Opened"),
+        "pajka" => Some("Pajka_Opened"),
+        "lunchmeat" => Some("Lunchmeat_Opened"),
+        "brisketspread" => Some("BrisketSpread_Opened"),
+        "porkcan" => Some("PorkCan_Opened"),
+        "dogfoodcan" => Some("DogFoodCan_Opened"),
+        "catfoodcan" => Some("CatFoodCan_Opened"),
+        "crabcan" => Some("CrabCan_Opened"),
+        "halvacan" => Some("HalvaCan_Opened"),
+        "sarmacan" => Some("SarmaCan_Opened"),
+        _ => None,
+    }
+}
+
+pub(super) fn encode_ack_accept(ack_id: i32) -> Vec<u8> {
+    let mut pw = ParamsWriter::with_capacity(5);
+    pw.write_int(ack_id);
+    pw.into_bytes()
+}
+
+/// Retail `DayZPlayerSyncJunctures::SendActionInterrupt` (`DayZPlayerSyncJunctures.c:265-269`)
+/// writes an empty `ScriptJunctureData` payload (`params: Vec::new()`), never `[0x00]`.
+#[allow(dead_code)]
+pub(super) fn encode_action_interrupt() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Retail `EmoteManager::OnInputUserDataProcess` -> `SJ_GESTURE_REQUEST(16)` (`EmoteManager.c`):
+/// 4 parameters `(gesture_id: i32, cancel_id: i32, forced: i32, guaranteed: bool)`.
+#[allow(dead_code)]
+pub(super) fn encode_gesture_request(
+    gesture_id: i32,
+    cancel_id: i32,
+    forced: i32,
+    guaranteed: bool,
+) -> Vec<u8> {
+    let mut pw = ParamsWriter::with_capacity(16);
+    pw.write_int(gesture_id);
+    pw.write_int(cancel_id);
+    pw.write_int(forced);
+    pw.write_bool(guaranteed);
+    pw.into_bytes()
+}
+
+/// Effective resolved action kind after combining `ActionConstructor` table + structural heuristics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ResolvedActionKind {
+    StaticOrDynamicDoor { want_open: Option<bool> },
+    EnterLadder,
+    ExitLadder,
+    Consumable(ConsumableEffect),
+    BandageTarget,
+    ForceFeedTarget(ConsumableEffect),
+    EatSnow,
+    WashHands,
+    DrinkWaterSource,
+    TakeOrMoveItem { to_hands: bool },
+    DropOrSwapItem { is_swap: bool },
+    PlaceFireplace,
+    IgniteFireplace,
+    ExtinguishFireplace,
+    CookOnStick,
+    Craft { recipe_id: Option<i32> },
+    BuildOrDismantle { is_dismantle: bool },
+    RepairItem,
+    FirearmAction,
+    Splint,
+    Restrain,
+    Unrestrain,
+    GiveBloodOrSaline,
+    CheckPulse,
+    ComboLock { is_next_dial: bool, on_target: bool },
+    VehicleGetIn,
+    VehicleGetOut,
+    VehicleSwitchSeat,
+    VehicleStartEngine,
+    VehicleStopEngine,
+    VehicleFillFluid { action_id: i32 },
+    VehicleDoor { want_open: bool, outside: bool },
+    VehicleLights,
+    VehicleHorn { long_horn: bool },
+    VehiclePush { is_boat: bool },
+    VehicleRepair { action_id: i32 },
+    OpenItem,
+    ToggleEnergyItem { turn_on: bool },
+    ArmExplosive,
+    DisarmExplosive,
+    NoOpAccepted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ActiveContinuousAction {
+    pub action_id: i32,
+    pub kind: ResolvedActionKind,
+    pub main_item_oid: Option<u64>,
+    pub target_oid: Option<u64>,
+    pub recipe_id: Option<i32>,
+    pub part_type: Option<String>,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+    pub last_tick_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) enum PlayerActionState {
+    #[default]
+    Idle,
+    Active(ActiveContinuousAction),
+}
+
+impl PlayerActionState {
+    pub fn resolve_start(
+        &mut self,
+        payload: &StandardActionStartPayload,
+        main_item_classname: Option<&str>,
+        target_classname: Option<&str>,
+        now_ms: u64,
+    ) -> ResolvedActionKind {
+        let meta = lookup_action_meta(payload.action_id);
+        let category = meta.map(|m| m.category);
+
+        let target_oid = payload.target_oid.unwrap_or(0);
+        let static_target = is_static_wrp_bit63(target_oid);
+
+        let kind = match category {
+            Some(ActionCategory::OpenDoor | ActionCategory::OpenFence) => {
+                ResolvedActionKind::StaticOrDynamicDoor {
+                    want_open: Some(true),
+                }
+            }
+            Some(ActionCategory::CloseDoor | ActionCategory::CloseFence) => {
+                ResolvedActionKind::StaticOrDynamicDoor {
+                    want_open: Some(false),
+                }
+            }
+            Some(ActionCategory::LockedDoor) => ResolvedActionKind::NoOpAccepted,
+            Some(ActionCategory::EnterLadder) => ResolvedActionKind::EnterLadder,
+            Some(ActionCategory::ExitLadder) => ResolvedActionKind::ExitLadder,
+            Some(ActionCategory::DrinkWell | ActionCategory::DrinkPond) => {
+                ResolvedActionKind::DrinkWaterSource
+            }
+            Some(ActionCategory::WashHands) => ResolvedActionKind::WashHands,
+            Some(ActionCategory::EatSnow) => ResolvedActionKind::EatSnow,
+            Some(ActionCategory::BandageSelf) => {
+                ResolvedActionKind::Consumable(ConsumableEffect::medical_bandage())
+            }
+            Some(ActionCategory::BandageTarget) => ResolvedActionKind::BandageTarget,
+            Some(ActionCategory::ForceFeedTarget) => {
+                let eff = main_item_classname
+                    .and_then(consumable_from_classname)
+                    .unwrap_or_else(ConsumableEffect::canned_food);
+                ResolvedActionKind::ForceFeedTarget(eff)
+            }
+            Some(ActionCategory::MedicalInjectable) => {
+                let eff = main_item_classname
+                    .and_then(consumable_from_classname)
+                    .unwrap_or_else(ConsumableEffect::saline_iv);
+                ResolvedActionKind::Consumable(eff)
+            }
+            Some(ActionCategory::Eat) => {
+                let eff = main_item_classname
+                    .and_then(consumable_from_classname)
+                    .unwrap_or_else(ConsumableEffect::canned_food);
+                ResolvedActionKind::Consumable(eff)
+            }
+            Some(ActionCategory::Drink) => {
+                let eff = main_item_classname
+                    .and_then(consumable_from_classname)
+                    .unwrap_or_else(ConsumableEffect::water_canteen);
+                ResolvedActionKind::Consumable(eff)
+            }
+            Some(ActionCategory::TakeItem) => {
+                ResolvedActionKind::TakeOrMoveItem { to_hands: false }
+            }
+            Some(ActionCategory::TakeItemToHands) => {
+                ResolvedActionKind::TakeOrMoveItem { to_hands: true }
+            }
+            Some(ActionCategory::DropItem) => ResolvedActionKind::DropOrSwapItem { is_swap: false },
+            Some(ActionCategory::SwapItem) => ResolvedActionKind::DropOrSwapItem { is_swap: true },
+            Some(ActionCategory::PlaceFireplace) => ResolvedActionKind::PlaceFireplace,
+            Some(ActionCategory::IgniteFireplace) => ResolvedActionKind::IgniteFireplace,
+            Some(ActionCategory::ExtinguishFireplace) => ResolvedActionKind::ExtinguishFireplace,
+            Some(ActionCategory::CookOnStick) => ResolvedActionKind::CookOnStick,
+            Some(ActionCategory::Craft) => ResolvedActionKind::Craft {
+                recipe_id: payload.recipe_id,
+            },
+            Some(ActionCategory::BuildOrDismantle) => ResolvedActionKind::BuildOrDismantle {
+                is_dismantle: matches!(payload.action_id, 156 | 157 | 183 | 185 | 258 | 290),
+            },
+            Some(ActionCategory::RepairItem) => ResolvedActionKind::RepairItem,
+            Some(ActionCategory::FirearmAction) => ResolvedActionKind::FirearmAction,
+            Some(ActionCategory::Splint) => ResolvedActionKind::Splint,
+            Some(ActionCategory::Restrain) => ResolvedActionKind::Restrain,
+            Some(ActionCategory::Unrestrain) => ResolvedActionKind::Unrestrain,
+            Some(ActionCategory::GiveBloodOrSaline) => ResolvedActionKind::GiveBloodOrSaline,
+            Some(ActionCategory::CheckPulse) => ResolvedActionKind::CheckPulse,
+            Some(ActionCategory::ComboLockDial) => ResolvedActionKind::ComboLock {
+                is_next_dial: matches!(payload.action_id, 38 | 284),
+                on_target: matches!(payload.action_id, 39 | 203 | 284),
+            },
+            Some(ActionCategory::VehicleGetIn) => ResolvedActionKind::VehicleGetIn,
+            Some(ActionCategory::VehicleGetOut) => ResolvedActionKind::VehicleGetOut,
+            Some(ActionCategory::VehicleSwitchSeat) => ResolvedActionKind::VehicleSwitchSeat,
+            Some(ActionCategory::VehicleStartEngine) => ResolvedActionKind::VehicleStartEngine,
+            Some(ActionCategory::VehicleStopEngine) => ResolvedActionKind::VehicleStopEngine,
+            Some(ActionCategory::VehicleFillFluid) => ResolvedActionKind::VehicleFillFluid {
+                action_id: payload.action_id,
+            },
+            Some(ActionCategory::VehicleDoor) => ResolvedActionKind::VehicleDoor {
+                want_open: matches!(payload.action_id, 273 | 275),
+                outside: matches!(payload.action_id, 275 | 276),
+            },
+            Some(ActionCategory::VehicleLights) => ResolvedActionKind::VehicleLights,
+            Some(ActionCategory::VehicleHorn) => ResolvedActionKind::VehicleHorn {
+                long_horn: matches!(payload.action_id, 305 | 307),
+            },
+            Some(ActionCategory::VehiclePush) => ResolvedActionKind::VehiclePush {
+                is_boat: payload.action_id == 309,
+            },
+            Some(ActionCategory::VehicleRepair) => ResolvedActionKind::VehicleRepair {
+                action_id: payload.action_id,
+            },
+            Some(ActionCategory::OpenItem) => ResolvedActionKind::OpenItem,
+            Some(ActionCategory::TurnOnInHands) => {
+                ResolvedActionKind::ToggleEnergyItem { turn_on: true }
+            }
+            Some(ActionCategory::TurnOffInHands) => {
+                ResolvedActionKind::ToggleEnergyItem { turn_on: false }
+            }
+            Some(ActionCategory::UnpinOrArmExplosive) => ResolvedActionKind::ArmExplosive,
+            Some(ActionCategory::PinExplosive) => ResolvedActionKind::DisarmExplosive,
+            _ => {
+                if static_target {
+                    ResolvedActionKind::StaticOrDynamicDoor { want_open: None }
+                } else if let Some(eff) = main_item_classname.and_then(consumable_from_classname) {
+                    ResolvedActionKind::Consumable(eff)
+                } else if target_classname
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("well"))
+                {
+                    ResolvedActionKind::DrinkWaterSource
+                } else {
+                    ResolvedActionKind::NoOpAccepted
+                }
+            }
+        };
+
+        // Override non-door categories when targeting a bit-63 WRP building door component due to index shift.
+        let kind = if static_target
+            && !matches!(
+                kind,
+                ResolvedActionKind::StaticOrDynamicDoor { .. }
+                    | ResolvedActionKind::EnterLadder
+                    | ResolvedActionKind::ExitLadder
+                    | ResolvedActionKind::DrinkWaterSource
+                    | ResolvedActionKind::VehicleGetIn
+                    | ResolvedActionKind::VehicleGetOut
+                    | ResolvedActionKind::VehicleSwitchSeat
+                    | ResolvedActionKind::VehicleStartEngine
+                    | ResolvedActionKind::VehicleStopEngine
+                    | ResolvedActionKind::VehicleFillFluid { .. }
+                    | ResolvedActionKind::VehicleDoor { .. }
+                    | ResolvedActionKind::VehicleLights
+                    | ResolvedActionKind::VehicleHorn { .. }
+                    | ResolvedActionKind::VehiclePush { .. }
+                    | ResolvedActionKind::VehicleRepair { .. }
+            )
+            && payload.component_idx.is_some_and(|c| c >= 0)
+        {
+            ResolvedActionKind::StaticOrDynamicDoor { want_open: None }
+        } else {
+            kind
+        };
+
+        let dur = meta.map_or(0, |m| m.default_duration_ms);
+        if dur > 0
+            && matches!(
+                kind,
+                ResolvedActionKind::Consumable(_)
+                    | ResolvedActionKind::EnterLadder
+                    | ResolvedActionKind::BandageTarget
+                    | ResolvedActionKind::ForceFeedTarget(_)
+                    | ResolvedActionKind::EatSnow
+                    | ResolvedActionKind::WashHands
+                    | ResolvedActionKind::DrinkWaterSource
+                    | ResolvedActionKind::Craft { .. }
+                    | ResolvedActionKind::IgniteFireplace
+                    | ResolvedActionKind::ExtinguishFireplace
+                    | ResolvedActionKind::CookOnStick
+                    | ResolvedActionKind::BuildOrDismantle { .. }
+                    | ResolvedActionKind::RepairItem
+                    | ResolvedActionKind::Splint
+                    | ResolvedActionKind::Restrain
+                    | ResolvedActionKind::Unrestrain
+                    | ResolvedActionKind::GiveBloodOrSaline
+                    | ResolvedActionKind::ArmExplosive
+                    | ResolvedActionKind::VehicleStartEngine
+                    | ResolvedActionKind::VehicleFillFluid { .. }
+                    | ResolvedActionKind::VehicleRepair { .. }
+                    | ResolvedActionKind::ComboLock {
+                        is_next_dial: false,
+                        ..
+                    }
+            )
+        {
+            *self = PlayerActionState::Active(ActiveContinuousAction {
+                action_id: payload.action_id,
+                kind,
+                main_item_oid: payload.main_item_oid,
+                target_oid: payload.target_oid,
+                recipe_id: payload.recipe_id,
+                part_type: payload.part_type.clone(),
+                started_ms: now_ms,
+                duration_ms: dur,
+                last_tick_ms: now_ms,
+            });
+        } else {
+            *self = PlayerActionState::Idle;
+        }
+        kind
+    }
+
+    pub fn end_or_interrupt(&mut self) -> Option<ResolvedActionKind> {
+        match std::mem::take(self) {
+            PlayerActionState::Idle => None,
+            PlayerActionState::Active(active) => Some(active.kind),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retail_table_matches_dayz_130_indices() {
+        assert_eq!(ACTION_CONSTRUCTOR_TABLE.len(), 338);
+        assert_eq!(lookup_action_meta(0).unwrap().name, "ActionOpen");
+        assert_eq!(lookup_action_meta(263).unwrap().name, "ActionOpenDoors");
+        assert_eq!(lookup_action_meta(264).unwrap().name, "ActionCloseDoors");
+        assert_eq!(lookup_action_meta(283).unwrap().name, "ActionCloseFence");
+        assert_eq!(lookup_action_meta(266).unwrap().name, "ActionEnterLadder");
+        assert_eq!(lookup_action_meta(163).unwrap().name, "ActionEat");
+        assert_eq!(lookup_action_meta(118).unwrap().name, "ActionBandageSelf");
+        assert_eq!(
+            lookup_action_meta(337).unwrap().name,
+            "ActionConstructionPartInfoContinuous"
+        );
+    }
+
+    #[test]
+    fn decodes_msgpack_door_open_with_unsigned_fixint_and_bit63_oid() {
+        let building_oid = (1u64 << 63) | 0x0001_0002_0003u64;
+        let mut pw = ParamsWriter::new();
+        pw.write_uint(INPUT_UDT_STANDARD_ACTION_START as u32); // 0x81 unsigned fixint
+        pw.write_uint(263); // ActionOpenDoors (retail ActionConstructor index 263)
+        pw.write_network_id(building_oid);
+        pw.write_network_id(0);
+        pw.write_int(4);
+        pw.write_vec3([1200.5, 10.2, 3400.1]).unwrap();
+        pw.write_int(7);
+        let bytes = pw.into_bytes();
+
+        let DecodedUdt::StandardActionStart(parsed) = decode_udt(&bytes) else {
+            panic!("expected StandardActionStart");
+        };
+        assert_eq!(parsed.action_id, 263);
+        assert_eq!(parsed.target_oid, Some(building_oid));
+        assert_eq!(parsed.component_idx, Some(4));
+        assert_eq!(parsed.ack_id, Some(7));
+
+        let mut state = PlayerActionState::Idle;
+        let kind = state.resolve_start(&parsed, None, None, 100);
+        assert_eq!(
+            kind,
+            ResolvedActionKind::StaticOrDynamicDoor {
+                want_open: Some(true)
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_consumable_and_melee_target_udts() {
+        let mut pw = ParamsWriter::new();
+        pw.write_int(INPUT_UDT_MELEE_TARGET);
+        pw.write_network_id(0xDEAD_BEEF);
+        pw.write_vec3([6500.25, 12.5, 2500.75]).unwrap();
+        pw.write_int(2);
+        pw.write_int(1);
+        let bytes = pw.into_bytes();
+        let DecodedUdt::MeleeTarget {
+            target_oid,
+            component_idx,
+            hit_pos,
+            hit_zone_idx,
+            finisher_type,
+            ..
+        } = decode_udt(&bytes)
+        else {
+            panic!("expected MeleeTarget");
+        };
+        assert_eq!(target_oid, 0xDEAD_BEEF);
+        assert_eq!(component_idx, 2);
+        assert_eq!(hit_zone_idx, 2);
+        assert_eq!(finisher_type, 1);
+        let pos = hit_pos.expect("hit_pos");
+        assert!((pos[0] - 6500.25).abs() < 1e-3);
+        assert!((pos[1] - 12.5).abs() < 1e-3);
+        assert!((pos[2] - 2500.75).abs() < 1e-3);
+
+        let parsed = parse_melee_target_params(&bytes).expect("MeleeTargetPayload");
+        assert_eq!(parsed.target_oid, 0xDEAD_BEEF);
+        assert_eq!(parsed.hit_zone_idx, 2);
+        assert_eq!(parsed.finisher_type, 1);
+    }
+
+    #[test]
+    fn decodes_captured_task_7247_door_well_and_apple_actions() {
+        // Line 45: ActionOpenDoors(263) with 0x83 0xDA Vec3 + ack=2
+        let open_door = [
+            0x01u8, 0xd1, 0x07, 0x01, 0xd3, 0xd3, 0x9e, 0x81, 0x67, 0x00, 0xf0, 0x04, 0x80, 0x00,
+            0x23, 0x83, 0xda, 0x07, 0xe4, 0xf3, 0x42, 0x46, 0xca, 0x3e, 0x10, 0x41, 0xe9, 0x87,
+            0x14, 0x46, 0x02,
+        ];
+        let DecodedUdt::StandardActionStart(door) = decode_udt(&open_door) else {
+            panic!("expected StandardActionStart");
+        };
+        assert_eq!(door.action_id, 263);
+        assert_eq!(door.main_item_oid, None);
+        assert_eq!(door.target_oid, Some(0x8004_f000_6781_9ed3));
+        assert_eq!(door.target_parent_oid, Some(0));
+        assert_eq!(door.component_idx, Some(0x23));
+        assert_eq!(door.ack_id, Some(2));
+        assert!(door.cursor_hit_pos.is_some());
+
+        // Line 51: ActionDrinkWellContinuous(168) with main_item=0, well oid, comp=1, Vec3, ack=5
+        let drink_well = [
+            0x01u8, 0xd1, 0xa8, 0x00, 0x00, 0xd3, 0xa7, 0x4f, 0x80, 0x67, 0x00, 0xf8, 0x04, 0x80,
+            0x00, 0x01, 0x83, 0xda, 0x07, 0x47, 0x6b, 0x42, 0x46, 0xff, 0x95, 0xdf, 0x40, 0xca,
+            0x6b, 0x15, 0x46, 0x05,
+        ];
+        let DecodedUdt::StandardActionStart(well) = decode_udt(&drink_well) else {
+            panic!("expected StandardActionStart");
+        };
+        assert_eq!(well.action_id, 168);
+        assert_eq!(well.main_item_oid, Some(0));
+        assert_eq!(well.target_oid, Some(0x8004_f800_6780_4fa7));
+        assert_eq!(well.component_idx, Some(1));
+        assert_eq!(well.ack_id, Some(5));
+        assert!(well.cursor_hit_pos.is_some());
+
+        // Line 52: ActionWashHeadWell(178)
+        let wash_head = [
+            0x01u8, 0xd1, 0xb2, 0x00, 0x00, 0xd3, 0xa7, 0x4f, 0x80, 0x67, 0x00, 0xf8, 0x04, 0x80,
+            0x00, 0x01, 0x83, 0xda, 0x07, 0x4a, 0x6b, 0x42, 0x46, 0x57, 0x88, 0xdc, 0x40, 0xca,
+            0x6b, 0x15, 0x46, 0x06,
+        ];
+        let DecodedUdt::StandardActionStart(wash) = decode_udt(&wash_head) else {
+            panic!("expected StandardActionStart");
+        };
+        assert_eq!(wash.action_id, 178);
+        assert_eq!(wash.target_oid, Some(0x8004_f800_6780_4fa7));
+        assert_eq!(wash.component_idx, Some(1));
+        assert_eq!(wash.ack_id, Some(6));
+
+        // Line 56: ActionEatFruit(115) with Apple main_item_oid=0x1f7c, ack=8
+        let eat_apple = [0x01u8, 0x73, 0xd1, 0x7c, 0x1f, 0x08];
+        let DecodedUdt::StandardActionStart(eat) = decode_udt(&eat_apple) else {
+            panic!("expected StandardActionStart");
+        };
+        assert_eq!(eat.action_id, 115);
+        assert_eq!(eat.main_item_oid, Some(0x1f7c));
+        assert_eq!(eat.target_oid, None);
+        assert_eq!(eat.ack_id, Some(8));
+    }
+
+    #[test]
+    fn decodes_end_request_command_id_gesture_4param_and_inventory_udt() {
+        assert!(encode_action_interrupt().is_empty());
+
+        let mut pw_end = ParamsWriter::new();
+        pw_end.write_int(INPUT_UDT_STANDARD_ACTION_END_REQUEST);
+        pw_end.write_int(CMD_ACTIONINT_INTERRUPT);
+        assert_eq!(
+            parse_action_end_request_command_id(&pw_end.into_bytes()),
+            Some(CMD_ACTIONINT_INTERRUPT)
+        );
+        let mut pw_finish = ParamsWriter::new();
+        pw_finish.write_int(INPUT_UDT_STANDARD_ACTION_END_REQUEST);
+        pw_finish.write_int(CMD_ACTIONINT_FINISH);
+        assert_eq!(
+            parse_action_end_request_command_id(&pw_finish.into_bytes()),
+            Some(CMD_ACTIONINT_FINISH)
+        );
+        let mut pw_end0 = ParamsWriter::new();
+        pw_end0.write_int(INPUT_UDT_STANDARD_ACTION_END_REQUEST);
+        pw_end0.write_int(CMD_ACTIONINT_END);
+        assert_eq!(
+            parse_action_end_request_command_id(&pw_end0.into_bytes()),
+            Some(CMD_ACTIONINT_END)
+        );
+
+        let mut pw_gest = ParamsWriter::new();
+        pw_gest.write_int(INPUT_UDT_GESTURE);
+        pw_gest.write_int(61); // ID_EMOTE_SURRENDER
+        pw_gest.write_int(0);
+        pw_gest.write_bool(true);
+        let g = parse_gesture_params(&pw_gest.into_bytes()).expect("gesture payload");
+        assert_eq!(g.gesture_id, 61);
+        assert_eq!(g.cancel_id, 0);
+        assert_eq!(g.forced, 0);
+        assert!(g.guaranteed);
+
+        let sj_gest = encode_gesture_request(g.gesture_id, g.cancel_id, g.forced, g.guaranteed);
+        let mut pr = ParamsReader::new(&sj_gest);
+        assert_eq!(pr.read_int().unwrap(), 61);
+        assert_eq!(pr.read_int().unwrap(), 0);
+        assert_eq!(pr.read_int().unwrap(), 0);
+        assert!(pr.read_bool().unwrap());
+        assert!(pr.is_empty());
+
+        // INPUT_UDT_INVENTORY(8) HAND_EVENT(2) TAKE(1) Apple(0x1f7c) from Ground -> Hands(player=0x100)
+        let mut pw_inv = ParamsWriter::new();
+        pw_inv.write_int(INPUT_UDT_INVENTORY);
+        pw_inv.write_int(2); // HAND_EVENT
+        pw_inv.write_int(1); // HandEventID.TAKE
+        pw_inv.write_network_id(0x100); // player
+        pw_inv.write_bool(true); // src present
+        pw_inv.write_int(1); // GROUND
+        pw_inv.write_network_id(0x1f7c);
+        pw_inv.write_vec3([12000.0, 6.0, 3500.0]).unwrap();
+        pw_inv.write_float(0.0).unwrap();
+        pw_inv.write_float(0.0).unwrap();
+        pw_inv.write_float(0.0).unwrap();
+        pw_inv.write_float(1.0).unwrap();
+        pw_inv.write_int(0); // anim_id
+        let inv = parse_inventory_udt(&pw_inv.into_bytes()).expect("inventory payload");
+        let primary = inv.primary.expect("primary move");
+        assert_eq!(primary.item_oid, 0x1f7c);
+        assert_eq!(
+            primary.dst,
+            WireInventoryLocation::Hands {
+                parent_oid: 0x100,
+                item_oid: 0x1f7c
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_weapon_action_remote_lift_reset_craft_and_build_udts() {
+        // INPUT_UDT_WEAPON_ACTION(6): swap magazine 0x3344 with InventoryLocation
+        let mut pw_wa = ParamsWriter::new();
+        pw_wa.write_int(INPUT_UDT_WEAPON_ACTION);
+        pw_wa.write_int(AT_WPN_SWAP_MAGAZINE);
+        pw_wa.write_int(42); // ack_id
+        pw_wa.write_network_id(0x3344);
+        pw_wa.write_int(2); // InventoryLocationType::ATTACHMENT
+        pw_wa.write_network_id(0x2200); // parent gun
+        pw_wa.write_network_id(0x3344); // item
+        pw_wa.write_int(0); // slot
+        match decode_udt(&pw_wa.into_bytes()) {
+            DecodedUdt::WeaponAction {
+                action_id,
+                ack_id,
+                target_mag_oid,
+                inv_loc,
+            } => {
+                assert_eq!(action_id, AT_WPN_SWAP_MAGAZINE);
+                assert_eq!(ack_id, 42);
+                assert_eq!(target_mag_oid, Some(0x3344));
+                assert!(matches!(
+                    inv_loc,
+                    Some(WireInventoryLocation::Attachment {
+                        parent_oid: 0x2200,
+                        item_oid: 0x3344,
+                        ..
+                    })
+                ));
+            }
+            other => panic!("expected WeaponAction, got {other:?}"),
+        }
+
+        // INPUT_UDT_WEAPON_REMOTE_EVENT(10)
+        let mut pw_wre = ParamsWriter::new();
+        pw_wre.write_int(INPUT_UDT_WEAPON_REMOTE_EVENT);
+        pw_wre.write_int((4 << 16) | 12);
+        pw_wre.write_network_id(0x100);
+        pw_wre.write_network_id(0x3344);
+        match decode_udt(&pw_wre.into_bytes()) {
+            DecodedUdt::WeaponRemoteEvent {
+                event_id,
+                anim_event,
+                player_oid,
+                mag_oid,
+                ..
+            } => {
+                assert_eq!(event_id, 4);
+                assert_eq!(anim_event, 12);
+                assert_eq!(player_oid, 0x100);
+                assert_eq!(mag_oid, 0x3344);
+            }
+            other => panic!("expected WeaponRemoteEvent, got {other:?}"),
+        }
+
+        // INPUT_UDT_WEAPON_LIFT_EVENT(13), INPUT_UDT_ADVANCED_PLACEMENT(9),
+        // INPUT_UDT_USER_MUTE_XBOX(11), & INPUT_UDT_RESET_ADS(14)
+        let mut pw_lift = ParamsWriter::new();
+        pw_lift.write_int(13);
+        pw_lift.write_bool(true);
+        let _ = pw_lift.write_float(0.25);
+        assert!(matches!(
+            decode_udt(&pw_lift.into_bytes()),
+            DecodedUdt::WeaponLift { lifted: true, obstruct } if (obstruct - 0.25).abs() < 1e-4
+        ));
+
+        let mut pw_adv = ParamsWriter::new();
+        pw_adv.write_int(9);
+        assert!(matches!(
+            decode_udt(&pw_adv.into_bytes()),
+            DecodedUdt::AdvancedPlacement
+        ));
+
+        let mut pw_mute = ParamsWriter::new();
+        pw_mute.write_int(11);
+        pw_mute.write_string("xbox-uid-123");
+        pw_mute.write_bool(true);
+        assert!(matches!(
+            decode_udt(&pw_mute.into_bytes()),
+            DecodedUdt::UserMuteXbox { ref uid, mute: true } if uid == "xbox-uid-123"
+        ));
+
+        let mut pw_qb = ParamsWriter::new();
+        pw_qb.write_int(4);
+        pw_qb.write_network_id(0xABCD);
+        pw_qb.write_int(2);
+        pw_qb.write_bool(true);
+        assert!(matches!(
+            decode_udt(&pw_qb.into_bytes()),
+            DecodedUdt::QuickbarShortcut { slot: 2, item_oid: 0xABCD, force: true }
+        ));
+
+        let mut pw_ads = ParamsWriter::new();
+        pw_ads.write_int(14);
+        assert!(matches!(
+            decode_udt(&pw_ads.into_bytes()),
+            DecodedUdt::ResetAds
+        ));
+
+        // ActionWorldCraft(64) appends m_RecipeID
+        let craft_id = ACTION_CONSTRUCTOR_TABLE
+            .iter()
+            .position(|a| a.name == "ActionWorldCraft")
+            .expect("ActionWorldCraft") as i32;
+        let mut pw_craft = ParamsWriter::new();
+        pw_craft.write_int(INPUT_UDT_STANDARD_ACTION_START);
+        pw_craft.write_int(craft_id);
+        pw_craft.write_network_id(0x5555); // main_item_oid
+        pw_craft.write_network_id(0x4444); // target_oid
+        pw_craft.write_network_id(0); // target_parent_oid
+        pw_craft.write_int(0); // component_idx
+        pw_craft.write_vec3([12000.0, 6.0, 3500.0]).unwrap(); // cursor_hit_pos
+        pw_craft.write_int(77); // ack
+        pw_craft.write_int(14); // m_RecipeID
+        let DecodedUdt::StandardActionStart(craft_p) = decode_udt(&pw_craft.into_bytes()) else {
+            panic!("expected StandardActionStart for craft");
+        };
+        assert_eq!(craft_p.recipe_id, Some(14));
+        let mut st = PlayerActionState::Idle;
+        assert_eq!(
+            st.resolve_start(&craft_p, Some("Knife"), None, 1000),
+            ResolvedActionKind::Craft {
+                recipe_id: Some(14),
+            }
+        );
+
+        // ActionBuildPart appends m_PartType
+        let build_id = ACTION_CONSTRUCTOR_TABLE
+            .iter()
+            .position(|a| a.name == "ActionBuildPart")
+            .expect("ActionBuildPart") as i32;
+        let mut pw_build = ParamsWriter::new();
+        pw_build.write_int(INPUT_UDT_STANDARD_ACTION_START);
+        pw_build.write_int(build_id);
+        pw_build.write_network_id(0x7777); // main_item_oid
+        pw_build.write_network_id(0x6666); // target_oid
+        pw_build.write_network_id(0); // target_parent_oid
+        pw_build.write_int(0); // component_idx
+        pw_build.write_vec3([12002.0, 6.0, 3502.0]).unwrap(); // cursor_hit_pos
+        pw_build.write_int(88); // ack
+        pw_build.write_string("wall_base_down");
+        let DecodedUdt::StandardActionStart(build_p) = decode_udt(&pw_build.into_bytes()) else {
+            panic!("expected StandardActionStart for build");
+        };
+        assert_eq!(build_p.part_type.as_deref(), Some("wall_base_down"));
+        let mut st2 = PlayerActionState::Idle;
+        assert_eq!(
+            st2.resolve_start(&build_p, Some("Hammer"), None, 1000),
+            ResolvedActionKind::BuildOrDismantle { is_dismantle: false }
+        );
+    }
+
+    #[test]
+    fn decodes_and_resolves_vehicle_actions() {
+        let mut st = PlayerActionState::Idle;
+        // ActionGetInTransport (268)
+        let mut pw_in = ParamsWriter::new();
+        pw_in.write_int(INPUT_UDT_STANDARD_ACTION_START);
+        pw_in.write_int(268);
+        pw_in.write_network_id(0x2000_0001);
+        pw_in.write_network_id(0x2000_0001);
+        pw_in.write_network_id(0);
+        pw_in.write_int(0);
+        pw_in.write_vec3([6500.0, 10.0, 2500.0]).unwrap();
+        pw_in.write_int(11);
+        let DecodedUdt::StandardActionStart(p_in) = decode_udt(&pw_in.into_bytes()) else {
+            panic!("expected ActionGetInTransport");
+        };
+        assert_eq!(
+            st.resolve_start(&p_in, None, Some("OffroadHatchback"), 100),
+            ResolvedActionKind::VehicleGetIn
+        );
+
+        // ActionGetOutTransport (277) with trailing m_WasJumpingOutAnim bool
+        let mut pw_out = ParamsWriter::new();
+        pw_out.write_int(INPUT_UDT_STANDARD_ACTION_START);
+        pw_out.write_int(277);
+        pw_out.write_network_id(0x2000_0001);
+        pw_out.write_int(12);
+        pw_out.write_bool(false);
+        let DecodedUdt::StandardActionStart(p_out) = decode_udt(&pw_out.into_bytes()) else {
+            panic!("expected ActionGetOutTransport");
+        };
+        assert_eq!(
+            st.resolve_start(&p_out, None, None, 200),
+            ResolvedActionKind::VehicleGetOut
+        );
+
+        // ActionStartEngine (189)
+        let mut pw_eng = ParamsWriter::new();
+        pw_eng.write_int(INPUT_UDT_STANDARD_ACTION_START);
+        pw_eng.write_int(189);
+        pw_eng.write_int(13);
+        let DecodedUdt::StandardActionStart(p_eng) = decode_udt(&pw_eng.into_bytes()) else {
+            panic!("expected ActionStartEngine");
+        };
+        assert_eq!(
+            st.resolve_start(&p_eng, None, None, 300),
+            ResolvedActionKind::VehicleStartEngine
+        );
+        assert!(matches!(st, PlayerActionState::Active(_)));
+
+        // ActionFillFuel (186) & ActionSwitchLights (303)
+        assert_eq!(lookup_action_meta(186).unwrap().category, ActionCategory::VehicleFillFluid);
+        assert_eq!(lookup_action_meta(303).unwrap().category, ActionCategory::VehicleLights);
+        assert_eq!(lookup_action_meta(275).unwrap().category, ActionCategory::VehicleDoor);
+        assert_eq!(lookup_action_meta(309).unwrap().category, ActionCategory::VehiclePush);
+    }
+
+    #[test]
+    fn decodes_and_resolves_drink_pond_continuous_with_extra_cursor_vec3() {
+        // Exact retail 1.30 wire capture from ActionDrinkPondContinuous(159) (`task-8753.log` line 64).
+        let raw: [u8; 39] = [
+            0x01, 0xd1, 0x9f, 0x00, 0x00, 0x00, 0x00, 0xff,
+            0x83, 0xda, 0x07, 0xba, 0xcc, 0x41, 0x46, 0x5f,
+            0x19, 0xc2, 0x40, 0xf4, 0x2d, 0x16, 0x46,
+            0x83, 0xda, 0x07, 0xba, 0xcc, 0x41, 0x46, 0x5f,
+            0x19, 0xc2, 0x40, 0xf4, 0x2d, 0x16, 0x46,
+            0x0e,
+        ];
+        let DecodedUdt::StandardActionStart(p) = decode_udt(&raw) else {
+            panic!("expected StandardActionStart for ActionDrinkPondContinuous(159)");
+        };
+        assert_eq!(p.action_id, 159);
+        assert_eq!(p.target_oid, Some(0));
+        assert_eq!(p.component_idx, Some(-1));
+        assert_eq!(p.ack_id, Some(14));
+        assert!(p.cursor_hit_pos.is_some());
+
+        let mut st = PlayerActionState::Idle;
+        assert_eq!(
+            st.resolve_start(&p, None, None, 1000),
+            ResolvedActionKind::DrinkWaterSource
+        );
+    }
+
+    #[test]
+    fn resolves_open_food_and_toggle_energy_actions() {
+        let mut st = PlayerActionState::Idle;
+
+        let open_payload = StandardActionStartPayload {
+            action_id: 0,
+            main_item_oid: Some(0x1111),
+            target_oid: None,
+            target_parent_oid: None,
+            component_idx: None,
+            ack_id: Some(1),
+            cursor_hit_pos: None,
+            recipe_id: None,
+            part_type: None,
+        };
+        assert_eq!(
+            st.resolve_start(&open_payload, Some("BrisketSpread"), None, 100),
+            ResolvedActionKind::OpenItem
+        );
+        assert_eq!(
+            opened_food_classname("BrisketSpread"),
+            Some("BrisketSpread_Opened")
+        );
+        assert!(matches!(
+            consumable_from_classname("BrisketSpread_Opened"),
+            Some(ConsumableEffect::Eat { .. })
+        ));
+        assert!(matches!(
+            consumable_from_classname("Pajka_Opened"),
+            Some(ConsumableEffect::Eat { .. })
+        ));
+
+        let on_payload = StandardActionStartPayload {
+            action_id: 11,
+            main_item_oid: Some(0x2222),
+            ..open_payload.clone()
+        };
+        assert_eq!(
+            st.resolve_start(&on_payload, Some("Roadflare"), None, 200),
+            ResolvedActionKind::ToggleEnergyItem { turn_on: true }
+        );
+
+        let off_payload = StandardActionStartPayload {
+            action_id: 12,
+            main_item_oid: Some(0x2222),
+            ..open_payload
+        };
+        assert_eq!(
+            st.resolve_start(&off_payload, Some("Flashlight"), None, 300),
+            ResolvedActionKind::ToggleEnergyItem { turn_on: false }
+        );
+    }
+
+    #[test]
+    fn p1_wave1_actions_and_ladder_state() {
+        let mut st = PlayerActionState::Idle;
+        let base = |action_id: i32| StandardActionStartPayload {
+            action_id,
+            main_item_oid: Some(0x3333),
+            target_oid: Some(0x4444),
+            target_parent_oid: None,
+            component_idx: None,
+            ack_id: Some(7),
+            cursor_hit_pos: None,
+            recipe_id: None,
+            part_type: None,
+        };
+
+        assert_eq!(st.resolve_start(&base(19), None, None, 100), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(21), None, None, 110), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(43), None, None, 120), ResolvedActionKind::PlaceFireplace);
+        assert!(matches!(
+            st.resolve_start(&base(111), Some("BakedBeansCan_Opened"), None, 130),
+            ResolvedActionKind::ForceFeedTarget(ConsumableEffect::Eat { .. })
+        ));
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(160), None, None, 140), ResolvedActionKind::EatSnow);
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(215), None, None, 150), ResolvedActionKind::RepairItem);
+        let _ = st.end_or_interrupt();
+
+        // ActionEnterLadder (266) must enter continuous Active state (120s) so end handlers clear climbing_ladder.
+        assert_eq!(st.resolve_start(&base(266), None, None, 200), ResolvedActionKind::EnterLadder);
+        assert!(matches!(st, PlayerActionState::Active(ref a) if a.duration_ms == 120_000));
+        assert_eq!(st.end_or_interrupt(), Some(ResolvedActionKind::EnterLadder));
+        assert!(matches!(st, PlayerActionState::Idle));
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "dayz-transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Performance"] }

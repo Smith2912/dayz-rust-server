@@ -1,0 +1,9 @@
+[package]
+name = "dayz-platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

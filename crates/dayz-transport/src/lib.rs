@@ -1,0 +1,67 @@
+//! Bounded transport operations reconstructed from scoped native evidence.
+//!
+//! The Windows adapter consumes an existing socket; it creates no listener or
+//! protocol, and proves no native manager, authentication, or game compatibility.
+//! Linux, IPv6, real socket execution, and native equivalence remain unqualified.
+
+pub mod client_control_payload;
+pub mod context_binding;
+pub mod controlled_server_state;
+pub mod handshake_record;
+pub mod handshake_reply;
+#[cfg(any(windows, test))]
+mod hash_output;
+pub mod local_receive;
+pub mod local_reply;
+pub mod matched_prefix;
+pub mod packet_materialization;
+pub mod peer_material;
+pub mod peer_serialize;
+pub mod plain_peer_output;
+pub mod prepared_output_dispatch;
+pub mod processed_envelope;
+pub mod processed_hash;
+pub mod receive_transform;
+pub mod rsa_components;
+pub mod rsa_public;
+pub mod send_transform;
+pub mod server_callback_prefix;
+pub mod state_one;
+pub mod state_session;
+pub mod state_two;
+
+#[cfg(windows)]
+pub mod state_one_windows;
+
+#[cfg(windows)]
+pub mod state_two_windows;
+
+#[cfg(windows)]
+pub mod receive_crypto_windows;
+
+#[cfg(windows)]
+pub mod peer_keys_windows;
+
+#[cfg(windows)]
+pub mod rsa_public_windows;
+
+// N10's frozen internal kernel has no supported selector/manager attachment yet.
+#[allow(dead_code)]
+mod key_table;
+
+#[cfg(windows)]
+pub mod receive;
+
+#[cfg(windows)]
+pub mod send;
+
+#[cfg(windows)]
+pub mod control_event_windows;
+
+#[cfg(windows)]
+pub use send::{RawSendError, RawSendOutcome};
+
+#[cfg(windows)]
+pub use receive::{
+    OBSERVED_RECEIVE_CAPACITY, ReceiveError, ReceiveOutcome, ReceivedDatagram, WindowsReceiver,
+};

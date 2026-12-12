@@ -1,0 +1,584 @@
+//! Pure-Rust streaming `cfgspawnabletypes.xml` parser and overlay merger.
+
+use crate::xml::{
+    Cursor, MAX_XML_BYTES, XmlError, unescape_entities, unescape_entities_into, validate_entities,
+};
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnableTypesXmlError {
+    Xml(XmlError),
+    WrongRoot { found: String },
+    UnexpectedChild { section: &'static str, tag: String },
+    MissingAttribute {
+        type_name: String,
+        element: &'static str,
+        attr: &'static str,
+    },
+    InvalidFloat {
+        type_name: String,
+        element: &'static str,
+        attr: &'static str,
+        value: String,
+    },
+}
+
+impl fmt::Display for SpawnableTypesXmlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Xml(e) => write!(f, "XML parse error: {e}"),
+            Self::WrongRoot { found } => {
+                write!(f, "expected <spawnabletypes> root, found <{found}>")
+            }
+            Self::UnexpectedChild { section, tag } => {
+                write!(f, "unexpected element <{tag}> inside <{section}>")
+            }
+            Self::MissingAttribute {
+                type_name,
+                element,
+                attr,
+            } => write!(
+                f,
+                "spawnable type '{type_name}': missing attribute '{attr}' on <{element}>"
+            ),
+            Self::InvalidFloat {
+                type_name,
+                element,
+                attr,
+                value,
+            } => write!(
+                f,
+                "spawnable type '{type_name}': invalid float '{value}' for {element}@{attr}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SpawnableTypesXmlError {}
+
+impl From<XmlError> for SpawnableTypesXmlError {
+    fn from(value: XmlError) -> Self {
+        Self::Xml(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnableItemChance {
+    pub name: String,
+    pub chance: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnableItemGroup {
+    pub chance: f32,
+    pub preset: Option<String>,
+    pub items: Vec<SpawnableItemChance>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnableTypeDef {
+    pub name: String,
+    pub hoarder: bool,
+    pub damage_min: Option<f32>,
+    pub damage_max: Option<f32>,
+    pub tags: Vec<String>,
+    pub attachments: Vec<SpawnableItemGroup>,
+    pub cargo: Vec<SpawnableItemGroup>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpawnableTypesConfig {
+    entries: Vec<SpawnableTypeDef>,
+    index: HashMap<String, usize>,
+}
+
+impl SpawnableTypesConfig {
+    /// Parse `cfgspawnabletypes.xml` using streaming `xml::Cursor`.
+    pub fn parse_str(xml: &str) -> Result<Self, SpawnableTypesXmlError> {
+        if xml.len() > MAX_XML_BYTES {
+            return Err(SpawnableTypesXmlError::Xml(XmlError::InputTooLarge));
+        }
+        let trimmed_bom = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+        let mut cursor = Cursor::new(trimmed_bom);
+        cursor.skip_misc()?;
+        if cursor.is_eof() {
+            return Err(SpawnableTypesXmlError::Xml(XmlError::EmptyDocument));
+        }
+        if cursor.starts_with_bytes(b"</") {
+            cursor.pos += 2;
+            let name = cursor.read_name().unwrap_or("").to_owned();
+            return Err(SpawnableTypesXmlError::Xml(
+                XmlError::UnexpectedClosingTag(name),
+            ));
+        }
+
+        let mut seen_attrs = Vec::with_capacity(8);
+        let (root_name, root_self_closing) =
+            cursor.parse_open_tag_with(&mut seen_attrs, |_, raw| validate_entities(raw))?;
+        if root_name != "spawnabletypes" {
+            return Err(SpawnableTypesXmlError::WrongRoot {
+                found: root_name.to_owned(),
+            });
+        }
+
+        let estimated = (trimmed_bom.len() / 256).clamp(8, 8192);
+        let mut entries = Vec::with_capacity(estimated);
+        let mut index = HashMap::with_capacity(estimated);
+        let mut scratch = String::with_capacity(64);
+
+        if !root_self_closing {
+            loop {
+                cursor.skip_ws();
+                let Some(b) = cursor.peek() else {
+                    return Err(SpawnableTypesXmlError::Xml(XmlError::UnexpectedEof));
+                };
+                if b == b'<' {
+                    match cursor.peek_at(1) {
+                        Some(b'/') => {
+                            cursor.read_closing_tag_checked("spawnabletypes")?;
+                            break;
+                        }
+                        Some(b'!') if cursor.starts_with_bytes(b"<!--") => {
+                            cursor.skip_comment_body()?;
+                        }
+                        Some(b'!') if cursor.starts_with_bytes(b"<![CDATA[") => {
+                            let _ = cursor.read_cdata_slice()?;
+                        }
+                        _ => {
+                            let entry = parse_spawnable_type_stream(
+                                &mut cursor,
+                                &mut seen_attrs,
+                                &mut scratch,
+                            )?;
+                            if let Some(&idx) = index.get(&entry.name) {
+                                entries[idx] = entry;
+                            } else {
+                                let idx = entries.len();
+                                index.insert(entry.name.clone(), idx);
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                } else {
+                    let raw = cursor.scan_text_until_tag();
+                    validate_entities(raw)?;
+                }
+            }
+        }
+
+        cursor.skip_misc()?;
+        if !cursor.is_eof() {
+            if cursor.peek() == Some(b'<') && cursor.peek_at(1) != Some(b'/') {
+                return Err(SpawnableTypesXmlError::Xml(
+                    XmlError::MultipleRootElements,
+                ));
+            }
+            return Err(SpawnableTypesXmlError::Xml(XmlError::TrailingContent));
+        }
+
+        entries.shrink_to_fit();
+        Ok(Self { entries, index })
+    }
+
+    pub fn entries(&self) -> &[SpawnableTypeDef] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, classname: &str) -> Option<&SpawnableTypeDef> {
+        self.index.get(classname).map(|&idx| &self.entries[idx])
+    }
+
+    /// Merge `overlay` into `self` with last-override-wins per item classname.
+    pub fn merge_overrides(&mut self, overlay: &SpawnableTypesConfig) -> usize {
+        let mut applied = 0usize;
+        self.entries.reserve(overlay.entries.len());
+        self.index.reserve(overlay.entries.len());
+        for entry in &overlay.entries {
+            if let Some(&idx) = self.index.get(&entry.name) {
+                self.entries[idx] = entry.clone();
+            } else {
+                let idx = self.entries.len();
+                self.index.insert(entry.name.clone(), idx);
+                self.entries.push(entry.clone());
+            }
+            applied += 1;
+        }
+        applied
+    }
+
+    /// Deterministically roll attachment classnames configured for `classname`.
+    pub fn default_attachments_for(&self, classname: &str, seed: u64) -> Vec<String> {
+        let Some(def) = self.get(classname) else {
+            return Vec::new();
+        };
+        roll_groups(&def.attachments, seed ^ 0xA77A_C400_0000_0001)
+    }
+
+    /// Deterministically roll cargo classnames configured for `classname`.
+    pub fn default_cargo_for(&self, classname: &str, seed: u64) -> Vec<String> {
+        let Some(def) = self.get(classname) else {
+            return Vec::new();
+        };
+        roll_groups(&def.cargo, seed ^ 0xCA46_0000_0000_0002)
+    }
+}
+
+fn next_roll01(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let mant = (z >> 40) as u32;
+    (mant as f32) / ((1u32 << 24) as f32)
+}
+
+fn roll_groups(groups: &[SpawnableItemGroup], seed: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rng = seed.wrapping_add(1);
+    for group in groups {
+        let group_roll = next_roll01(&mut rng);
+        if group_roll > group.chance.clamp(0.0, 1.0) || group.items.is_empty() {
+            continue;
+        }
+        let sum_chance: f32 = group.items.iter().map(|i| i.chance.max(0.0)).sum();
+        if group.items.len() > 1 && sum_chance <= 1.001 {
+            let pick = next_roll01(&mut rng);
+            let mut accum = 0.0f32;
+            for item in &group.items {
+                accum += item.chance.clamp(0.0, 1.0);
+                if pick < accum {
+                    out.push(item.name.clone());
+                    break;
+                }
+            }
+        } else {
+            for item in &group.items {
+                if next_roll01(&mut rng) <= item.chance.clamp(0.0, 1.0) {
+                    out.push(item.name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_spawnable_type_stream<'a>(
+    cursor: &mut Cursor<'a>,
+    seen_attrs: &mut Vec<&'a str>,
+    scratch: &mut String,
+) -> Result<SpawnableTypeDef, SpawnableTypesXmlError> {
+    let mut raw_name: Option<&'a str> = None;
+    let (tag_name, self_closing) = cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
+        validate_entities(raw)?;
+        if attr == "name" {
+            raw_name = Some(raw);
+        }
+        Ok(())
+    })?;
+
+    if tag_name != "type" {
+        return Err(SpawnableTypesXmlError::UnexpectedChild {
+            section: "spawnabletypes",
+            tag: tag_name.to_owned(),
+        });
+    }
+
+    let name = match raw_name {
+        Some(raw) => unescape_entities(raw)?,
+        None => {
+            return Err(SpawnableTypesXmlError::MissingAttribute {
+                type_name: "<unnamed>".to_owned(),
+                element: "type",
+                attr: "name",
+            });
+        }
+    };
+
+    let mut def = SpawnableTypeDef {
+        name: name.clone(),
+        hoarder: false,
+        damage_min: None,
+        damage_max: None,
+        tags: Vec::new(),
+        attachments: Vec::new(),
+        cargo: Vec::new(),
+    };
+
+    if self_closing {
+        return Ok(def);
+    }
+
+    loop {
+        cursor.skip_ws();
+        let Some(b) = cursor.peek() else {
+            return Err(SpawnableTypesXmlError::Xml(XmlError::UnexpectedEof));
+        };
+        if b == b'<' {
+            match cursor.peek_at(1) {
+                Some(b'/') => {
+                    cursor.read_closing_tag_checked("type")?;
+                    break;
+                }
+                Some(b'!') if cursor.starts_with_bytes(b"<!--") => {
+                    cursor.skip_comment_body()?;
+                }
+                Some(b'!') if cursor.starts_with_bytes(b"<![CDATA[") => {
+                    let _ = cursor.read_cdata_slice()?;
+                }
+                _ => {
+                    let mut raw_attr_name: Option<&'a str> = None;
+                    let mut raw_chance: Option<&'a str> = None;
+                    let mut raw_min: Option<&'a str> = None;
+                    let mut raw_max: Option<&'a str> = None;
+                    let (child_name, child_self_closing) =
+                        cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
+                            validate_entities(raw)?;
+                            match attr {
+                                "name" => raw_attr_name = Some(raw),
+                                "chance" => raw_chance = Some(raw),
+                                "min" => raw_min = Some(raw),
+                                "max" => raw_max = Some(raw),
+                                _ => {}
+                            }
+                            Ok(())
+                        })?;
+
+                    match child_name {
+                        "hoarder" => {
+                            if !child_self_closing {
+                                cursor.skip_element_body("hoarder", 2)?;
+                            }
+                            def.hoarder = true;
+                        }
+                        "tag" => {
+                            if !child_self_closing {
+                                cursor.skip_element_body("tag", 2)?;
+                            }
+                            if let Some(raw_tag) = raw_attr_name {
+                                def.tags.push(unescape_entities(raw_tag)?);
+                            }
+                        }
+                        "damage" => {
+                            if !child_self_closing {
+                                cursor.skip_element_body("damage", 2)?;
+                            }
+                            if let Some(raw) = raw_min {
+                                def.damage_min = Some(parse_f32_attr(&name, "damage", "min", raw, scratch)?);
+                            }
+                            if let Some(raw) = raw_max {
+                                def.damage_max = Some(parse_f32_attr(&name, "damage", "max", raw, scratch)?);
+                            }
+                        }
+                        "attachments" | "cargo" => {
+                            let group_tag: &'static str = if child_name == "attachments" {
+                                "attachments"
+                            } else {
+                                "cargo"
+                            };
+                            let group_chance = match raw_chance {
+                                Some(raw) => parse_f32_attr(&name, group_tag, "chance", raw, scratch)?,
+                                None => 1.0,
+                            };
+                            let group = if child_self_closing {
+                                SpawnableItemGroup {
+                                    chance: group_chance,
+                                    preset: None,
+                                    items: Vec::new(),
+                                }
+                            } else {
+                                parse_spawnable_group_body(
+                                    cursor,
+                                    &name,
+                                    group_tag,
+                                    group_chance,
+                                    seen_attrs,
+                                    scratch,
+                                )?
+                            };
+                            if group_tag == "attachments" {
+                                def.attachments.push(group);
+                            } else {
+                                def.cargo.push(group);
+                            }
+                        }
+                        other => {
+                            if !child_self_closing {
+                                cursor.skip_element_body(other, 2)?;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let raw = cursor.scan_text_until_tag();
+            validate_entities(raw)?;
+        }
+    }
+
+    Ok(def)
+}
+
+fn parse_spawnable_group_body<'a>(
+    cursor: &mut Cursor<'a>,
+    type_name: &str,
+    group_tag: &'static str,
+    chance: f32,
+    seen_attrs: &mut Vec<&'a str>,
+    scratch: &mut String,
+) -> Result<SpawnableItemGroup, SpawnableTypesXmlError> {
+    let mut group = SpawnableItemGroup {
+        chance,
+        preset: None,
+        items: Vec::new(),
+    };
+    loop {
+        cursor.skip_ws();
+        let Some(b) = cursor.peek() else {
+            return Err(SpawnableTypesXmlError::Xml(XmlError::UnexpectedEof));
+        };
+        if b == b'<' {
+            match cursor.peek_at(1) {
+                Some(b'/') => {
+                    cursor.read_closing_tag_checked(group_tag)?;
+                    break;
+                }
+                Some(b'!') if cursor.starts_with_bytes(b"<!--") => {
+                    cursor.skip_comment_body()?;
+                }
+                Some(b'!') if cursor.starts_with_bytes(b"<![CDATA[") => {
+                    let _ = cursor.read_cdata_slice()?;
+                }
+                _ => {
+                    let mut raw_name: Option<&'a str> = None;
+                    let mut raw_chance: Option<&'a str> = None;
+                    let (child_name, child_self_closing) =
+                        cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
+                            validate_entities(raw)?;
+                            match attr {
+                                "name" => raw_name = Some(raw),
+                                "chance" => raw_chance = Some(raw),
+                                _ => {}
+                            }
+                            Ok(())
+                        })?;
+                    if !child_self_closing {
+                        cursor.skip_element_body(child_name, 3)?;
+                    }
+                    match child_name {
+                        "item" => {
+                            let item_name = raw_name.ok_or_else(|| {
+                                SpawnableTypesXmlError::MissingAttribute {
+                                    type_name: type_name.to_owned(),
+                                    element: "item",
+                                    attr: "name",
+                                }
+                            })?;
+                            let item_chance = match raw_chance {
+                                Some(raw) => parse_f32_attr(type_name, "item", "chance", raw, scratch)?,
+                                None => 1.0,
+                            };
+                            group.items.push(SpawnableItemChance {
+                                name: unescape_entities(item_name)?,
+                                chance: item_chance,
+                            });
+                        }
+                        "preset" => {
+                            if let Some(raw_preset) = raw_name {
+                                group.preset = Some(unescape_entities(raw_preset)?);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            let raw = cursor.scan_text_until_tag();
+            validate_entities(raw)?;
+        }
+    }
+    Ok(group)
+}
+
+fn parse_f32_attr(
+    type_name: &str,
+    element: &'static str,
+    attr: &'static str,
+    raw: &str,
+    scratch: &mut String,
+) -> Result<f32, SpawnableTypesXmlError> {
+    let val_str = if raw.as_bytes().contains(&b'&') {
+        scratch.clear();
+        unescape_entities_into(raw, scratch)?;
+        scratch.trim()
+    } else {
+        raw.trim()
+    };
+    val_str.parse::<f32>().map_err(|_| SpawnableTypesXmlError::InvalidFloat {
+        type_name: type_name.to_owned(),
+        element,
+        attr,
+        value: val_str.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_merges_and_rolls_spawnable_types() {
+        let base_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<spawnabletypes>
+  <type name="M4A1">
+    <attachments chance="1.00">
+      <item name="M4_RISHndgrd" chance="1.00" />
+    </attachments>
+    <attachments chance="1.00">
+      <item name="Mag_STANAG_30Rnd" chance="0.50" />
+      <item name="Mag_STANAGCoupled_30Rnd" chance="0.50" />
+    </attachments>
+  </type>
+  <type name="Bag_Alice">
+    <cargo chance="1.00">
+      <item name="BandageDressing" chance="1.00" />
+    </cargo>
+  </type>
+</spawnabletypes>"#;
+
+        let overlay_xml = r#"<spawnabletypes>
+  <type name="Bag_Alice">
+    <damage min="0.1" max="0.4" />
+    <cargo chance="1.00">
+      <item name="WaterBottle" chance="1.00" />
+    </cargo>
+  </type>
+  <type name="CustomModBox">
+    <hoarder />
+  </type>
+</spawnabletypes>"#;
+
+        let mut cfg = SpawnableTypesConfig::parse_str(base_xml).expect("parse base");
+        let overlay = SpawnableTypesConfig::parse_str(overlay_xml).expect("parse overlay");
+        assert_eq!(cfg.merge_overrides(&overlay), 2);
+        assert_eq!(cfg.len(), 3);
+
+        let att = cfg.default_attachments_for("M4A1", 42);
+        assert_eq!(att.len(), 2);
+        assert_eq!(att[0], "M4_RISHndgrd");
+        assert!(att[1] == "Mag_STANAG_30Rnd" || att[1] == "Mag_STANAGCoupled_30Rnd");
+
+        let bag_cargo = cfg.default_cargo_for("Bag_Alice", 42);
+        assert_eq!(bag_cargo, vec!["WaterBottle"]);
+        assert!(cfg.get("CustomModBox").expect("custom").hoarder);
+    }
+}

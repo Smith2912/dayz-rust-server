@@ -1,0 +1,262 @@
+//! One Windows raw receive attempt, with no packet allocation or retention.
+//!
+//! N5 Evidence ev_dfd77c327dae06257e4d0a235f4cdd58d69a7dc9ed5c84d81715542b3c774974
+//! records flags-0 recvfrom and local count/source behavior. The callback in
+//! ev_1c8d122ea0b934df3f3ad28157bfb46b16cfa2728e57742328bb2b7bf8dc81b4
+//! supplies 2047 input bytes, distinct from 2048 downstream output capacity.
+//! N6 deliberately chooses socket ownership/nonblocking setup, typed IPv4 and
+//! outcomes. Native mode setup, source-context carry and computed manager target
+//! remain unrecovered; this module performs no manager call or native ABI mapping.
+
+use std::{
+    error::Error,
+    fmt, io,
+    mem::size_of,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    os::windows::io::AsRawSocket,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR, WSAEWOULDBLOCK, WSAGetLastError, recvfrom,
+};
+
+/// Input capacity of the selected native callback, not a general MTU or protocol limit.
+pub const OBSERVED_RECEIVE_CAPACITY: usize = 2047;
+
+/// A positive datagram view into the actual caller-supplied buffer prefix.
+///
+/// Source validity conveys no authentication, decoding, or native session identity.
+pub struct ReceivedDatagram<'b> {
+    bytes: &'b [u8],
+    source: SocketAddrV4,
+}
+
+impl ReceivedDatagram<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    pub fn source(&self) -> SocketAddrV4 {
+        self.source
+    }
+}
+
+impl fmt::Debug for ReceivedDatagram<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceivedDatagram")
+            .field("length", &self.bytes.len())
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Exactly one receive attempt; the nonpositive outcomes expose no bytes or source.
+#[derive(Debug)]
+pub enum ReceiveOutcome<'b> {
+    Received(ReceivedDatagram<'b>),
+    WouldBlock,
+    ZeroLengthDatagram,
+}
+
+/// Rust validation and OS errors, never native game/disconnect codes or packet data.
+#[derive(Debug)]
+pub enum ReceiveError {
+    BufferTooSmall { provided: usize, required: usize },
+    InvalidCount { count: i32, capacity: usize },
+    InvalidSourceAddress { length: i32, family: u16 },
+    Os(io::Error),
+}
+
+impl fmt::Display for ReceiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BufferTooSmall { provided, required } => {
+                write!(
+                    f,
+                    "receive buffer has {provided} bytes; requires {required}"
+                )
+            }
+            Self::InvalidCount { count, capacity } => {
+                write!(f, "receive count {count} is outside 1..={capacity}")
+            }
+            Self::InvalidSourceAddress { length, family } => write!(
+                f,
+                "invalid receive source length {length}, family {family}; requires length {} and IPv4 family {AF_INET}",
+                size_of::<SOCKADDR_IN>()
+            ),
+            Self::Os(error) => write!(f, "receive OS error: {error}"),
+        }
+    }
+}
+
+impl Error for ReceiveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Os(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Owns a caller-created socket for serialized receive and explicit raw send.
+/// No bind/connect, background work, automatic retry or buffering is performed.
+///
+/// Caller-retained clones must not receive from this socket or change its shared
+/// blocking mode. This API cannot prevent already-existing clones outside its ownership.
+pub struct WindowsReceiver {
+    socket: UdpSocket,
+}
+
+impl WindowsReceiver {
+    /// Consume an existing IPv4 socket, then configure it nonblocking.
+    ///
+    /// This mode setup is an N6 Rust policy, not recovered native setup. Validation
+    /// or configuration failure drops the consumed socket. No socket is created,
+    /// bound, connected, cloned or converted into a second raw-handle owner.
+    pub fn from_socket(socket: UdpSocket) -> io::Result<Self> {
+        if !matches!(socket.local_addr()?, SocketAddr::V4(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WindowsReceiver requires a local IPv4 socket",
+            ));
+        }
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket })
+    }
+
+    /// Borrow caller storage for exactly one attempt, with no waiting or retry.
+    ///
+    /// Buffers smaller than 2047 fail before the backend is entered. Larger
+    /// suffixes are never supplied to the backend. An OS/error outcome can leave
+    /// the prefix modified, but exposes no valid datagram view. Would-block and
+    /// zero do not supply a fresh source or reproduce native source-context carry.
+    pub fn receive<'b>(
+        &mut self,
+        buffer: &'b mut [u8],
+    ) -> Result<ReceiveOutcome<'b>, ReceiveError> {
+        receive_with_backend(
+            &mut SocketBackend {
+                socket: &self.socket,
+            },
+            buffer,
+        )
+    }
+
+    /// One flags-zero send attempt on this same caller-created IPv4 socket.
+    /// A positive OS count is not delivery; WouldBlock never claims a sent packet.
+    pub fn send_to(
+        &mut self,
+        destination: SocketAddrV4,
+        input: &[u8],
+    ) -> Result<crate::send::RawSendOutcome, crate::send::RawSendError> {
+        crate::send::send_on_socket(&self.socket, destination, input)
+    }
+}
+
+enum BackendResult {
+    Count {
+        count: i32,
+        source: SOCKADDR_IN,
+        source_length: i32,
+    },
+    OsError(i32),
+}
+
+trait ReceiveBackend {
+    fn receive(&mut self, buffer: &mut [u8]) -> BackendResult;
+}
+
+struct SocketBackend<'s> {
+    socket: &'s UdpSocket,
+}
+
+impl ReceiveBackend for SocketBackend<'_> {
+    fn receive(&mut self, buffer: &mut [u8]) -> BackendResult {
+        debug_assert_eq!(buffer.len(), OBSERVED_RECEIVE_CAPACITY);
+        let mut source = SOCKADDR_IN::default();
+        let mut source_length = size_of::<SOCKADDR_IN>() as i32;
+        // SAFETY: The owned standard-library socket remains live and its raw
+        // handle is borrowed only. The private common path supplies exactly 2047
+        // writable bytes, which fit i32. `source` is a zero-initialized SDK object,
+        // and its advertised capacity is exactly its allocation. All pointers
+        // remain live for this one synchronous call; none is retained here.
+        let count = unsafe {
+            recvfrom(
+                self.socket.as_raw_socket() as SOCKET,
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                0,
+                (&raw mut source).cast::<SOCKADDR>(),
+                &raw mut source_length,
+            )
+        };
+        if count == SOCKET_ERROR {
+            // SAFETY: Capture this thread's WinSock error immediately after the
+            // failed call, before any other OS call. std owns WSA/socket lifetime;
+            // no WSAStartup, cleanup, close or duplicate ownership is introduced.
+            let code = unsafe { WSAGetLastError() };
+            BackendResult::OsError(code)
+        } else {
+            BackendResult::Count {
+                count,
+                source,
+                source_length,
+            }
+        }
+    }
+}
+
+fn source_address(source: &SOCKADDR_IN, length: i32) -> Result<SocketAddrV4, ReceiveError> {
+    if length != size_of::<SOCKADDR_IN>() as i32 || source.sin_family != AF_INET {
+        return Err(ReceiveError::InvalidSourceAddress {
+            length,
+            family: source.sin_family,
+        });
+    }
+    // SAFETY: The SDK union consists of integer views of four initialized bytes.
+    // The complete zero-initialized SDK object is returned by the backend. Its
+    // checked family/length admit the IPv4 view; byte fields preserve network
+    // memory order without interpreting the u32 view in host byte order.
+    let bytes = unsafe { source.sin_addr.S_un.S_un_b };
+    Ok(SocketAddrV4::new(
+        Ipv4Addr::new(bytes.s_b1, bytes.s_b2, bytes.s_b3, bytes.s_b4),
+        u16::from_be(source.sin_port),
+    ))
+}
+
+fn receive_with_backend<'b>(
+    backend: &mut impl ReceiveBackend,
+    buffer: &'b mut [u8],
+) -> Result<ReceiveOutcome<'b>, ReceiveError> {
+    if buffer.len() < OBSERVED_RECEIVE_CAPACITY {
+        return Err(ReceiveError::BufferTooSmall {
+            provided: buffer.len(),
+            required: OBSERVED_RECEIVE_CAPACITY,
+        });
+    }
+    let prefix = &mut buffer[..OBSERVED_RECEIVE_CAPACITY];
+    match backend.receive(prefix) {
+        BackendResult::OsError(WSAEWOULDBLOCK) => Ok(ReceiveOutcome::WouldBlock),
+        BackendResult::OsError(code) => Err(ReceiveError::Os(io::Error::from_raw_os_error(code))),
+        BackendResult::Count { count: 0, .. } => Ok(ReceiveOutcome::ZeroLengthDatagram),
+        BackendResult::Count {
+            count,
+            source,
+            source_length,
+        } => {
+            if count < 1 || count as usize > prefix.len() {
+                return Err(ReceiveError::InvalidCount {
+                    count,
+                    capacity: prefix.len(),
+                });
+            }
+            let source = source_address(&source, source_length)?;
+            Ok(ReceiveOutcome::Received(ReceivedDatagram {
+                bytes: &prefix[..count as usize],
+                source,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

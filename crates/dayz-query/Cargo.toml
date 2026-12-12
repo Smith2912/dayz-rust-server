@@ -1,0 +1,20 @@
+[package]
+name = "dayz-query"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+default-run = "dayz-query"
+
+[[bin]]
+name = "dayz-query-probe"
+path = "src/bin/probe.rs"
+
+[[bin]]
+name = "dayz-query-rules"
+path = "src/bin/rules.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

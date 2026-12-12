@@ -1,0 +1,27 @@
+name: Feature or Parity Request
+description: Propose work on an open checklist item or clean-room enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the **In-Depth Project Progress Checklist** in `README.md` before submitting. Never attach proprietary assets or decompiled scripts.
+  - type: input
+    id: checklist_item
+    attributes:
+      label: Related Checklist Section
+      description: Which section/item in `README.md` does this relate to?
+      placeholder: "e.g., Section 8 - Wildlife .agr locomotion"
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem / Goal
+      description: Describe what vanilla parity gap or server capability you want to add.
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Proposed Clean-Room Design
+      description: Outline the Rust crates, wire messages, or tests involved.

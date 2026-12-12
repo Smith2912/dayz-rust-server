@@ -1,0 +1,20 @@
+[package]
+name = "dayz-bootstrap"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+dayz-pbo = { path = "../dayz-pbo" }
+dayz-config = { path = "../dayz-config" }
+dayz-enforce = { path = "../dayz-enforce" }
+dayz-world = { path = "../dayz-world" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dayz-session = { path = "../dayz-session" }
+dayz-transport = { path = "../dayz-transport" }
+dayz-query = { path = "../dayz-query" }

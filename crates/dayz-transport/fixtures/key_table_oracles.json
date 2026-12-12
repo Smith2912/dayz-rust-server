@@ -1,0 +1,147 @@
+{
+  "schema": "dayz-network.n9.preimplementation-oracles.v1",
+  "status": "proposal-for-lead-freeze-no-implementation",
+  "author": "Networking and Services",
+  "origin": "Synthetic hash-table unit test expectations.",
+  "encoding": {
+    "capacity": 16,
+    "slot_bytes": 12,
+    "hex": "lowercase contiguous byte order, two hex digits per byte",
+    "initial": "fill all 16 controls/slots, then apply decimal-index overrides; counters are u32",
+    "expected_delta": "replace only listed whole slots/controls/counters; every unlisted byte/counter stays unchanged",
+    "unchanged": "complete snapshot equality, including padding and counters",
+    "probes": "number of control bytes inspected; maintenance stops inspect zero",
+    "errors": "chosen Rust finite-stop policies, not native error codes"
+  },
+  "constructor_oracle": {
+    "operation": "new",
+    "seed_slots_fill": "cc",
+    "expected": { "controls_fill": "80", "slots_fill": "cc", "live": 0, "secondary": 0 },
+    "basis": ["I2", "Rust initialized owned storage policy"]
+  },
+  "cases": [
+    {
+      "id": "F01-live-zero-short-circuit",
+      "basis": ["L1"],
+      "initial": { "controls_fill": "00", "slot_fill": "cc", "live": 0, "secondary": 9 },
+      "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000",
+      "expected": { "result": "missing", "probes": 0, "unchanged": true }
+    },
+    {
+      "id": "F02-six-byte-equality-ignores-tail",
+      "basis": ["L3"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "00000000000011227856ccdd" }, "live": 1, "secondary": 0 },
+      "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000",
+      "expected": { "result": "found", "slot": 0, "probes": 1, "unchanged": true }
+    },
+    {
+      "id": "F03-fingerprint-collision-compares-dword",
+      "basis": ["L2", "L3"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "00", "1": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "80000000000011220000cccc", "1": "000000000000aabb3412cccc" }, "live": 2, "secondary": 0 },
+      "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000",
+      "expected": { "result": "found", "slot": 1, "probes": 2, "unchanged": true }
+    },
+    {
+      "id": "F04-word-collision-compares-offset-four",
+      "basis": ["L3"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "01", "1": "01" }, "slot_fill": "cc", "slot_overrides": { "0": "00000000020011220000cccc", "1": "000000000100aabb3412cccc" }, "live": 2, "secondary": 0 },
+      "operation": "lookup", "key": "000000000100aabb", "hash_hex": "0000000000000001",
+      "expected": { "result": "found", "slot": 1, "probes": 2, "unchanged": true }
+    },
+    {
+      "id": "F05-empty-stops-before-later-match",
+      "basis": ["L4"],
+      "initial": { "controls_fill": "80", "control_overrides": { "1": "00" }, "slot_fill": "cc", "slot_overrides": { "1": "000000000000aabb3412cccc" }, "live": 1, "secondary": 0 },
+      "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000",
+      "expected": { "result": "missing", "probes": 1, "unchanged": true }
+    },
+    {
+      "id": "F06-negative-controls-and-sevenf-do-not-stop-lookup",
+      "basis": ["L4"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "fe", "1": "81", "2": "7f", "3": "00" }, "slot_fill": "cc", "slot_overrides": { "3": "000000000000aabb3412cccc" }, "live": 1, "secondary": 2 },
+      "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000",
+      "expected": { "result": "found", "slot": 3, "probes": 4, "unchanged": true }
+    },
+    {
+      "id": "F07-fe-reuse-copy-eight-payload-two-preserve-padding-secondary",
+      "basis": ["I4", "I5"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "fe" }, "slot_fill": "cc", "slot_overrides": { "0": "eeeeeeeeeeeeeeeeeeeea1b2" }, "live": 1, "secondary": 3 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "inserted", "slot": 0, "probes": 1, "delta": { "controls": { "0": "00" }, "slots": { "0": "000000000000aabb3412a1b2" }, "live": 2 } }
+    },
+    {
+      "id": "F08-other-negative-control-is-reusable",
+      "basis": ["I1", "I4", "I5"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "81" }, "slot_fill": "cc", "live": 1, "secondary": 0 },
+      "operation": "insert_raw", "key": "0100000000003344", "payload": "7856",
+      "expected": { "result": "inserted", "slot": 0, "probes": 1, "delta": { "controls": { "0": "01" }, "slots": { "0": "01000000000033447856cccc" }, "live": 2 } }
+    },
+    {
+      "id": "F09-insertion-wraps-fifteen-to-zero",
+      "basis": ["I1", "I4", "I5"],
+      "initial": { "controls_fill": "80", "control_overrides": { "15": "00" }, "slot_fill": "cc", "slot_overrides": { "15": "000000000000aabb0000cccc" }, "live": 1, "secondary": 0 },
+      "operation": "insert_raw", "key": "800700000000aabb", "payload": "3412",
+      "expected": { "result": "inserted", "slot": 0, "probes": 2, "delta": { "controls": { "0": "00" }, "slots": { "0": "800700000000aabb3412cccc" }, "live": 2 } },
+      "followup": { "operation": "lookup", "key": "8007000000007788", "hash_hex": "0000000000000780", "expected": { "result": "found", "slot": 0, "probes": 2, "unchanged": true } }
+    },
+    {
+      "id": "F10-duplicate-insertion-is-not-upsert",
+      "basis": ["I4", "I5", "L3"],
+      "initial": { "controls_fill": "80", "control_overrides": { "0": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "00000000000011227856a1b2" }, "live": 1, "secondary": 0 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "inserted", "slot": 1, "probes": 2, "delta": { "controls": { "1": "00" }, "slots": { "1": "000000000000aabb3412cccc" }, "live": 2 } },
+      "followup": { "operation": "lookup", "key": "000000000000ffff", "hash_hex": "0000000000000000", "expected": { "result": "found", "slot": 0, "probes": 1, "unchanged": true } }
+    },
+    {
+      "id": "F11-lookup-hash-is-supplied-not-recomputed",
+      "basis": ["L2", "L4"],
+      "initial": { "controls_fill": "80", "control_overrides": { "1": "00" }, "slot_fill": "cc", "slot_overrides": { "1": "80000000000011223412cccc" }, "live": 1, "secondary": 0 },
+      "operation": "lookup", "key": "8000000000001122", "hash_hex": "0000000000000000",
+      "expected": { "result": "missing", "probes": 1, "unchanged": true },
+      "followup": { "operation": "lookup", "key": "8000000000001122", "hash_hex": "0000000000000080", "expected": { "result": "found", "slot": 1, "probes": 1, "unchanged": true } }
+    },
+    {
+      "id": "F12-full-cycle-lookup-stops-in-rust",
+      "basis": ["L5", "Rust sixteen-probe policy"],
+      "initial": { "controls_fill": "00", "slot_fill": "cc", "live": 1, "secondary": 0 },
+      "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000",
+      "expected": { "result": "ProbeExhausted", "probes": 16, "unchanged": true }
+    },
+    {
+      "id": "F13-full-cycle-insertion-stops-without-mutation",
+      "basis": ["I4", "Rust sixteen-probe policy"],
+      "initial": { "controls_fill": "7f", "slot_fill": "cc", "live": 1, "secondary": 0 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "ProbeExhausted", "probes": 16, "unchanged": true }
+    },
+    {
+      "id": "F14-eleven-sixteenths-does-not-maintain",
+      "basis": ["I3", "I5"],
+      "initial": { "controls_fill": "80", "slot_fill": "cc", "live": 11, "secondary": 0 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "inserted", "slot": 0, "probes": 1, "delta": { "controls": { "0": "00" }, "slots": { "0": "000000000000aabb3412cccc" }, "live": 12 } }
+    },
+    {
+      "id": "F15-maintenance-same-capacity-six-live-six-secondary",
+      "basis": ["I3", "Rust pre-helper suspension policy"],
+      "initial": { "controls_fill": "80", "slot_fill": "cc", "live": 6, "secondary": 6 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "NeedsMaintenance", "requested_capacity": 16, "probes": 0, "unchanged": true }
+    },
+    {
+      "id": "F16-maintenance-double-seven-live-five-secondary",
+      "basis": ["I3", "Rust pre-helper suspension policy"],
+      "initial": { "controls_fill": "80", "slot_fill": "cc", "live": 7, "secondary": 5 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "NeedsMaintenance", "requested_capacity": 32, "probes": 0, "unchanged": true }
+    },
+    {
+      "id": "F17-wrapping-sum-and-live-counter",
+      "basis": ["I3", "I5", "Rust representable inconsistent parts"],
+      "initial": { "controls_fill": "80", "slot_fill": "cc", "live": 4294967295, "secondary": 1 },
+      "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412",
+      "expected": { "result": "inserted", "slot": 0, "probes": 1, "delta": { "controls": { "0": "00" }, "slots": { "0": "000000000000aabb3412cccc" }, "live": 0 } },
+      "followup": { "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000", "expected": { "result": "missing", "probes": 0, "unchanged": true } }
+    }
+  ]
+}

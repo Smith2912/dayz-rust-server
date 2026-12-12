@@ -1,0 +1,214 @@
+# DayZ Rust Dedicated Server (`1.30.164446`)
+
+Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_x64.exe` / `DayZLauncher.exe`).
+
+- **Codebase:** 11 workspace crates · 251 `.rs` files · ~206,182 LOC · Rust `2024` edition
+- **Automated Tests:** `1,051` passed · `0` failed · `74` ignored (`cargo test --workspace --offline --locked`)
+- **License:** Dual-licensed under [`MIT OR Apache-2.0`](LICENSE-MIT)
+- **Current Status:** Playable ChernarusPlus LAN / direct-connect server supporting real retail `DayZ_x64.exe` joins, Steam ticket verification, DayZ Launcher `A2S` discovery, player movement, inventory, building doors, Central Economy loot, Recast/Detour `.navmesh` infected AI, melee combat, HUD/survival vitals, BERCon, and binary persistence — actively progressing toward full vanilla production parity.
+
+---
+
+## Architecture & Workspace Crates
+
+| Crate | Purpose |
+|---|---|
+| `crates/dayz-bootstrap` | Dedicated server binary (`dayz-server`), CLI parsing, stage4/stage5 gameplay runtime, 338-action dispatcher, 1 ms tick loop, and `/metrics` HTTP endpoint |
+| `crates/dayz-world` | `.423` wire codec, replication messages, NetSync encoders, `.agr` animation codecs, WRP32 terrain heightfield, static P3D doors/buildings, demand-paged Recast/Detour `.navmesh` loader & A* pathing, Central Economy (`ce_mapgroups`), spatial bubble, and creature AI |
+| `crates/dayz-session` | Session handshake (`START`/`START2`, `clientState 0..10`), reliable/unreliable channel framing & CRC-32, Steam GameServer auth (`steamclient64.dll`), VoN relay, and BattlEye RCON (`UDP 2306`) |
+| `crates/dayz-transport` | Low-level `.423` UDP transport, RSA key exchange, XOR/key-table crypto, ACK/NACK bitmasks, and packet framing/split/reassembly |
+| `crates/dayz-enforce` | Player simulation, survival/metabolism/diseases, combat/ballistics/weapon FSM, crafting/fireplaces/base building, vehicles, anti-cheat validators, targeted Enforce script VM & `@CF`/`@VPPAdminTools` RPC routers, and async binary persistence (`players.bin`, `world_objects.bin`) |
+| `crates/dayz-config` | Parsers for `serverDZ.cfg`, `types.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgplayerspawnpoints.xml`, `cfgeconomycore.xml`, `cfgweather.xml`, `*_territories.xml`, and admin/ban/whitelist files |
+| `crates/dayz-pbo` | PBO/EBO archive reader, LZSS decompression, and `.bikey`/`.bisign` v2/v3 RSA signature verification (`verifySignatures=2`) |
+| `crates/dayz-query` | UDP `27016` `A2S_INFO`, `A2S_RULES`, and `A2S_PLAYER` implementation for DayZ Launcher and Steam server browser discovery |
+| `crates/dayz-audit` | Archive and content inspection/verification utilities |
+| `crates/dayz-platform` | OS/platform helpers and storage/cache locking primitives |
+| `crates/dayz-transport-probe` | Diagnostic UDP transport probing binary |
+
+---
+
+## Quick Start (Windows LAN / Direct Connect)
+
+### Prerequisites
+- Rust toolchain supporting Rust `2024` edition
+- A legal local installation of Steam **DayZ Server** (`1.30.164446`, e.g. `C:\Program Files (x86)\Steam\steamapps\common\DayZServer`) for retail map/PBO/XML/navmesh assets and `steam_api64.dll` / `steamclient64.dll`
+
+### Build & Test
+```powershell
+# Build release server and query probe binaries
+cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
+
+# Run the full workspace test suite
+cargo test --workspace --offline --locked -- --quiet
+```
+
+### Launch & Connect on LAN
+```powershell
+# Start the LAN playtest server (creates/uses a local serverDZ.cfg and storage_1 directory)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-lan-playtest.ps1
+
+# Verify A2S_INFO / A2S_RULES / A2S_PLAYER responses
+.\target\release\dayz-query-probe.exe 127.0.0.1:27016
+```
+
+Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with BattlEye disabled (BattlEye anti-cheat driver/heartbeat integration is not currently enabled).
+
+---
+
+## In-Depth Project Progress Checklist
+
+> **Legend:**
+> - ✅ **`DONE`** — Implemented and verified by automated tests and/or live retail client playtesting.
+> - 🟡 **`PARTIAL / PLAYTEST`** — Core code or wire codecs implemented, pending live retail playtest sign-off or remaining edge-case parity.
+> - ⏳ **`TODO`** — Not yet implemented or major system still required for full vanilla parity.
+
+### Progress Overview
+
+| # | Area | Status | Notes |
+|---:|---|---|---|
+| 1 | Transport, Framing, Crypto & Session Handshake | ✅ Mostly Done | Core `.423` transport, RSA/XOR, CRC-32 batch fix, and `clientState` flow work live; IPv6 & Extended-ACK open |
+| 2 | Auth, PBO Signatures, Query & Anti-Cheat | ✅ Functional (LAN/Direct) | Steam auth, PBO SigVer, `A2S`, BERCon, and server-side AC work; public Steam Master & BattlEye open |
+| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
+| 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
+| 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Core Live | Startup CE loot (~19k objects) & weather sync live; multi-hour CE soak, heli crashes & gas zones open |
+| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Core Playable | Movement, loadout, core actions, vitals & fall damage work live; ponds, remaining actions, full medical & swimming open |
+| 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
+| 8 | Infected AI & Wildlife | 🟡 Infected Live / Wildlife TODO | `infected.agr` + `ZombieBase` NetSync + navmesh + LOS working; live sign-off & wildlife `.agr` open |
+| 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
+| 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
+| 11 | Persistence, Modding & Enforce Scripting | 🟡 Clean-Room Custom | `players.bin`/`world_objects.bin` + `@CF`/`@VPPAdminTools` shims work; arbitrary Workshop `.c` mods & SQLite open |
+| 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,051` tests ready; multi-map, Linux port & multi-hour soak open |
+
+---
+
+### 1. Transport, Framing, Crypto & Session Handshake
+- ✅ **DONE** — `.423` UDP transport, RSA key exchange, XOR/key-table packet encryption, ACK/NACK bitmasks, and MTU coalescing (`dayz-transport`)
+- ✅ **DONE** — Session handshake `START`/`START2`, `clientState 0..10` progression, reconnect handling, and per-generation session retirement (`dayz-session`)
+- ✅ **DONE** — Reliable-channel ACK window tracking, ordered/split packet reassembly, and frame CRC-32 checksum slot zeroing on batch sends and retransmits
+- ✅ **DONE** — Dead-player `BacktrackingStateDayZPlayer(54)` and `client_sim_ready` suppression preventing client CTD
+- ⏳ **TODO** — IPv6 transport support and full Extended-ACK (`0xb18ac212`) wire parity
+- 🟡 **PARTIAL / PLAYTEST** — Multi-client auth queue position reporting and live stress-tested packet-loss/reconnect recovery
+
+### 2. Authentication, PBO Signatures, Query & Anti-Cheat
+- ✅ **DONE** — `steamclient64.dll` Steam auth ticket verification and Family Sharing owner handling
+- ✅ **DONE** — PBO/EBO archive parsing, LZSS decompression, and `.bikey`/`.bisign` v2/v3 RSA signature verification (`verifySignatures=2`)
+- ✅ **DONE** — UDP `27016` `A2S_INFO`, `A2S_RULES`, and `A2S_PLAYER` matching DayZ Launcher `1.30.164446` (`shard<id>` prefix, shared Steam query-port handling, BattlEye tag omitted when disabled)
+- ✅ **DONE** — BattlEye RCON (`UDP 2306`) BERCon v2 protocol with IP-based lockout and UTF-8 safe response chunking
+- ✅ **DONE** — Server-side anti-cheat sanity checks (inventory validator wired to `INPUT_UDT_INVENTORY`, ladder proximity, speed/reach bounds)
+- ⏳ **TODO** — Full BattlEye anti-cheat driver/heartbeat integration (currently disabled; no proprietary BE server SDK binary integration)
+- ⏳ **TODO** — Public Steam Master Server registration, heartbeats, and multi-region Community server browser verification beyond LAN / Direct Connect
+
+### 3. Wire Protocol, Replication & Spatial Bubble
+- ✅ **DONE** — `.423` wire primitives (ULEB128, zigzag `i32`, 7-bit presence masks, quantized vectors/matrices/quats, `RString`, `ParamsWriter`/`QStreamWriter`)
+- ✅ **DONE** — Core `NetworkMessageType` catalog (`~61+` typed variants) aligned to retail `1.30.164446`, including `Create*`/`Update*`, `SyncJuncture(30)`, `ScriptRPC(101)`, `Weather*`, `UpdateBuilding(99)`, `CreateDayZCreature(55)`, and `UpdateDayZCreatureIncremental(57)`
+- ✅ **DONE** — Retail `1.30.164446` NetSync `[Bools | Ints | Floats]` alignment across `ZombieBase` and item/vehicle/building encoders
+- ✅ **DONE** — Spatial `NetworkBubble` actor prioritization and `controlled_object` exclusion
+- ✅ **DONE** — `UpdateNetworkInputActions(9)` 25-byte `DayZPlayerMove` `latest_move` decoding and `ActionConstructor` 338-action table alignment
+- ⏳ **TODO** — Remaining `~80+` rarer `NetworkMessageType` IDs (out of `155` CLI / `153` SRV) and `~100+` unimplemented `ERPCs` IDs
+- ⏳ **TODO** — Full `HumanInputController` multi-move delta batches and `TransportMove` wire parity
+- 🟡 **PARTIAL / PLAYTEST** — Live multi-client VoN / radio / megaphone audio playtest verification (wire framing and spatial relay are implemented and unit-tested)
+
+### 4. World, Terrain, Static Buildings/Doors & NavMesh
+- ✅ **DONE** — Retail WRP32 terrain heightfield bilinear interpolation (`dayz-world`)
+- ✅ **DONE** — Static P3D `GetDoorIndex` and OBB index (`229` models, `11,476` ChernarusPlus buildings) with `UpdateBuilding(99)` / `InteractBuilding(100)` sync (~90% of doors opening live)
+- ✅ **DONE** — Demand-paged Recast/Detour `.navmesh` (`navmesh.nm`, `94,249` ChernarusPlus tiles), A* + funnel pathing, `move_along_surface`, terrain grounding, and dynamic closed-door blocking
+- 🟡 **PARTIAL / PLAYTEST** — Remaining ~10% edge-case doors / multi-wing gates and full door-state persistence verification across server restarts
+- ⏳ **TODO** — Full Bullet physics / exact P3D collision geometry (doorless buildings, trees, rocks, ladders, and proxies) for raycasts, LOS, and movement collision
+
+### 5. Central Economy (CE) Loot, Dynamic Events & Weather
+- ✅ **DONE** — Vanilla XML parsers (`serverDZ.cfg`, `types.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgplayerspawnpoints.xml`, `cfgeconomycore.xml`, `cfgweather.xml`, `*_territories.xml`, `mapgrouppos.xml`, `mapgroupproto.xml`)
+- ✅ **DONE** — Startup CE loot placement from retail `mapgrouppos`/`mapgroupproto` + `types.xml` (`~19,382` world objects) with `cfgspawnabletypes` attachment/cargo slots and infected loot
+- ✅ **DONE** — CE restock/cleanup/safe-radius logic and dynamic event scheduler
+- ✅ **DONE** — Weather and server time synchronization (`Weather*` messages, `cfgweather.xml`)
+- 🟡 **PARTIAL / PLAYTEST** — Long-uptime (multi-hour) live CE restock/despawn lifecycle verification and `quantmin`/`quantmax`/item condition/wetness fidelity
+- ⏳ **TODO** — Full dynamic world events live verification: helicopter crashes (`deloot="1"`), convoys, trains, police cars, and static/dynamic contaminated gas zones / artillery strikes (`cfgEffectArea.json`, `cfgundergroundtriggers.json`)
+- ⏳ **TODO** — Remaining vanilla configs (`cfglimitsdefinition*.xml`, `cfgenvironment.xml`, `cfgeventspawns.xml`, `db/globals.xml`, `cfggameplay.json`) and full partial-XML `cfgeconomycore.xml` mod merges
+
+### 6. Player Movement, Inventory, Actions & Survival/Medical
+- ✅ **DONE** — Authoritative on-foot movement validation, 1 ms tick loop, terrain height tracking, and single-batch fall damage
+- ✅ **DONE** — Default vanilla starting loadout, `CreateLocation` (`Ground`, `Attachment`, `Cargo`, `Hands`, `ProxyCargo`), ground-to-hands/inventory manipulation, and stack split/combine
+- ✅ **DONE** — Core interactions working live: doors, water pumps, eat/drink, bandaging, opening canned food, and roadflare toggle
+- ✅ **DONE** — Core vitals and HUD sync (`ERPC_SYNC_DISPLAY_STATUS`): health, blood, shock, stamina, hunger/thirst, temperature, bleeding, and broken legs
+- ✅ **DONE** — Medical/disease state machine structs (`6` diseases, symptoms, stomach digestion, unconsciousness, restraints, blood/IVs)
+- 🟡 **PARTIAL / PLAYTEST** — Fresh-water pond drinking and remaining unimplemented / misrouted `ActionConstructor` actions (tents, traps, mining, fishing, horticulture, liquid transfers, NVGs, skinning, burying, target medical/force-feed)
+- ⏳ **TODO** — Full medical/disease retail parity and live playtest (cholera, salmonella, influenza, wound infection, kuru, gas poisoning triggers; blood-type transfusions; clothing wetness/insulation/durability; broken-leg movement penalty and unconsciousness recovery)
+- ⏳ **TODO** — Swimming/drowning physics, thrown item trajectories, and WRP-validated ladder climbing/vaulting
+
+### 7. Combat, Firearms, Weapon FSM & Explosives
+- ✅ **DONE** — Melee combat (`INPUT_UDT_MELEE_TARGET`, `Combat.agf` hits, stagger, reach & front-hemisphere checks)
+- ✅ **DONE** — Armor profile integration, ballistic solver, `CreateWeapon(43)` FSM, `FireWeapon(29)`, `ShotEventBatch(111)`, and `ImpactEffects(26..28)` wire parity
+- ✅ **DONE** — Explosives/grenades/traps server state and extended damage types
+- 🟡 **PARTIAL / PLAYTEST** — Live retail client end-to-end firearm playtest (shooting, chambering, magazine load/detach/swap, jamming, optics, recoil, bullet drop, penetration, and hit registration)
+- 🟡 **PARTIAL / PLAYTEST** — Live playtest of thrown grenades/explosives, landmines/bear traps, and crouch/prone bone-accurate hitboxes
+
+### 8. Infected AI & Wildlife
+- ✅ **DONE** — Retail `infected.agr` `initialState` + `updateState` byte-for-byte replication (`MovementSpeed`, `MovementDirection`, `VariationsStance`, `IdleState`, `TurnDir`, `CMD_ATTACK/HIT/DEATH/TURN`)
+- ✅ **DONE** — `ZombieBase::scriptSynchronization` (`m_MindState` audio/aggro sync), navmesh A* pathing, door/wall LOS, EMA speed smoothing, per-session LOD cadence, and unreliable routine animation updates
+- 🟡 **PARTIAL / PLAYTEST** — Live playtest sign-off on smooth infected movement, aggro, melee combat, and player death/respawn flow
+- ⏳ **TODO** — Infected `CMD_VAULT` over fences/obstacles, `CMD_CRAWL` (broken-leg zombies), stealth sight/sound cones, and lure/smoke distraction
+- ⏳ **TODO** — Wildlife `.agr` `updateState` locomotion encoders (`Wolf`, `Bear`, `Deer`, `Boar`, `Hare`, `Hen`) + live hunting, skinning, and corpse looting
+
+### 9. Crafting, Fireplaces/Cooking, Base Building & Horticulture
+- ✅ **DONE** — Server state machines for crafting recipes, burning fireplaces/cooking slots, base building (fences/watchtowers/gates/combination locks), tents, and horticulture config
+- ✅ **DONE** — NetSync byte-order alignment for fireplace/fence/base-building encoders
+- 🟡 **PARTIAL / PLAYTEST** — Full vanilla crafting recipe catalog (expanding beyond the current recipe subset and removing fallback defaults) + live client playtest
+- 🟡 **PARTIAL / PLAYTEST** — Live playtest of fireplace ignition, fuel/smoke/heat radius, cooking `FoodStage` sync, base construction/dismantling material consumption, combination lock raiding, tent placement/packing, and horticulture growth ticks
+
+### 10. Vehicles (Cars, Trucks, Motorbikes & Boats)
+- ✅ **DONE** — Vehicle state machines (`CreateCar(62)`, `UpdateCar(63)`, `CreateBoat(64)`, `UpdatePositionTransportIncremental(61)`), parts/fluids/seating/cargo, and `cfgspawnabletypes` part attachment
+- ⏳ **TODO** — Real drivable vehicle physics (suspension, wheel colliders, traction, gearboxes, collision damage, crew ejection)
+- 🟡 **PARTIAL / PLAYTEST** — Live retail client playtest of entering/exiting seats, installing spark plug/battery/radiator/wheels, refueling, driving cars/trucks/boats, and vehicle trunk inventory (`WireInventoryLocation::Vehicle`)
+
+### 11. Persistence, Modding & Enforce Scripting
+- ✅ **DONE** — Async atomic binary persistence (`players.bin`, `world_objects.bin`, container cargo, rolling backups, `storageAutoFix`)
+- ✅ **DONE** — Returning-player inventory and state restoration across reconnects
+- ✅ **DONE** — Targeted Enforce script VM & `@CF` / `@VPPAdminTools` RPC routers + symlinked Workshop mod scanning
+- ⏳ **TODO** — Arbitrary Steam Workshop `.c` Enforce script execution (preprocessor `#ifdef`/`#define`/`#include`, `enum`/`typedef`/`proto`/`native`, full OOP/fields/methods/generics, `foreach`/`switch`, `ParamN`, `CastTo`, and full custom `init.c` runtime)
+- 🟡 **PARTIAL / PLAYTEST** — Live modded loopback verification (`@CF` + `@VPPAdminTools` matched client/server PBOs)
+- ⏳ **TODO** — Vanilla SQLite `players.db` and CE `types.bin` / `vehicles.bin` storage format parity (if drop-in migration from stock `DayZServer_x64.exe` is needed)
+
+### 12. Operations, Multi-Map, Linux Port & QA / Soak Testing
+- ✅ **DONE** — Vanilla-compatible CLI flags (`-config`, `-port`, `-profiles`, `-mod`, `-dologs`, `-adminlog`, `-netlog`), ban/whitelist enforcement, timed shutdown scheduler, and Prometheus `/metrics`
+- ✅ **DONE** — `1,051` passing automated Rust unit & integration tests (`cargo test --workspace --offline --locked`)
+- ✅ **DONE** — GitHub Actions CI workflow (`.github/workflows/ci.yml`)
+- ⏳ **TODO** — Multi-map support (Livonia / Enoch, Sakhalin, and custom Workshop terrains — removing remaining Chernarus `15360x15360` world-bounds assumptions)
+- ⏳ **TODO** — Linux dedicated server port (replacing Windows-only socket, `steam_api64.dll`, and console APIs)
+- 🟡 **PARTIAL / PLAYTEST** — Real multi-player (non-synthetic), multi-hour soak testing and performance profiling under load
+- ⏳ **TODO** — Turnkey drop-in release packaging
+
+---
+
+## Immediate Next Priorities
+
+1. **Live Playtest Sign-Off:** Verify smooth infected animation/aggro/combat and clean player death/respawn without client crashes against live `DayZ_x64.exe`.
+2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
+3. **Remaining Actions, Doors & World Systems:** Wire pond drinking, edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and dynamic world events (heli crashes, gas zones).
+4. **Enforce VM & Modding Parity:** Expand `.c` compilation/runtime and `@CF`/`@VPPAdminTools` loopback coverage.
+5. **Multi-Map & Linux Support:** Parameterize terrain bounds for Livonia/Sakhalin/custom maps and port platform layers to Linux.
+
+---
+
+## Documentation & Community
+
+- [Architecture & Performance Design](docs/ARCHITECTURE.md)
+- [Clean-Room Engineering & Copyright Policy](docs/CLEAN_ROOM_POLICY.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security Policy](SECURITY.md)
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 License, shall be dual-licensed as above, without any additional terms or conditions.
+
+---
+
+## Disclaimer & Legal Note
+
+This repository contains a clean-room Rust server implementation intended for interoperability with your own legally owned copy of DayZ / DayZ Server. No proprietary Bohemia Interactive executables or copyrighted game asset files are distributed in this repository.

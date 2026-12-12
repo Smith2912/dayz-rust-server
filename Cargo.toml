@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/dayz-pbo", "crates/dayz-audit", "crates/dayz-platform", "crates/dayz-enforce", "crates/dayz-query", "crates/dayz-session", "crates/dayz-transport", "crates/dayz-transport-probe", "crates/dayz-config", "crates/dayz-world", "crates/dayz-bootstrap"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Smith2912/dayz-rust-server"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

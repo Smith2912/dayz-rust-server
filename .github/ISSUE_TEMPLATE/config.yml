@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/Smith2912/dayz-rust-server/security/advisories/new
+    about: Please report crashes, DoS vectors, auth bypasses, or exploits privately — never via public issues.
+  - name: Contributing Guidelines & Clean-Room Policy
+    url: https://github.com/Smith2912/dayz-rust-server/blob/main/CONTRIBUTING.md
+    about: Read contributor rules and clean-room requirements before opening a PR.

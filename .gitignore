@@ -1,0 +1,37 @@
+# Build & local workspace directories
+/target/
+/snapshot/
+/evidence/
+/local/
+__pycache__/
+
+# Runtime persistence, logs & configs
+storage_1/
+players.bin
+players.bin.bak
+world_objects.bin
+world_objects.bin.bak
+*.log
+*.dmp
+*.mdmp
+*.pdb
+serverDZ.cfg
+BEServer*.cfg
+steam_appid.txt
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Retail DayZ game assets & binaries (never commit)
+*.pbo
+*.ebo
+*.wrp
+*.nm
+*.p3d
+*.bikey
+*.bisign
+*.dll
+*.exe

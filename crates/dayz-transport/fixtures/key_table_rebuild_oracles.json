@@ -1,0 +1,120 @@
+{
+  "schema": "dayz-network.n11.preimplementation-rebuild-oracles.v1",
+  "status": "proposal-for-lead-freeze-no-code",
+  "author": "Networking and Services",
+  "origin": "Synthetic hash-table rebuild unit test expectations.",
+  "encoding": {
+    "source_capacity": 16,
+    "seed_slots": 32,
+    "slot_bytes": 12,
+    "hex": "lowercase byte-order hex, two digits per byte",
+    "fill_overrides": "Fill the entire active array, then replace decimal-index overrides. Expected output arrays have 16 or 32 elements according to result variant.",
+    "source_unchanged": "Entire borrowed source snapshot must equal its literal initial state after every success or stop.",
+    "output": "Complete controls, slots and counters; every unspecified element equals the literal fill, never candidate output.",
+    "followup_delta": "Apply only listed literal changes to expected rebuild output; all other state unchanged.",
+    "unsupported_capacity": "Chosen Rust stop, no output/partial destination escapes; no native error equivalence.",
+    "probe_exhaustion": "Defensive rebuild stop unreachable for initialized fresh destination capacity >=16 and <=16 migrated source entries; no artificial failure fixture or runtime proof claimed."
+  },
+  "cases": [
+    {
+      "id": "R01-empty-sixteen-preserves-live-resets-secondary", "basis": ["M2", "M5", "Rust seed initialization"],
+      "source": { "controls_fill": "80", "slot_fill": "ee", "live": 7, "secondary": 9 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "slot_fill": "cc", "live": 7, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R02-empty-thirtytwo", "basis": ["M2", "M5", "Rust admitted capacity32"],
+      "source": { "controls_fill": "80", "slot_fill": "ee", "live": 0, "secondary": 4294967295 },
+      "requested_capacity": 32, "seed": { "slot_fill": "dd" },
+      "expected": { "result": "Capacity32", "controls_fill": "80", "slot_fill": "dd", "live": 0, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R03-all-high-bit-controls-skipped", "basis": ["M2"],
+      "source": { "controls_fill": "80", "control_overrides": { "0": "fe", "1": "81", "2": "ff", "3": "a0" }, "slot_fill": "ff", "live": 9, "secondary": 4 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "slot_fill": "cc", "live": 9, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R04-sevenf-occupied-recompute-fingerprint-copy-twelve", "basis": ["M2", "M3", "M4"],
+      "source": { "controls_fill": "80", "control_overrides": { "5": "7f" }, "slot_fill": "ee", "slot_overrides": { "5": "000000000000aabb3412c1d2" }, "live": 1, "secondary": 5 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "0": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "000000000000aabb3412c1d2" }, "live": 1, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R05-word-at-four-contributes-to-hash", "basis": ["M3", "M4"],
+      "source": { "controls_fill": "80", "control_overrides": { "8": "00" }, "slot_fill": "ee", "slot_overrides": { "8": "000000000100aabb7856e3f4" }, "live": 1, "secondary": 0 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "0": "01" }, "slot_fill": "cc", "slot_overrides": { "0": "000000000100aabb7856e3f4" }, "live": 1, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R06-sixteen-mask-collision-source-order", "basis": ["M2", "M3", "M4"],
+      "source": { "controls_fill": "80", "control_overrides": { "0": "7f", "7": "7f" }, "slot_fill": "ee", "slot_overrides": { "0": "00000000000011110000a1b2", "7": "00080000000022221122c3d4" }, "live": 2, "secondary": 14 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "0": "00", "1": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "00000000000011110000a1b2", "1": "00080000000022221122c3d4" }, "live": 2, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R07-thirtytwo-mask-splits-previous-collision", "basis": ["M3", "Rust admitted capacity32"],
+      "source": { "controls_fill": "80", "control_overrides": { "0": "7f", "7": "7f" }, "slot_fill": "ee", "slot_overrides": { "0": "00000000000011110000a1b2", "7": "00080000000022221122c3d4" }, "live": 2, "secondary": 14 },
+      "requested_capacity": 32, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity32", "controls_fill": "80", "control_overrides": { "0": "00", "16": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "00000000000011110000a1b2", "16": "00080000000022221122c3d4" }, "live": 2, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R08-six-byte-equal-duplicates-kept-in-source-order", "basis": ["M2", "M3", "M4"],
+      "source": { "controls_fill": "80", "control_overrides": { "1": "07", "14": "45" }, "slot_fill": "ee", "slot_overrides": { "1": "000000000000aaaa11111122", "14": "000000000000bbbb22223344" }, "live": 2, "secondary": 7 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "0": "00", "1": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "000000000000aaaa11111122", "1": "000000000000bbbb22223344" }, "live": 2, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R09-sixteen-wrap-fifteen-to-zero", "basis": ["M3", "M4"],
+      "source": { "controls_fill": "80", "control_overrides": { "2": "00", "3": "00" }, "slot_fill": "ee", "slot_overrides": { "2": "800700000000aabb3412c1d2", "3": "800f0000000011227856e3f4" }, "live": 2, "secondary": 0 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "15": "00", "0": "00" }, "slot_fill": "cc", "slot_overrides": { "15": "800700000000aabb3412c1d2", "0": "800f0000000011227856e3f4" }, "live": 2, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R10-thirtytwo-wrap-thirtyone-to-zero", "basis": ["M3", "M4", "Rust admitted capacity32"],
+      "source": { "controls_fill": "80", "control_overrides": { "2": "00", "3": "00" }, "slot_fill": "ee", "slot_overrides": { "2": "800f00000000aabb3412c1d2", "3": "801f0000000011227856e3f4" }, "live": 2, "secondary": 0 },
+      "requested_capacity": 32, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity32", "controls_fill": "80", "control_overrides": { "31": "00", "0": "00" }, "slot_fill": "cc", "slot_overrides": { "31": "800f00000000aabb3412c1d2", "0": "801f0000000011227856e3f4" }, "live": 2, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R11-all-sixteen-duplicates-fill-destination", "basis": ["M2", "M3", "M4", "M5"],
+      "source": { "controls_fill": "00", "slot_fill": "00", "live": 4294967295, "secondary": 123 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "00", "slot_fill": "00", "live": 4294967295, "secondary": 0, "source_unchanged": true },
+      "n10_followup": { "operation": "lookup", "key": "010000000000aabb", "hash_hex": "0000000000000001", "expected": { "result": "ProbeExhausted", "probes": 16, "unchanged": true } }
+    },
+    {
+      "id": "R12-live-zero-does-not-skip-migration", "basis": ["M2", "M5", "N10 live-zero lookup"],
+      "source": { "controls_fill": "80", "control_overrides": { "4": "00" }, "slot_fill": "ee", "slot_overrides": { "4": "000000000000aabb3412c1d2" }, "live": 0, "secondary": 4294967295 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "0": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "000000000000aabb3412c1d2" }, "live": 0, "secondary": 0, "source_unchanged": true },
+      "n10_followup": { "operation": "lookup", "key": "000000000000aabb", "hash_hex": "0000000000000000", "expected": { "result": "missing", "probes": 0, "unchanged": true } }
+    },
+    {
+      "id": "R13-nonmigrated-seed-bytes-preserved-upper-half-unused", "basis": ["M3", "M4", "Rust seed initialization"],
+      "source": { "controls_fill": "80", "control_overrides": { "15": "10" }, "slot_fill": "ee", "slot_overrides": { "15": "800000000000aabb3412c1d2" }, "live": 1, "secondary": 0 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc", "slot_overrides": { "0": "0102030405060708090a0b0c", "1": "eeeeeeeeeeeeeeeeeeeeeeee", "31": "f0f1f2f3f4f5f6f7f8f9fafb" } },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "1": "00" }, "slot_fill": "cc", "slot_overrides": { "0": "0102030405060708090a0b0c", "1": "800000000000aabb3412c1d2" }, "live": 1, "secondary": 0, "source_unchanged": true }
+    },
+    {
+      "id": "R14-zero-capacity-rejected-before-migration", "basis": ["Rust admitted-capacity stop"],
+      "source": { "controls_fill": "80", "control_overrides": { "0": "00" }, "slot_fill": "aa", "live": 1, "secondary": 1 },
+      "requested_capacity": 0, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "UnsupportedCapacity", "requested_capacity": 0, "source_unchanged": true, "no_output": true }
+    },
+    {
+      "id": "R15-sixtyfour-rejected-even-with-empty-source", "basis": ["Rust admitted-capacity stop"],
+      "source": { "controls_fill": "80", "slot_fill": "ee", "live": 0, "secondary": 0 },
+      "requested_capacity": 64, "seed": { "slot_fill": "cc" },
+      "expected": { "result": "UnsupportedCapacity", "requested_capacity": 64, "source_unchanged": true, "no_output": true }
+    },
+    {
+      "id": "R16-compaction-clears-secondary-then-pending-n10-insert", "basis": ["M2", "M3", "M4", "M5", "N10 maintenance gate and insertion"],
+      "source": { "controls_fill": "80", "control_overrides": { "0": "fe", "1": "fe", "2": "01", "3": "fe", "4": "fe", "5": "02", "6": "fe", "7": "fe", "8": "fe", "9": "03", "10": "fe", "11": "fe" }, "slot_fill": "ee", "slot_overrides": { "2": "01000000000011117856a1b2", "5": "02000000000022223412c3d4", "9": "0300000000003333bc9ae5f6" }, "live": 3, "secondary": 9 },
+      "requested_capacity": 16, "seed": { "slot_fill": "cc" },
+      "n10_before": { "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412", "expected": { "result": "NeedsMaintenance", "requested_capacity": 16, "probes": 0, "unchanged": true } },
+      "expected": { "result": "Capacity16", "controls_fill": "80", "control_overrides": { "0": "01", "1": "02", "2": "03" }, "slot_fill": "cc", "slot_overrides": { "0": "01000000000011117856a1b2", "1": "02000000000022223412c3d4", "2": "0300000000003333bc9ae5f6" }, "live": 3, "secondary": 0, "source_unchanged": true },
+      "n10_followup": { "operation": "insert_raw", "key": "000000000000aabb", "payload": "3412", "expected": { "result": "inserted", "slot": 3, "probes": 4, "delta": { "controls": { "3": "00" }, "slots": { "3": "000000000000aabb3412cccc" }, "live": 4 } } }
+    }
+  ]
+}
