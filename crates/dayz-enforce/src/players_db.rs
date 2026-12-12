@@ -5,6 +5,10 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
+pub mod migration;
+pub mod sqlite_store;
+pub mod vanilla_ce;
+
 pub const DB_FILE_NAME: &str = "players.db";
 pub const MAX_UID_CHARS: usize = 64;
 pub const MAX_CHARACTER_BLOB_BYTES: usize = 1024 * 1024;

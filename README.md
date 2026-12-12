@@ -21,7 +21,7 @@ Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_
 | `crates/dayz-world` | `.423` wire codec, replication messages, NetSync encoders, `.agr` animation codecs, WRP32 terrain heightfield, static P3D doors/buildings, demand-paged Recast/Detour `.navmesh` loader & A* pathing, Central Economy (`ce_mapgroups`), spatial bubble, and creature AI |
 | `crates/dayz-session` | Session handshake (`START`/`START2`, `clientState 0..10`), reliable/unreliable channel framing & CRC-32, Steam GameServer auth (`steamclient64.dll`), VoN relay, and BattlEye RCON (`UDP 2306`) |
 | `crates/dayz-transport` | Low-level `.423` UDP transport, RSA key exchange, XOR/key-table crypto, ACK/NACK bitmasks, and packet framing/split/reassembly |
-| `crates/dayz-enforce` | Player simulation, survival/metabolism/diseases, combat/ballistics/weapon FSM, crafting/fireplaces/base building, vehicles, anti-cheat validators, targeted Enforce script VM & `@CF`/`@VPPAdminTools` RPC routers, and async binary persistence (`players.bin`, `world_objects.bin`) |
+| `crates/dayz-enforce` | Player simulation, survival/metabolism/diseases, combat/ballistics/weapon FSM, crafting/fireplaces/base building, vehicles, anti-cheat validators, sandboxed Enforce script VM (preprocessor/AST/OOP/generics/stdlib) & `@CF`/`@VPPAdminTools` RPC routers, async binary persistence (`players.bin`, `world_objects.bin`), and vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity |
 | `crates/dayz-config` | Parsers for `serverDZ.cfg`, `types.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgplayerspawnpoints.xml`, `cfgeconomycore.xml`, `cfgweather.xml`, `*_territories.xml`, and admin/ban/whitelist files |
 | `crates/dayz-pbo` | PBO/EBO archive reader, LZSS decompression, and `.bikey`/`.bisign` v2/v3 RSA signature verification (`verifySignatures=2`) |
 | `crates/dayz-query` | UDP `27016` `A2S_INFO`, `A2S_RULES`, and `A2S_PLAYER` implementation for DayZ Launcher and Steam server browser discovery |
@@ -82,7 +82,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
 | 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
-| 11 | Persistence, Modding & Enforce Scripting | 🟡 Clean-Room Custom | `players.bin`/`world_objects.bin` + `@CF`/`@VPPAdminTools` shims work; arbitrary Workshop `.c` mods & SQLite open |
+| 11 | Persistence, Modding & Enforce Scripting | ✅ Done (Automated E2E) | Full sandboxed Enforce VM (preprocessor/OOP/generics/`init.c`), PBO script loader, `@CF`/`@VPPAdminTools` RPCs & `sigVer=2` E2E, plus vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity + `import-vanilla`/`export-vanilla` CLI; optional live retail `DayZ_x64.exe` loopback smoke-test runs on Windows via `scripts/run-stage12-modded-loopback.ps1` |
 | 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,053` tests ready; multi-map, Linux port & multi-hour soak open |
 
 ---
@@ -172,10 +172,9 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 ### 11. Persistence, Modding & Enforce Scripting
 - ✅ **DONE** — Async atomic binary persistence (`players.bin`, `world_objects.bin`, container cargo, rolling backups, `storageAutoFix`)
 - ✅ **DONE** — Returning-player inventory and state restoration across reconnects
-- ✅ **DONE** — Targeted Enforce script VM & `@CF` / `@VPPAdminTools` RPC routers + symlinked Workshop mod scanning
-- ⏳ **TODO** — Arbitrary Steam Workshop `.c` Enforce script execution (preprocessor `#ifdef`/`#define`/`#include`, `enum`/`typedef`/`proto`/`native`, full OOP/fields/methods/generics, `foreach`/`switch`, `ParamN`, `CastTo`, and full custom `init.c` runtime)
-- 🟡 **PARTIAL / PLAYTEST** — Live modded loopback verification (`@CF` + `@VPPAdminTools` matched client/server PBOs)
-- ⏳ **TODO** — Vanilla SQLite `players.db` and CE `types.bin` / `vehicles.bin` storage format parity (if drop-in migration from stock `DayZServer_x64.exe` is needed)
+- ✅ **DONE** — Sandboxed Steam Workshop `.c` Enforce script VM & PBO script loader (preprocessor `#ifdef`/`#define`/`#include`, `enum`/`typedef`/`proto`/`native`, full OOP/inheritance/`modded class`/fields/methods/generics, `foreach`/`switch`, `array<T>`/`map<K,V>`/`set<T>`/`Param1`..`Param4`, `CastTo`, `CallQueue.CallLater`, `GetRPCManager().AddRPC`, and full custom `init.c` / `CreateCustomMission` runtime) + `@CF` / `@VPPAdminTools` RPC routers and symlinked Workshop mod scanning (`-noFilePatching` enforced)
+- ✅ **DONE** — Automated matched-PBO `@CF` + `@VPPAdminTools` loopback verification (`verifySignatures=2` real RSA-1024 `.bikey`/`.bisign` pass & tamper/untrusted rejection, PBO `.c` + `#include` execution, `@CF`/`@VPPAdminTools` RPC allow/deny + admin actions, and persistence round-trips); optional live retail `DayZ_x64.exe` loopback smoke-testing runs on Windows via `scripts/run-stage12-modded-loopback.ps1`
+- ✅ **DONE** — Vanilla SQLite `players.db` (pure-Rust SQLite 3 reader/writer verified with `sqlite3` `PRAGMA integrity_check;`) and CE `types.bin` / `vehicles.bin` storage format parity + bidirectional `dayz-server import-vanilla` / `export-vanilla` migration CLI
 
 ### 12. Operations, Multi-Map, Linux Port & QA / Soak Testing
 - ✅ **DONE** — Vanilla-compatible CLI flags (`-config`, `-port`, `-profiles`, `-mod`, `-dologs`, `-adminlog`, `-netlog`), ban/whitelist enforcement, timed shutdown scheduler, and Prometheus `/metrics`
@@ -193,7 +192,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 1. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
 2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
 3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and verify loot turnover and dynamic events during an extended retail session.
-4. **Enforce VM & Modding Parity:** Expand `.c` compilation/runtime and `@CF`/`@VPPAdminTools` loopback coverage.
+4. **Live Modded Client Smoke-Test:** Run optional live retail `DayZ_x64.exe` modded loopback validation on Windows via `scripts/run-stage12-modded-loopback.ps1` (automated matched-PBO `@CF`/`@VPPAdminTools`, Enforce VM, and vanilla storage parity are complete).
 5. **Multi-Map & Linux Support:** Parameterize terrain bounds for Livonia/Sakhalin/custom maps and port platform layers to Linux.
 
 ---

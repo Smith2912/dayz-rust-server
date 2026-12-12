@@ -72,7 +72,20 @@ pub use player_sim::{
     MAX_WALKABLE_SLOPE_DEGREES, PlayerEntityState, PlayerInputFrame, PlayerStance, PlayerVitals,
     TerrainSample, TerrainStepOutcome,
 };
-pub use players_db::{CharacterBlobV2, DbBatchCommand, InMemoryPlayersDb, PlayersDbBackend};
+pub use players_db::{
+    CharacterBlobV2, DbBatchCommand, InMemoryPlayersDb, PlayersDbBackend,
+    migration::{
+        VanillaMigrationError, VanillaMigrationReport, VanillaStorageMigrator,
+        export_vanilla_storage, import_vanilla_storage,
+    },
+    sqlite_store::{
+        AsyncSqlitePlayersDb, SqlitePlayersDb, SqlitePlayersSnapshot, SqliteStorageError,
+    },
+    vanilla_ce::{
+        PersistentId, VanillaCeError, VanillaCeItemKind, VanillaCeItemRecord, VanillaCeTypeEntry,
+        VanillaTypesBin, VanillaVehicleRecord, VanillaVehiclesBin,
+    },
+};
 pub use scheduler::{
     AdminActionKind, AdminAuditEntry, AdminAuditLog, ScheduledBroadcast, ScheduledMessageRule,
     ServerMessageScheduler, expand_placeholders_into, expand_placeholders_with_port_into,
@@ -80,8 +93,9 @@ pub use scheduler::{
 pub use script_vm::{
     CfRpcCall, CompiledFunction, CompiledScriptProgram, DEFAULT_VM_MAX_STEPS, EnforceVmRuntime,
     ModParamValue, ModRpcDecision, ModRpcRouter, ModRpcTelemetry, ModScriptSource,
-    ScriptCompileError, StrId, StringInterner, VmExecContext, VmExecError, VmHookOutcome, VmOp,
-    VmRuntimeTelemetry, VppAction,
+    PreprocessError, PreprocessorConfig, ScriptCompileError, ScriptIncludeResolver, StrId,
+    StringInterner, VirtualIncludeMap, VmExecContext, VmExecError, VmHookOutcome, VmOp,
+    VmRuntimeTelemetry, VppAction, preprocess_source,
 };
 pub use storage_file::{
     AsyncDbMetrics, AsyncFilePlayersDb, DEFAULT_MAX_PERSISTENCE_BACKUPS, DbWriteCmd,
