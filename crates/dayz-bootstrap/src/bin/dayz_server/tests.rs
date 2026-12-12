@@ -4002,9 +4002,8 @@ fn wave8_survival_combat_ai_creature_wire_and_rate_limiter() {
     for sess in coord.sessions.values_mut() {
         sess.spawn_protected_until_ms = 0;
     }
-    for _ in 0..3 {
-        coord.started_at -= std::time::Duration::from_millis(60);
-        coord.last_ai_tick_ms = 0;
+    for _ in 0..16 {
+        coord.started_at -= std::time::Duration::from_millis(50);
         coord.tick_world(&mut input, 250, &journal);
     }
     assert!(coord.ai_ticks >= 1, "expected AI ticks to advance");

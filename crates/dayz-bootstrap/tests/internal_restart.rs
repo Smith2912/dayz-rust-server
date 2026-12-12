@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,8 @@ fn read_record(path: &Path) -> io::Result<CharacterRecord> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
+static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -56,8 +59,9 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
         let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("internal-restart-{}-{suffix}", process::id()));
+            .join(format!("internal-restart-{}-{suffix}-{seq}", process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }

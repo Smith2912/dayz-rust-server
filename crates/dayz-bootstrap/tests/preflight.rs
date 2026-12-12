@@ -25,7 +25,10 @@ fn simulate_date_rejects_invalid_inputs_without_success_output() {
 #[ignore = "requires explicitly supplied pinned reference files"]
 fn legacy_relative_bin_named_simulate_date_remains_a_path() {
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
@@ -36,8 +39,9 @@ fn legacy_relative_bin_named_simulate_date_remains_a_path() {
     }
 
     let root = PathBuf::from(std::env::var_os("DAYZ_C45_REFERENCE").expect("reference root"));
+    let seq = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
     let scratch = std::env::temp_dir().join(format!(
-        "dayz-bootstrap-legacy-{}-{}",
+        "dayz-bootstrap-legacy-{}-{}-{seq}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
