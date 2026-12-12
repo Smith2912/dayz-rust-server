@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
+pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--steam-public] [--battleye-adapter=<absolute-dll-path>] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunCliArgs {
@@ -17,6 +17,8 @@ pub(super) struct RunCliArgs {
     pub profiles: Option<PathBuf>,
     pub bind_ip: Ipv4Addr,
     pub steam_auth: bool,
+    pub steam_public: bool,
+    pub battleye_adapter: Option<PathBuf>,
     pub verify_signatures: Option<u8>,
     pub max_players: Option<u16>,
     pub synthetic_peers: u16,
@@ -47,6 +49,8 @@ impl Default for RunCliArgs {
             profiles: None,
             bind_ip: Ipv4Addr::LOCALHOST,
             steam_auth: false,
+            steam_public: false,
+            battleye_adapter: None,
             verify_signatures: None,
             max_players: None,
             synthetic_peers: 0,
@@ -195,6 +199,14 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
                 .map_err(|_| "invalid --bind-ip= IPv4 address".to_owned())?;
         } else if s == "--steam-auth" {
             parsed.steam_auth = true;
+        } else if s == "--steam-public" {
+            parsed.steam_public = true;
+        } else if let Some(val) = s.strip_prefix("--battleye-adapter=") {
+            let path = PathBuf::from(val);
+            if !path.is_absolute() || parsed.battleye_adapter.is_some() {
+                return Err("expected one absolute --battleye-adapter path".into());
+            }
+            parsed.battleye_adapter = Some(path);
         } else if let Some(val) = s.strip_prefix("--verify-signatures=") {
             let mode = val
                 .parse::<u8>()
@@ -304,5 +316,62 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
     if parsed.config.is_none() && parsed.server_root.is_none() {
         return Err("run mode requires -config=<serverDZ.cfg> or <server-root>".to_owned());
     }
+    if parsed.steam_public
+        && (parsed.bind_ip.is_loopback()
+            || parsed.bind_ip.is_multicast()
+            || parsed.bind_ip.is_broadcast())
+    {
+        return Err("--steam-public requires a non-loopback unicast or wildcard bind".into());
+    }
+    if parsed.steam_public || parsed.battleye_adapter.is_some() {
+        if !parsed.steam_auth || parsed.synthetic_peers != 0 {
+            return Err(
+                "public listing and BattlEye require --steam-auth and no synthetic peers".into(),
+            );
+        }
+        if parsed.verify_signatures.is_some_and(|level| level != 2) {
+            return Err("public listing and BattlEye require --verify-signatures=2".into());
+        }
+    }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_listing_is_explicit_and_requires_authenticated_real_players() {
+        let parse_flags = |flags: &[&str]| {
+            let mut args = vec![OsString::from("--server-root=.")];
+            args.extend(flags.iter().map(OsString::from));
+            parse_run(&args)
+        };
+        let mut flags = vec!["--steam-auth", "--bind-ip=0.0.0.0"];
+        assert!(!parse_flags(&flags).unwrap().steam_public);
+        flags.push("--steam-public");
+        assert!(parse_flags(&flags).unwrap().steam_public);
+        for bad in [
+            "--synthetic-peers=1",
+            "--verify-signatures=1",
+            "--bind-ip=127.0.0.1",
+        ] {
+            flags.push(bad);
+            assert!(parse_flags(&flags).is_err());
+            flags.pop();
+        }
+        assert!(parse_flags(&flags[1..]).is_err());
+        assert!(parse_flags(&["--steam-auth", "--battleye-adapter=relative.dll"]).is_err());
+        let adapter = format!(
+            "--battleye-adapter={}",
+            std::env::temp_dir().join("adapter.dll").display()
+        );
+        assert!(parse_flags(&[&adapter]).is_err());
+        assert!(
+            parse_flags(&["--steam-auth", &adapter])
+                .unwrap()
+                .battleye_adapter
+                .is_some()
+        );
+    }
 }

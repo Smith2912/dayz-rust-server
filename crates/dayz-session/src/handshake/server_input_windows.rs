@@ -124,6 +124,9 @@ impl<I, N, A, C> ServerInputRuntime<I, N, A, C> {
     pub fn active_auth_request_details(&self, session: SessionId) -> Option<PendingAuthRequest> {
         self.manager.active_auth_request_details(session)
     }
+    pub fn session_peer(&self, session: SessionId) -> Option<std::net::SocketAddrV4> {
+        self.manager.session_peer(session)
+    }
     pub fn is_session_admitted(&self, session: SessionId) -> bool {
         self.manager.is_session_admitted(session)
     }

@@ -3,15 +3,17 @@
 //!
 //! Verified against `.423` `steam_api64.dll` exports (`SPEC_STAGE3B.md` §2.2).
 
+use super::steam_listing::{Change, Listing};
 use core::ffi::{CStr, c_char, c_void};
 use core::fmt;
 use std::ffi::CString;
+use std::net::SocketAddrV4;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 const E_SERVER_MODE_AUTHENTICATION: i32 = 2;
-const QUERY_PORT_NONE: u16 = 0xFFFF;
+const QUERY_PORT_SHARED: u16 = 0xFFFF;
 pub const CALLBACK_VALIDATE_AUTH_TICKET_RESPONSE: i32 = 143;
 
 pub type ISteamGameServer = c_void;
@@ -60,6 +62,7 @@ pub trait SteamTicketVerifier {
 pub enum SteamAuthError {
     InvalidPath,
     InvalidVersionString,
+    InvalidListing,
     LoadLibraryFailed { win32_error: u32 },
     MissingSymbol(&'static str),
     GameServerInitFailed,
@@ -71,6 +74,10 @@ impl fmt::Display for SteamAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPath => write!(f, "invalid steam_api64.dll path"),
+            Self::InvalidListing => write!(
+                f,
+                "invalid Steam listing metadata or shared query configuration"
+            ),
             Self::InvalidVersionString => write!(f, "invalid Steam GameServer version string"),
             Self::LoadLibraryFailed { win32_error } => {
                 write!(f, "LoadLibraryExW failed with win32 error {win32_error}")
@@ -107,6 +114,9 @@ type FnShutdown = unsafe extern "C" fn();
 type FnSetStr = unsafe extern "C" fn(*mut ISteamGameServer, *const c_char);
 type FnSetDedicated = unsafe extern "C" fn(*mut ISteamGameServer, u8);
 type FnSetInt = unsafe extern "C" fn(*mut ISteamGameServer, i32);
+type FnIncoming = unsafe extern "C" fn(*mut ISteamGameServer, *const c_void, i32, u32, u16) -> u8;
+type FnOutgoing =
+    unsafe extern "C" fn(*mut ISteamGameServer, *mut c_void, i32, *mut u32, *mut u16) -> i32;
 type FnLogOnAnonymous = unsafe extern "C" fn(*mut ISteamGameServer);
 type FnBoolQuery = unsafe extern "C" fn(*mut ISteamGameServer) -> u8;
 type FnGetSteamId = unsafe extern "C" fn(*mut ISteamGameServer) -> u64;
@@ -160,6 +170,8 @@ pub struct SteamServerInitOptions<'a> {
     pub server_name: &'a str,
     pub max_players: i32,
     pub advertise: bool,
+    pub password_protected: bool,
+    pub tags: &'a str,
     pub version: &'a str,
 }
 
@@ -178,6 +190,11 @@ struct SteamApiFns {
     set_advertise_server_active: Option<FnSetDedicated>,
     enable_heartbeats: Option<FnSetDedicated>,
     log_on_anonymous: FnLogOnAnonymous,
+    log_off: Option<FnLogOnAnonymous>,
+    set_tags: Option<FnSetStr>,
+    set_password: Option<FnSetDedicated>,
+    incoming: Option<FnIncoming>,
+    outgoing: Option<FnOutgoing>,
     b_logged_on: FnBoolQuery,
     get_steam_id: FnGetSteamId,
     b_secure: FnBoolQuery,
@@ -253,6 +270,20 @@ impl SteamApiFns {
                     module,
                     c"SteamAPI_ISteamGameServer_EnableHeartbeats",
                 ),
+                log_off: resolve_optional_symbol(module, c"SteamAPI_ISteamGameServer_LogOff"),
+                set_tags: resolve_optional_symbol(module, c"SteamAPI_ISteamGameServer_SetGameTags"),
+                set_password: resolve_optional_symbol(
+                    module,
+                    c"SteamAPI_ISteamGameServer_SetPasswordProtected",
+                ),
+                incoming: resolve_optional_symbol(
+                    module,
+                    c"SteamAPI_ISteamGameServer_HandleIncomingPacket",
+                ),
+                outgoing: resolve_optional_symbol(
+                    module,
+                    c"SteamAPI_ISteamGameServer_GetNextOutgoingPacket",
+                ),
                 log_on_anonymous: resolve_symbol(
                     module,
                     c"SteamAPI_ISteamGameServer_LogOnAnonymous",
@@ -314,6 +345,9 @@ pub struct SteamGameServerAuth {
     gs: *mut ISteamGameServer,
     pipe: HSteamPipe,
     initialized: bool,
+    listing: Listing,
+    public: bool,
+    logged_in: bool,
 }
 
 impl fmt::Debug for SteamGameServerAuth {
@@ -328,6 +362,12 @@ impl fmt::Debug for SteamGameServerAuth {
 impl Drop for SteamGameServerAuth {
     fn drop(&mut self) {
         if self.initialized {
+            self.stop_advertising();
+            if self.logged_in
+                && let Some(log_off) = self.fns.log_off
+            {
+                unsafe { log_off(self.gs) };
+            }
             unsafe {
                 (self.fns.shutdown)();
             }
@@ -337,17 +377,27 @@ impl Drop for SteamGameServerAuth {
     }
 }
 
+fn listing_tags(tags: &str) -> Result<CString, SteamAuthError> {
+    // k_cbMaxGameServerTags includes the trailing NUL.
+    if tags.len() >= 128 {
+        return Err(SteamAuthError::InvalidListing);
+    }
+    CString::new(tags).map_err(|_| SteamAuthError::InvalidListing)
+}
+
 impl SteamGameServerAuth {
     pub fn init(dll_path: &Path, game_port: u16, version: &str) -> Result<Self, SteamAuthError> {
         Self::init_with_options(
             dll_path,
             &SteamServerInitOptions {
                 game_port,
-                query_port: QUERY_PORT_NONE,
+                query_port: QUERY_PORT_SHARED,
                 map_name: "chernarusplus",
                 server_name: "DayZ Server",
                 max_players: 60,
                 advertise: false,
+                password_protected: false,
+                tags: "",
                 version,
             },
         )
@@ -374,8 +424,9 @@ impl SteamGameServerAuth {
         }
         let version_c =
             CString::new(opts.version).map_err(|_| SteamAuthError::InvalidVersionString)?;
-        let map_c = CString::new(opts.map_name).unwrap_or_else(|_| c"chernarusplus".to_owned());
-        let name_c = CString::new(opts.server_name).unwrap_or_else(|_| c"DayZ Server".to_owned());
+        let map_c = CString::new(opts.map_name).map_err(|_| SteamAuthError::InvalidListing)?;
+        let name_c = CString::new(opts.server_name).map_err(|_| SteamAuthError::InvalidListing)?;
+        let tags = listing_tags(opts.tags)?;
 
         let handle = unsafe {
             LoadLibraryExW(
@@ -394,8 +445,34 @@ impl SteamGameServerAuth {
         let eff_query_port = if opts.query_port != 0 {
             opts.query_port
         } else {
-            QUERY_PORT_NONE
+            QUERY_PORT_SHARED
         };
+
+        if opts.advertise {
+            if eff_query_port != QUERY_PORT_SHARED {
+                return Err(SteamAuthError::InvalidListing);
+            }
+            for (present, name) in [
+                (
+                    fns.set_advertise_server_active
+                        .or(fns.enable_heartbeats)
+                        .is_some(),
+                    "SetAdvertiseServerActive or EnableHeartbeats",
+                ),
+                (fns.set_server_name.is_some(), "SetServerName"),
+                (fns.set_map_name.is_some(), "SetMapName"),
+                (fns.set_max_player_count.is_some(), "SetMaxPlayerCount"),
+                (fns.set_password.is_some(), "SetPasswordProtected"),
+                (fns.set_tags.is_some(), "SetGameTags"),
+                (fns.incoming.is_some(), "HandleIncomingPacket"),
+                (fns.outgoing.is_some(), "GetNextOutgoingPacket"),
+                (fns.log_off.is_some(), "LogOff"),
+            ] {
+                if !present {
+                    return Err(SteamAuthError::MissingSymbol(name));
+                }
+            }
+        }
 
         let ok = unsafe {
             (fns.game_server_init)(
@@ -418,6 +495,9 @@ impl SteamGameServerAuth {
             gs: core::ptr::null_mut(),
             pipe: 0,
             initialized: true,
+            listing: Listing::default(),
+            public: opts.advertise,
+            logged_in: false,
         };
 
         unsafe {
@@ -445,16 +525,103 @@ impl SteamGameServerAuth {
             if let Some(f) = auth.fns.set_max_player_count {
                 f(gs, opts.max_players.max(1));
             }
-            (auth.fns.log_on_anonymous)(gs);
-            if opts.advertise {
-                if let Some(f) = auth.fns.set_advertise_server_active {
-                    f(gs, 1);
-                } else if let Some(f) = auth.fns.enable_heartbeats {
-                    f(gs, 1);
-                }
+            if let Some(f) = auth.fns.set_password {
+                f(gs, u8::from(opts.password_protected));
             }
+            if let Some(f) = auth.fns.set_tags {
+                f(gs, tags.as_ptr());
+            }
+            // Some SDK versions enable advertising by default.
+            auth.advertise(false);
+            (auth.fns.log_on_anonymous)(gs);
+            auth.logged_in = true;
         }
         Ok(auth)
+    }
+
+    fn advertise(&self, active: bool) {
+        if let Some(f) = self
+            .fns
+            .set_advertise_server_active
+            .or(self.fns.enable_heartbeats)
+        {
+            unsafe { f(self.gs, u8::from(active)) };
+        }
+    }
+
+    /// Called only from the running server loop, after binding the query socket.
+    pub fn sync_listing(&mut self) -> Option<bool> {
+        if !self.public {
+            return None;
+        }
+        match self.listing.update(self.is_logged_on(), self.steam_id()) {
+            Change::Unchanged => return None,
+            Change::Replace => self.advertise(false),
+            Change::Disable => {
+                self.advertise(false);
+                return Some(false);
+            }
+            Change::Enable => {}
+        }
+        self.advertise(true);
+        Some(true)
+    }
+
+    pub fn stop_advertising(&mut self) {
+        if self.listing.update(false, 0) == Change::Disable {
+            self.advertise(false);
+        }
+    }
+
+    pub fn set_listing_tags(&mut self, tags: &str) -> Result<(), SteamAuthError> {
+        if self.public
+            && let Some(set) = self.fns.set_tags
+        {
+            let tags = listing_tags(tags)?;
+            unsafe { set(self.gs, tags.as_ptr()) };
+        }
+        Ok(())
+    }
+
+    /// Steamworks uses IPv4 and port in host byte order. A2S requests handled
+    /// by Rust must not also be answered by the SDK.
+    pub fn handle_shared_packet(&mut self, source: SocketAddrV4, packet: &[u8]) {
+        if self.public
+            && !packet.is_empty()
+            && let Some(receive) = self.fns.incoming
+            && let Ok(len) = i32::try_from(packet.len())
+        {
+            unsafe {
+                receive(
+                    self.gs,
+                    packet.as_ptr().cast(),
+                    len,
+                    u32::from(*source.ip()),
+                    source.port(),
+                )
+            };
+        }
+    }
+
+    pub fn next_shared_packet(&mut self, buf: &mut [u8; 2048]) -> Option<(SocketAddrV4, usize)> {
+        if !self.public {
+            return None;
+        }
+        let next = self.fns.outgoing?;
+        let (mut ip, mut port) = (0, 0);
+        let len = unsafe {
+            next(
+                self.gs,
+                buf.as_mut_ptr().cast(),
+                buf.len() as i32,
+                &mut ip,
+                &mut port,
+            )
+        };
+        if len <= 0 || len as usize > buf.len() || ip == 0 || port == 0 {
+            return None;
+        }
+        Some((SocketAddrV4::new(ip.into(), port), len as usize))
     }
 
     pub fn steam_id(&self) -> u64 {

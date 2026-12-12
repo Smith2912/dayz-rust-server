@@ -7,6 +7,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod battleye;
 pub mod handshake;
 pub mod outer_association;
 pub mod rate_limiter;

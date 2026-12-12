@@ -1,5 +1,6 @@
 mod field;
 mod mobility;
+mod protection;
 use super::{
     action_manager::{
         CMD_ACTIONINT_INTERRUPT, DecodedUdt, PlayerActionState, ResolvedActionKind,
@@ -108,6 +109,7 @@ use dayz_pbo::{
     wire::PboManifestMessage,
 };
 use dayz_session::{
+    battleye::Protection,
     SessionId,
     handshake::{
         WindowsHandshakeCrypto,
@@ -353,9 +355,16 @@ pub(super) fn apply_steam_validation_and_advance_with_owner<
     );
     let ready_session = match outcome {
         Ok(AdmissionProgress::AwaitingContent) => {
-            input.session_for_steam_id(steam_id).or_else(|| input.active_auth_session())
+            input.session_for_steam_id(steam_id)
         }
         Ok(AdmissionProgress::ReadyForAdmission(req)) => Some(req.session),
+        Ok(AdmissionProgress::Denied) => {
+            if let Some(session) = input.session_for_steam_id(steam_id) {
+                let _ = input.disconnect(session);
+                stage4.on_session_disconnected(session);
+            }
+            None
+        }
         _ => None,
     };
     if let Some(session) = ready_session {
@@ -546,6 +555,7 @@ pub(super) use dayz_bootstrap::ce_events::DynamicEventKind;
 use dayz_bootstrap::ce_events::{EventScheduler, initialize_condition};
 
 pub(super) struct Stage4Coordinator {
+    pub battleye: Option<Protection>,
     pub pbo_engine: Option<PboVerificationEngine>,
     pub pbo_verifiers: HashMap<SessionId, PboSessionVerifier>,
     pub pbo_config: PboSessionVerifierConfig,
@@ -858,6 +868,7 @@ impl Stage4Coordinator {
         }
         Self {
             pbo_engine,
+            battleye: None,
             pbo_verifiers: HashMap::new(),
             pbo_config: PboSessionVerifierConfig {
                 mode: SigVerMode::Disabled,
@@ -1980,7 +1991,7 @@ impl Stage4Coordinator {
         let Some(auth_req) = server.active_auth_request_details(session) else {
             return;
         };
-        let Some((dpid, steam_id, uid, _)) = server.pending_stage4_identity_summary(session)
+        let Some((dpid, steam_id, uid, name)) = server.pending_stage4_identity_summary(session)
         else {
             return;
         };
@@ -2129,8 +2140,20 @@ impl Stage4Coordinator {
             });
             let _ = server.try_complete_admission(session);
         }
-        if server.is_session_admitted(session)
-            && let Ok(Some((bytes, sent_state))) =
+        if !server.is_session_admitted(session) {
+            return;
+        }
+        let now = self.elapsed_ms();
+        if let Some(be) = self.battleye.as_mut() {
+            let registered = server
+                .session_peer(session)
+                .is_some_and(|peer| be.register(auth_req, peer, &name, now));
+            if !registered {
+                self.reject_protection(server, session, "registration_failed", journal);
+                return;
+            }
+        }
+        if let Ok(Some((bytes, sent_state))) =
                 server.try_send_stage4_identity_and_server_state(session, self.server_state)
         {
             record(
@@ -2228,7 +2251,10 @@ impl Stage4Coordinator {
         }
     }
 
-    fn is_pbo_approved_for_spawn(&self, session: SessionId) -> Result<bool, (u32, String)> {
+    fn approved_for_spawn(&self, session: SessionId) -> Result<bool, (u32, String)> {
+        if !self.protection_ready(session) {
+            return Ok(false);
+        }
         if self.sig_ver_required == 0 {
             if let Some(verifier) = self.pbo_verifiers.get(&session)
                 && let Some(PboSessionVerdict::Rejected { code, reason, .. }) = verifier.verdict()
@@ -2615,7 +2641,7 @@ impl Stage4Coordinator {
         source: SocketAddrV4,
         journal: &Journal,
     ) {
-        if !matches!(self.is_pbo_approved_for_spawn(session), Ok(true)) {
+        if !matches!(self.approved_for_spawn(session), Ok(true)) {
             return;
         }
         let Some((dpid, steam_id, uid, name)) = server.pending_stage4_identity_summary(session) else {
@@ -3286,6 +3312,9 @@ impl Stage4Coordinator {
     }
 
     pub(super) fn on_session_disconnected(&mut self, session: SessionId) {
+        if let Some(be) = self.battleye.as_mut() {
+            be.remove(session);
+        }
         self.sync_player_inventory_to_sim(session);
         self.pbo_verifiers.remove(&session);
         self.pending_pbo_spawn.remove(&session);
@@ -9582,6 +9611,10 @@ impl Stage4Coordinator {
                             let _ = self.world_runtime.unregister_client(dpnid_u32);
                             self.force_replication_refresh = true;
                         }
+                        if let Some(be) = self.battleye.as_mut() {
+                            be.remove(session);
+                        }
+                        self.pending_pbo_spawn.remove(&session);
                         self.pbo_verifiers.remove(&session);
                         self.db_dirty = true;
                     }
@@ -9668,6 +9701,9 @@ impl Stage4Coordinator {
             let Some(&sender_sess) = self.dpnid_to_session.get(&sender_dpnid) else {
                 continue;
             };
+            if !self.protection_ready(sender_sess) {
+                continue;
+            }
             if let Ok(vc) = VonClientVoiceData::decode(body) {
                 if vc.dpnid != 0 && vc.dpnid != sender_dpnid {
                     continue;
@@ -12950,7 +12986,7 @@ impl Stage4Coordinator {
                 if !server.is_session_admitted(session) {
                     return;
                 }
-                match self.is_pbo_approved_for_spawn(session) {
+                match self.approved_for_spawn(session) {
                     Ok(true) => {
                         self.complete_world_spawn(server, session, source, journal);
                     }
@@ -12980,6 +13016,8 @@ impl Stage4Coordinator {
                     }
                 }
             }
+            Stage4ClientMessageRef::RequestRespawn(_) | Stage4ClientMessageRef::Chat(_)
+                if !self.protection_ready(session) => {}
             Stage4ClientMessageRef::RequestRespawn(_) => {
                 self.handle_request_respawn(server, session, source, journal);
             }
@@ -13234,7 +13272,7 @@ impl Stage4Coordinator {
                             self.server_state = 4;
                         }
                         let _ = server.send_stage4_server_state(session, self.server_state);
-                        match self.is_pbo_approved_for_spawn(session) {
+                        match self.approved_for_spawn(session) {
                             Ok(true) => {
                                 self.complete_world_entry_in_game(server, session, source, journal);
                             }
@@ -13259,7 +13297,7 @@ impl Stage4Coordinator {
                         {
                             self.broadcast_player_client_state(server, dpnid, 10);
                         }
-                        match self.is_pbo_approved_for_spawn(session) {
+                        match self.approved_for_spawn(session) {
                             Ok(true) => {
                                 self.complete_world_entry_in_game(server, session, source, journal);
                             }
@@ -13495,27 +13533,7 @@ impl Stage4Coordinator {
                 );
             }
             self.try_advance_post_auth_admission(server, session, Some(source), journal);
-            if let Some(spawn_source) = self.pending_pbo_spawn.remove(&session) {
-                let needs_spawn = self
-                    .sessions
-                    .get(&session)
-                    .is_none_or(|s| s.world_object_id.is_none());
-                if needs_spawn {
-                    self.complete_world_spawn(server, session, spawn_source, journal);
-                }
-                if self
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|s| s.client_state >= 9)
-                {
-                    self.complete_world_entry_in_game(
-                        server,
-                        session,
-                        spawn_source,
-                        journal,
-                    );
-                }
-            }
+            self.resume_pending_spawn(server, session, journal);
         } else if let Some(PboSessionVerdict::Rejected { code, reason, .. }) = step.verdict {
             if !was_terminal {
                 self.pbo_verifications_rejected += 1;
@@ -13629,6 +13647,17 @@ impl Stage4Coordinator {
             return;
         }
 
+        if let Some(be) = self.battleye.as_mut()
+            && eid == be.client_eid()
+        {
+            if server.is_session_admitted(session) && !be.receive(session, payload) {
+                self.reject_protection(server, session, "invalid_frame", journal);
+            }
+            return;
+        }
+        if !self.protection_ready(session) {
+            return;
+        }
         if eid == 39 {
             // Retail 1.30 clients emit 14-byte eid=39 updates immediately after spawn
             // before UpdateNetworkInputActions(9); ignore cleanly without stderr noise.
@@ -15398,20 +15427,6 @@ impl Stage4Coordinator {
     }
 }
 
-fn resolve_mod_paths(server_root: &Path, entries: &[String]) -> Vec<PathBuf> {
-    entries
-        .iter()
-        .map(|raw| {
-            let p = Path::new(raw);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                server_root.join(p)
-            }
-        })
-        .collect()
-}
-
 struct ModScanResult {
     engine: Option<PboVerificationEngine>,
     config: PboSessionVerifierConfig,
@@ -15441,8 +15456,9 @@ fn build_pbo_engine_with_mods(
         enforce_transfer_id: sig_ver > 0,
         ..Default::default()
     };
-    let client_paths = resolve_mod_paths(server_root, client_mods);
-    let server_paths = resolve_mod_paths(server_root, server_mods);
+    // The catalog resolves relative entries against server_root exactly once.
+    let client_paths: Vec<_> = client_mods.iter().map(PathBuf::from).collect();
+    let server_paths: Vec<_> = server_mods.iter().map(PathBuf::from).collect();
     let mut scan_config = PboScanConfig::default();
     scan_config.follow_symlinks = true;
 
@@ -15484,6 +15500,10 @@ fn build_pbo_engine_with_mods(
                     client_meta,
                 )
             }
+            Err(err) if sig_ver > 0 => {
+                eprintln!("[dayz-server] required PBO/mod scan failed ({err})");
+                (None, Default::default(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
             Err(err) => {
                 eprintln!(
                     "[dayz-server] PBO/mod scan failed ({err}); falling back to vanilla dta/addons"
@@ -15499,14 +15519,9 @@ fn build_pbo_engine_with_mods(
                 )
                 .ok()
                 .filter(|c| !c.is_empty());
-                let bikeys = if sig_ver > 0 {
-                    load_server_keys_allowlist(server_root, config.max_keys).unwrap_or_default()
-                } else {
-                    Default::default()
-                };
                 (
                     catalog,
-                    bikeys,
+                    Default::default(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -15515,7 +15530,7 @@ fn build_pbo_engine_with_mods(
             }
         };
 
-    if sig_ver > 0 && allowed_bikeys.is_empty() {
+    if catalog_opt.is_some() && sig_ver > 0 && allowed_bikeys.is_empty() {
         allowed_bikeys =
             load_server_keys_allowlist(server_root, config.max_keys).unwrap_or_default();
     }
@@ -15546,6 +15561,31 @@ fn build_pbo_engine_with_mods(
         loaded_mods,
         client_mods_meta,
     }
+}
+
+#[test]
+fn strict_scan_does_not_discard_a_missing_required_mod() {
+    let root = super::tests::diagnostic_report_case();
+    for dir in ["addons", "dta"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("dta/test.pbo"), [0x33; 24]).unwrap();
+    assert!(
+        build_pbo_engine_with_mods(&root, 2, &[], &[])
+            .engine
+            .is_some()
+    );
+    let missing = ["@Missing".to_owned()];
+    assert!(
+        build_pbo_engine_with_mods(&root, 2, &missing, &[])
+            .engine
+            .is_none()
+    );
+    assert!(
+        build_pbo_engine_with_mods(&root, 2, &[], &missing)
+            .engine
+            .is_none()
+    );
 }
 
 fn creature_drop_classname(kind: CreatureKind) -> &'static str {

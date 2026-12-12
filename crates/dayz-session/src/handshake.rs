@@ -25,6 +25,8 @@ pub use control::{ControlUpdate, ControlUpdateError};
 
 #[cfg(windows)]
 pub mod server_input_windows;
+#[cfg(any(windows, test))]
+mod steam_listing;
 #[cfg(windows)]
 pub mod steam_auth_windows;
 #[cfg(windows)]

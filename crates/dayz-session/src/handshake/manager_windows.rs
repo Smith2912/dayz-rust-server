@@ -2096,6 +2096,13 @@ impl<N> WindowsInputManager<N> {
         self.admission_gate.active_request(session)
     }
 
+    pub fn session_peer(&self, session: SessionId) -> Option<SocketAddrV4> {
+        match self.owner.sessions.peer(session)? {
+            SocketAddr::V4(peer) => Some(peer),
+            SocketAddr::V6(_) => None,
+        }
+    }
+
     pub fn is_session_admitted(&self, session: SessionId) -> bool {
         self.admission_gate.is_admitted(session)
     }
