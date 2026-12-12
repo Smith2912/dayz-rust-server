@@ -10,7 +10,8 @@ use dayz_enforce::{
         PlayersDbError,
         migration::{VanillaStorageMigrator, export_vanilla_storage, import_vanilla_storage},
         sqlite_store::{
-            AsyncSqlitePlayersDb, SQLITE_PAGE_SIZE, SqlitePlayersDb, SqliteStorageError,
+            AsyncSqlitePlayersDb, MAX_SQLITE_FILE_BYTES, SQLITE_PAGE_SIZE, SqlitePlayersDb,
+            SqliteStorageError,
         },
         vanilla_ce::{
             DEFAULT_ITEM_LIFETIME_SEC, VanillaCeChildItem, VanillaCeError, VanillaCeItemKind,
@@ -1421,5 +1422,67 @@ fn sqlite_store_depth3_index_and_table_btree_passes_real_sqlite3_integrity_check
     assert_eq!(imp.players_migrated, 4_000);
     let reopened = SqlitePlayersDb::open(dir.path()).expect("reopen depth-3 db");
     assert_eq!(reopened.rows_sorted(), rows);
+}
+
+#[test]
+fn sqlite_store_rejects_oversized_db_before_overwriting_existing_file() {
+    let dir = TempDir::new("sqlite_size_ceiling");
+    let db_path = dir.path().join(DB_FILE_NAME);
+    let bak1_path = dir.path().join(format!("{DB_FILE_NAME}.bak.1"));
+
+    let mut db = SqlitePlayersDb::open(dir.path()).expect("open");
+    db.set_auto_flush(false);
+    let seed_id = db.lookup_or_create_by_uid("seed_survivor").expect("seed").id();
+    let seed_blob = make_blob_v2(0x6A, vec![0x42; 64]);
+    db.save_player(seed_id, &seed_blob).expect("save seed");
+    db.flush().expect("flush #1");
+
+    // Mutate and flush #2 so both players.db and players.db.bak.1 exist on disk.
+    let second_id = db.lookup_or_create_by_uid("second_survivor").expect("second").id();
+    db.save_player(second_id, &make_blob_v2(0x6A, vec![0x77; 32]))
+        .expect("save second");
+    db.flush().expect("flush #2");
+
+    let saved_db_bytes = fs::read(&db_path).expect("read existing players.db");
+    let saved_bak1_bytes = fs::read(&bak1_path).expect("read existing players.db.bak.1");
+
+    // 256 rows * 1 MiB blob = 256 MiB raw data (< MAX_SQLITE_ROWS), which exceeds
+    // MAX_SQLITE_FILE_BYTES (256 MiB) once SQLite page/index/overflow overhead is included.
+    let mut oversized_rows = Vec::with_capacity(256);
+    for i in 1..=256i64 {
+        oversized_rows.push(PlayerDbRow {
+            id: i,
+            alive: true,
+            uid: format!("oversize_uid_{i:04}"),
+            data: Some(vec![0x5Au8; MAX_CHARACTER_BLOB_BYTES]),
+        });
+    }
+    db.replace_rows((1, 0), oversized_rows)
+        .expect("in-memory rows fit below MAX_SQLITE_ROWS");
+
+    assert!(matches!(
+        db.encode_sqlite_bytes(),
+        Err(SqliteStorageError::FileTooLarge {
+            max: MAX_SQLITE_FILE_BYTES,
+            ..
+        })
+    ));
+    assert!(matches!(
+        db.flush(),
+        Err(SqliteStorageError::FileTooLarge {
+            max: MAX_SQLITE_FILE_BYTES,
+            ..
+        })
+    ));
+
+    // Existing on-disk DB and backups must be completely untouched and still reopen cleanly.
+    assert_eq!(fs::read(&db_path).expect("read db after failed flush"), saved_db_bytes);
+    assert_eq!(
+        fs::read(&bak1_path).expect("read bak1 after failed flush"),
+        saved_bak1_bytes
+    );
+    let reopened = SqlitePlayersDb::open(dir.path()).expect("reopen intact db");
+    assert_eq!(reopened.row_count(), 2);
+    assert_eq!(reopened.row(seed_id).unwrap().data.as_deref(), Some(seed_blob.as_slice()));
 }
 

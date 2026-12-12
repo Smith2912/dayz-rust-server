@@ -942,8 +942,8 @@ pub fn initialize_mod_vm(
     hooks_executed
 }
 
-/// Advances scheduled Enforce `CallLater` timers by `dt_ms` and (when `run_on_update` is true)
-/// invokes `MissionServer::OnUpdate(dt_secs)`. Zero work when no timers or `OnUpdate` exist.
+/// Advances the VM game clock (`ctx.game_time_ms`) by `dt_ms`, runs due Enforce `CallLater` timers
+/// when any are queued, and (when `run_on_update` is true) invokes `MissionServer::OnUpdate(dt_secs)`.
 ///
 /// Returns the number of callback/update hook invocations that executed layers.
 pub fn tick_mod_vm(
@@ -954,11 +954,14 @@ pub fn tick_mod_vm(
     run_on_update: bool,
 ) -> u64 {
     let mut executed = 0u64;
-    if vm.pending_call_queue_len() > 0
-        && let Ok(out) = vm.tick_call_queue(program, dt_ms, ctx)
-        && out.executed_layers > 0
-    {
-        executed += out.executed_layers as u64;
+    if vm.pending_call_queue_len() > 0 {
+        if let Ok(out) = vm.tick_call_queue(program, dt_ms, ctx)
+            && out.executed_layers > 0
+        {
+            executed += out.executed_layers as u64;
+        }
+    } else {
+        ctx.game_time_ms = ctx.game_time_ms.saturating_add(dt_ms);
     }
     if run_on_update {
         let dt_secs = (dt_ms as f32) / 1000.0;
@@ -1808,5 +1811,89 @@ mod tests {
         assert!(!is_safe_virtual_member_path("../escape.c"));
         assert!(!is_safe_virtual_member_path("C:\\evil.c"));
         assert!(!is_safe_virtual_member_path("/abs.c"));
+    }
+
+    #[test]
+    fn tick_mod_vm_advances_game_time_without_queued_callbacks() {
+        let init_c = r#"
+class TimeTestMission : MissionServer {
+    bool scheduled_once = false;
+    void OnLater() {
+        Print("later@" + GetGame().GetTime().ToString());
+    }
+    override void OnUpdate(float timeslice) {
+        int now = GetGame().GetTime();
+        Print("tick@" + now.ToString());
+        if (!scheduled_once && now >= 500) {
+            scheduled_once = true;
+            GetGame().GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(OnLater, 100, false);
+        }
+    }
+}
+Mission CreateCustomMission(string path) {
+    return new TimeTestMission();
+}
+"#;
+        let bundle = AssembledModBundle {
+            mod_sources: Vec::new(),
+            includes: HashMap::new(),
+            init_c_path: None,
+            init_c_source: init_c.to_owned(),
+            has_disk_init_c: true,
+            extracted: ExtractedModScripts::default(),
+            has_cf: false,
+            has_vpp: false,
+        };
+        let (prog, used_disk) = compile_mod_script_bundle(&bundle);
+        assert!(used_disk);
+
+        let mut vm = EnforceVmRuntime::new(8192);
+        let mut ctx = VmExecContext::default();
+        let mut router = ModRpcRouter::new(Vec::<String>::new());
+        initialize_mod_vm(
+            &prog,
+            &mut vm,
+            &mut ctx,
+            &mut router,
+            "mpmissions\\dayzOffline.chernarusplus",
+        );
+        assert_eq!(vm.pending_call_queue_len(), 0);
+        assert_eq!(ctx.game_time_ms, 0);
+
+        // No callbacks queued: clock still advances on every tick.
+        assert_eq!(tick_mod_vm(&prog, &mut vm, &mut ctx, 250, true), 1);
+        assert_eq!(ctx.game_time_ms, 250);
+        assert_eq!(vm.pending_call_queue_len(), 0);
+
+        // Second empty tick reaches 500ms and schedules intermittent CallLater(+100ms).
+        assert_eq!(tick_mod_vm(&prog, &mut vm, &mut ctx, 250, true), 1);
+        assert_eq!(ctx.game_time_ms, 500);
+        assert_eq!(vm.pending_call_queue_len(), 1);
+
+        // Partial tick (50ms) advances clock to 550ms before callback is due.
+        assert_eq!(tick_mod_vm(&prog, &mut vm, &mut ctx, 50, true), 1);
+        assert_eq!(ctx.game_time_ms, 550);
+        assert_eq!(vm.pending_call_queue_len(), 1);
+
+        // Next 50ms fires the intermittent CallLater at 600ms and runs OnUpdate.
+        assert_eq!(tick_mod_vm(&prog, &mut vm, &mut ctx, 50, true), 2);
+        assert_eq!(ctx.game_time_ms, 600);
+        assert_eq!(vm.pending_call_queue_len(), 0);
+
+        // Empty queue afterwards continues advancing the clock cleanly.
+        assert_eq!(tick_mod_vm(&prog, &mut vm, &mut ctx, 300, true), 1);
+        assert_eq!(ctx.game_time_ms, 900);
+
+        assert_eq!(
+            ctx.print_log,
+            vec![
+                "tick@250",
+                "tick@500",
+                "tick@550",
+                "later@600",
+                "tick@600",
+                "tick@900",
+            ]
+        );
     }
 }

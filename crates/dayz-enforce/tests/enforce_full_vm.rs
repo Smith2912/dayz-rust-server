@@ -1149,3 +1149,174 @@ int TriggerOutDefault() {
         .expect("VM frame roots must stay clean after default-arg errors");
     assert_eq!(sum, ModParamValue::Int(780));
 }
+
+#[test]
+fn dynamic_string_pool_reclaims_temporaries_and_enforces_limits() {
+    // 1. Long-lived OnUpdate + CallLater creating temporary formatted/concatenated strings across 250 ticks
+    //    must reclaim unreachable strings while preserving persistent mission & global strings.
+    let tick_src = r#"
+string g_KeepTag = "keep_" + "global";
+
+class StringTickMission : MissionServer {
+    string persistent_note;
+    int tick_count = 0;
+
+    override void OnInit() {
+        persistent_note = "persisted_" + "mission_state";
+        GetGame().GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(OnPulse, 50, true);
+    }
+
+    void OnPulse() {
+        string pulse = "pulse_" + tick_count.ToString() + "_tag";
+        int n = pulse.Length();
+        if (n < 0) {
+            Print(pulse);
+        }
+    }
+
+    override void OnUpdate(float timeslice) {
+        tick_count += 1;
+        string tmp = "frame_" + tick_count.ToString() + "_" + timeslice.ToString();
+        string formatted = string.Format("tick=%1 len=%2", tick_count, tmp.Length());
+        if (formatted.Length() < 0) {
+            Print(formatted);
+        }
+    }
+
+    string ReadPersistent() {
+        return persistent_note + "|" + g_KeepTag + "|" + tick_count.ToString();
+    }
+}
+
+Mission CreateCustomMission(string path) {
+    return new StringTickMission();
+}
+
+string CheckMissionState() {
+    StringTickMission m;
+    if (Class.CastTo(m, GetGame().GetMission())) {
+        return m.ReadPersistent();
+    }
+    return "";
+}
+"#;
+    let check_prog = CompiledScriptProgram::compile_mission_init(tick_src).expect("compile tick_src");
+    let mut vm = EnforceVmRuntime::new(50_000);
+    let mut ctx = VmExecContext::default();
+    vm.run_create_custom_mission(&check_prog, "mpmissions\\dayzOffline.chernarusplus", &mut ctx)
+        .expect("CreateCustomMission");
+    vm.run_mission_hook(&check_prog, "OnInit", &mut ctx)
+        .expect("OnInit");
+
+    for _ in 0..250 {
+        vm.tick_call_queue(&check_prog, 50, &mut ctx)
+            .expect("tick_call_queue");
+        vm.run_on_update(&check_prog, 0.05, &mut ctx)
+            .expect("OnUpdate");
+    }
+
+    // Persistent strings stay intact while temporary strings stay bounded under post-hook GC threshold (64).
+    assert!(
+        vm.live_dyn_strs() <= 64,
+        "expected <= 64 live dyn strings after 250 ticks, got {}",
+        vm.live_dyn_strs()
+    );
+    assert!(
+        vm.dyn_str_pool_len() <= 64,
+        "expected compact dyn_str pool <= 64 after GC, got {}",
+        vm.dyn_str_pool_len()
+    );
+    let (state, _) = vm
+        .call_global(&check_prog, "CheckMissionState", &[], &mut ctx)
+        .expect("CheckMissionState");
+    assert_eq!(
+        state,
+        ModParamValue::Str("persisted_mission_state|keep_global|250".to_string())
+    );
+
+    // Under an even tighter 16-string budget, 200 ticks still reclaim temporaries without failing.
+    let mut tight_vm = EnforceVmRuntime::new(50_000);
+    tight_vm.set_max_dyn_strs(16);
+    tight_vm
+        .run_create_custom_mission(&check_prog, "mpmissions\\dayzOffline.chernarusplus", &mut ctx)
+        .expect("CreateCustomMission tight");
+    tight_vm
+        .run_mission_hook(&check_prog, "OnInit", &mut ctx)
+        .expect("OnInit tight");
+    for _ in 0..200 {
+        tight_vm
+            .tick_call_queue(&check_prog, 50, &mut ctx)
+            .expect("tick tight");
+        tight_vm
+            .run_on_update(&check_prog, 0.05, &mut ctx)
+            .expect("update tight");
+    }
+    assert!(tight_vm.live_dyn_strs() <= 16);
+    assert!(tight_vm.dyn_str_pool_len() <= 16);
+    let (tight_state, _) = tight_vm
+        .call_global(&check_prog, "CheckMissionState", &[], &mut ctx)
+        .expect("CheckMissionState tight");
+    assert_eq!(
+        tight_state,
+        ModParamValue::Str("persisted_mission_state|keep_global|200".to_string())
+    );
+
+    // 2. Multi-allocation String::Split, Map::GetKeyArray, and foreach over Map under tight DynStr limit
+    let multi_src = r#"
+int TestMultiDynStrRooting() {
+    ref map<string, int> m = new map<string, int>();
+    for (int i = 0; i < 40; i++) {
+        m.Insert("key_" + i.ToString(), i);
+    }
+    ref array<string> keys = m.GetKeyArray();
+    int total = keys.Count();
+    foreach (string k, int v : m) {
+        if (k.Length() > 0) {
+            total += v;
+        }
+    }
+    string joined = "a,b,c,d,e,f,g,h,i,j";
+    ref array<string> parts = joined.Split(",");
+    total += parts.Count();
+    return total;
+}
+"#;
+    let multi_prog = CompiledScriptProgram::compile_mission_init(multi_src).expect("compile multi");
+    let mut multi_vm = EnforceVmRuntime::new(200_000);
+    multi_vm.set_max_dyn_strs(128);
+    let (multi_res, _) = multi_vm
+        .call_global(&multi_prog, "TestMultiDynStrRooting", &[], &mut ctx)
+        .expect("multi-alloc dyn strings must survive GC");
+    // 40 keys + sum(0..40=780) + 10 parts = 830
+    assert_eq!(multi_res, ModParamValue::Int(830));
+
+    // 3. Unbounded live string retention fails cleanly with HeapLimitExceeded (both count & byte ceilings)
+    let retain_src = r#"
+void RetainStrings(int count) {
+    ref array<string> keep = new array<string>();
+    for (int i = 0; i < count; i++) {
+        keep.Insert("retained_payload_" + i.ToString() + "_0123456789");
+    }
+}
+"#;
+    let retain_prog = CompiledScriptProgram::compile_mission_init(retain_src).expect("compile retain");
+    let mut count_vm = EnforceVmRuntime::new(200_000);
+    count_vm.set_max_dyn_strs(20);
+    let count_err = count_vm
+        .call_global(&retain_prog, "RetainStrings", &[ModParamValue::Int(40)], &mut ctx)
+        .unwrap_err();
+    assert!(matches!(
+        count_err,
+        VmExecError::HeapLimitExceeded { max_objects: 20, .. }
+    ));
+
+    let mut bytes_vm = EnforceVmRuntime::new(200_000);
+    bytes_vm.set_max_dyn_str_bytes(256);
+    let bytes_err = bytes_vm
+        .call_global(&retain_prog, "RetainStrings", &[ModParamValue::Int(40)], &mut ctx)
+        .unwrap_err();
+    assert!(matches!(
+        bytes_err,
+        VmExecError::HeapLimitExceeded { max_objects: 256, .. }
+    ));
+}

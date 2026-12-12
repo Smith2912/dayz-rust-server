@@ -18,6 +18,12 @@ use std::{
 };
 
 pub const DEFAULT_MAX_HEAP_OBJECTS: usize = 65_536;
+pub const DEFAULT_MAX_DYN_STRS: usize = 8192;
+pub const DEFAULT_MAX_DYN_STR_BYTES: usize = 16 * 1024 * 1024;
+const DYN_STR_GC_THRESHOLD: usize = 512;
+const DYN_STR_GC_BYTES_THRESHOLD: usize = 1024 * 1024;
+const DYN_STR_POST_HOOK_GC_THRESHOLD: usize = 64;
+const DYN_STR_POST_HOOK_GC_BYTES: usize = 64 * 1024;
 pub const MAX_CONTAINER_LEN: usize = 65_536;
 pub const MAX_STRING_LEN: usize = 1024 * 1024;
 const MAX_TYPEDEF_DEPTH: usize = 32;
@@ -1705,6 +1711,12 @@ struct CallFrameContext {
     active_layer_pos: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GcRoot {
+    Obj(ObjId),
+    DynStr(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct VmCore {
     pub max_steps: u32,
@@ -1715,7 +1727,13 @@ pub struct VmCore {
     pub heap: Vec<Option<HeapObject>>,
     free_slots: Vec<u32>,
     pub live_objects: usize,
-    pub dyn_strs: Vec<String>,
+    pub dyn_strs: Vec<Option<String>>,
+    free_dyn_str_slots: Vec<u32>,
+    pub live_dyn_strs: usize,
+    pub live_dyn_str_bytes: usize,
+    pub max_dyn_strs: usize,
+    pub max_dyn_str_bytes: usize,
+    dyn_str_limit_error: Option<(usize, usize)>,
     locals_pool: Vec<Vec<Val>>,
     pub global_slots: Vec<Val>,
     pub static_slots: Vec<Val>,
@@ -1726,11 +1744,11 @@ pub struct VmCore {
     pub world_objects: Vec<ObjId>,
     pub call_queue: Vec<ScheduledCall>,
     pub rpc_handlers: Vec<RegisteredRpc>,
-    /// Active temporary roots (this, in-flight call args / array lit elements).
-    active_roots: Vec<ObjId>,
-    /// Per-call-frame local variable ObjId roots so GC tracks every live local across all frames.
-    frame_local_roots: Vec<Vec<Option<ObjId>>>,
-    frame_roots_pool: Vec<Vec<Option<ObjId>>>,
+    /// Active temporary roots (this, in-flight call args / array lit elements / dynamic strings).
+    active_roots: Vec<GcRoot>,
+    /// Per-call-frame local variable ObjId / DynStr roots so GC tracks every live local across all frames.
+    frame_local_roots: Vec<Vec<Option<GcRoot>>>,
+    frame_roots_pool: Vec<Vec<Option<GcRoot>>>,
 }
 
 impl Default for VmCore {
@@ -1751,6 +1769,12 @@ impl VmCore {
             free_slots: Vec::new(),
             live_objects: 0,
             dyn_strs: Vec::with_capacity(32),
+            free_dyn_str_slots: Vec::new(),
+            live_dyn_strs: 0,
+            live_dyn_str_bytes: 0,
+            max_dyn_strs: DEFAULT_MAX_DYN_STRS,
+            max_dyn_str_bytes: DEFAULT_MAX_DYN_STR_BYTES,
+            dyn_str_limit_error: None,
             locals_pool: Vec::with_capacity(8),
             global_slots: Vec::new(),
             static_slots: Vec::new(),
@@ -1773,6 +1797,10 @@ impl VmCore {
         self.free_slots.clear();
         self.live_objects = 0;
         self.dyn_strs.clear();
+        self.free_dyn_str_slots.clear();
+        self.live_dyn_strs = 0;
+        self.live_dyn_str_bytes = 0;
+        self.dyn_str_limit_error = None;
         self.global_slots.clear();
         self.static_slots.clear();
         self.mission_instance = None;
@@ -1808,18 +1836,40 @@ impl VmCore {
             && let Some(cell) = top.get_mut(usize::from(slot))
         {
             *cell = match val {
-                Val::Obj(id) => Some(id),
-                Val::Builtin(BuiltinRef::Inventory(Some(id))) => Some(id),
+                Val::Obj(id) | Val::Builtin(BuiltinRef::Inventory(Some(id))) => {
+                    Some(GcRoot::Obj(id))
+                }
+                Val::DynStr(idx) | Val::Builtin(BuiltinRef::DynItem(idx)) => {
+                    Some(GcRoot::DynStr(idx))
+                }
                 _ => None,
             };
         }
     }
 
     #[inline]
-    fn pin_val(&mut self, val: Val) {
+    pub(crate) fn root_mark(&self) -> usize {
+        self.active_roots.len()
+    }
+
+    #[inline]
+    pub(crate) fn truncate_roots(&mut self, mark: usize) {
+        self.active_roots.truncate(mark);
+    }
+
+    #[inline]
+    fn pin_obj(&mut self, id: ObjId) {
+        self.active_roots.push(GcRoot::Obj(id));
+    }
+
+    #[inline]
+    pub(crate) fn pin_val(&mut self, val: Val) {
         match val {
             Val::Obj(id) | Val::Builtin(BuiltinRef::Inventory(Some(id))) => {
-                self.active_roots.push(id);
+                self.active_roots.push(GcRoot::Obj(id));
+            }
+            Val::DynStr(idx) | Val::Builtin(BuiltinRef::DynItem(idx)) => {
+                self.active_roots.push(GcRoot::DynStr(idx));
             }
             _ => {}
         }
@@ -1828,7 +1878,7 @@ impl VmCore {
     fn pin_lvalue(&mut self, lv: &LValue) {
         match lv {
             LValue::InstanceField { obj, .. } | LValue::ParamSlot { obj, .. } => {
-                self.active_roots.push(*obj);
+                self.pin_obj(*obj);
             }
             LValue::Index { target, index } => {
                 self.pin_val(*target);
@@ -1839,7 +1889,12 @@ impl VmCore {
         }
     }
 
-    pub fn push_dyn_str(&mut self, mut s: String) -> Val {
+    #[inline]
+    pub fn get_dyn_str(&self, idx: u32) -> Option<&str> {
+        self.dyn_strs.get(idx as usize).and_then(Option::as_deref)
+    }
+
+    pub fn alloc_dyn_str_idx(&mut self, mut s: String) -> u32 {
         if s.len() > MAX_STRING_LEN {
             // Truncate on UTF-8 char boundary safely
             let mut end = MAX_STRING_LEN;
@@ -1848,15 +1903,44 @@ impl VmCore {
             }
             s.truncate(end);
         }
-        let idx = self.dyn_strs.len() as u32;
-        self.dyn_strs.push(s);
-        Val::DynStr(idx)
+        let need_gc = self.live_dyn_strs >= DYN_STR_GC_THRESHOLD
+            || self.live_dyn_strs >= self.max_dyn_strs
+            || self.live_dyn_str_bytes.saturating_add(s.len()) >= DYN_STR_GC_BYTES_THRESHOLD
+            || self.live_dyn_str_bytes.saturating_add(s.len()) > self.max_dyn_str_bytes;
+        if need_gc {
+            self.run_gc();
+        }
+        if self.live_dyn_strs >= self.max_dyn_strs {
+            self.dyn_str_limit_error
+                .get_or_insert((self.live_dyn_strs, self.max_dyn_strs));
+            return u32::MAX;
+        }
+        let new_bytes = self.live_dyn_str_bytes.saturating_add(s.len());
+        if new_bytes > self.max_dyn_str_bytes {
+            self.dyn_str_limit_error
+                .get_or_insert((new_bytes, self.max_dyn_str_bytes));
+            return u32::MAX;
+        }
+        self.live_dyn_strs += 1;
+        self.live_dyn_str_bytes = new_bytes;
+        if let Some(slot) = self.free_dyn_str_slots.pop() {
+            self.dyn_strs[slot as usize] = Some(s);
+            slot
+        } else {
+            let idx = self.dyn_strs.len() as u32;
+            self.dyn_strs.push(Some(s));
+            idx
+        }
+    }
+
+    pub fn push_dyn_str(&mut self, s: String) -> Val {
+        Val::DynStr(self.alloc_dyn_str_idx(s))
     }
 
     pub fn get_str<'a>(&'a self, val: Val, interner: &'a StringInterner) -> Option<&'a str> {
         match val {
             Val::StaticStr(id) => Some(interner.get(id)),
-            Val::DynStr(idx) => self.dyn_strs.get(idx as usize).map(String::as_str),
+            Val::DynStr(idx) => self.get_dyn_str(idx),
             _ => None,
         }
     }
@@ -1875,7 +1959,7 @@ impl VmCore {
             }
             Val::Vec3([x, y, z]) => format!("{x} {y} {z}"),
             Val::StaticStr(id) => interner.get(id).to_string(),
-            Val::DynStr(idx) => self.dyn_strs.get(idx as usize).cloned().unwrap_or_default(),
+            Val::DynStr(idx) => self.get_dyn_str(idx).unwrap_or_default().to_string(),
             Val::ClassType(cid) => program
                 .classes
                 .get(cid.0 as usize)
@@ -1883,7 +1967,7 @@ impl VmCore {
                 .unwrap_or_default(),
             Val::Builtin(b) => match b {
                 BuiltinRef::StaticItem(id) => interner.get(id).to_string(),
-                BuiltinRef::DynItem(idx) => self.dyn_strs.get(idx as usize).cloned().unwrap_or_default(),
+                BuiltinRef::DynItem(idx) => self.get_dyn_str(idx).unwrap_or_default().to_string(),
                 other => format!("{other:?}"),
             },
             Val::Obj(oid) => match self.heap.get(oid.0 as usize).and_then(Option::as_ref) {
@@ -1913,7 +1997,7 @@ impl VmCore {
             Val::Float(f) => f != 0.0,
             Val::Vec3([x, y, z]) => x != 0.0 || y != 0.0 || z != 0.0,
             Val::StaticStr(id) => !interner.get(id).is_empty(),
-            Val::DynStr(idx) => self.dyn_strs.get(idx as usize).is_some_and(|s| !s.is_empty()),
+            Val::DynStr(idx) => self.get_dyn_str(idx).is_some_and(|s| !s.is_empty()),
             Val::Obj(oid) => self.heap.get(oid.0 as usize).and_then(Option::as_ref).is_some(),
             Val::Builtin(_) | Val::ClassType(_) => true,
         }
@@ -1923,10 +2007,7 @@ impl VmCore {
         match val {
             Val::Vec3(v) => Some(v),
             Val::StaticStr(id) => parse_vector_literal(interner.get(id)),
-            Val::DynStr(idx) => self
-                .dyn_strs
-                .get(idx as usize)
-                .and_then(|s| parse_vector_literal(s)),
+            Val::DynStr(idx) => self.get_dyn_str(idx).and_then(parse_vector_literal),
             _ => None,
         }
     }
@@ -1938,7 +2019,7 @@ impl VmCore {
             Val::Int(i) => MapKey::Int(i),
             Val::Float(f) => MapKey::FloatBits(if f == 0.0 { 0.0f64.to_bits() } else { f.to_bits() }),
             Val::StaticStr(id) => MapKey::Str(interner.get(id).to_string()),
-            Val::DynStr(idx) => MapKey::Str(self.dyn_strs.get(idx as usize).cloned().unwrap_or_default()),
+            Val::DynStr(idx) => MapKey::Str(self.get_dyn_str(idx).unwrap_or_default().to_string()),
             Val::Obj(oid) => MapKey::Obj(oid),
             Val::ClassType(cid) => MapKey::ClassType(cid),
             Val::Vec3([x, y, z]) => MapKey::Str(format!("{x} {y} {z}")),
@@ -1970,9 +2051,7 @@ impl VmCore {
             Val::Float(f) => ModParamValue::Float(f),
             Val::Vec3(v) => ModParamValue::Vec3(v),
             Val::StaticStr(id) => ModParamValue::Str(interner.get(id).to_string()),
-            Val::DynStr(idx) => {
-                ModParamValue::Str(self.dyn_strs.get(idx as usize).cloned().unwrap_or_default())
-            }
+            Val::DynStr(idx) => ModParamValue::Str(self.get_dyn_str(idx).unwrap_or_default().to_string()),
             other => ModParamValue::Str(self.val_to_string(other, interner, program)),
         }
     }
@@ -2056,21 +2135,24 @@ impl VmCore {
 
     pub fn run_gc(&mut self) {
         let mut marked = vec![false; self.heap.len()];
+        let mut marked_strs = vec![false; self.dyn_strs.len()];
         let mut worklist: Vec<ObjId> = Vec::new();
 
-        let push_val = |v: Val, wl: &mut Vec<ObjId>| {
-            if let Val::Obj(id) = v {
-                wl.push(id);
-            } else if let Val::Builtin(BuiltinRef::Inventory(Some(id))) = v {
-                wl.push(id);
+        let push_val = |v: Val, wl: &mut Vec<ObjId>, ms: &mut [bool]| match v {
+            Val::Obj(id) | Val::Builtin(BuiltinRef::Inventory(Some(id))) => wl.push(id),
+            Val::DynStr(idx) | Val::Builtin(BuiltinRef::DynItem(idx)) => {
+                if let Some(slot) = ms.get_mut(idx as usize) {
+                    *slot = true;
+                }
             }
+            _ => {}
         };
 
         for &v in &self.global_slots {
-            push_val(v, &mut worklist);
+            push_val(v, &mut worklist, &mut marked_strs);
         }
         for &v in &self.static_slots {
-            push_val(v, &mut worklist);
+            push_val(v, &mut worklist, &mut marked_strs);
         }
         if let Some(id) = self.mission_instance {
             worklist.push(id);
@@ -2087,12 +2169,26 @@ impl VmCore {
         for &id in &self.world_objects {
             worklist.push(id);
         }
-        for &id in &self.active_roots {
-            worklist.push(id);
+        for &root in &self.active_roots {
+            match root {
+                GcRoot::Obj(id) => worklist.push(id),
+                GcRoot::DynStr(idx) => {
+                    if let Some(slot) = marked_strs.get_mut(idx as usize) {
+                        *slot = true;
+                    }
+                }
+            }
         }
         for frame_roots in &self.frame_local_roots {
-            for id in frame_roots.iter().flatten() {
-                worklist.push(*id);
+            for root in frame_roots.iter().flatten() {
+                match *root {
+                    GcRoot::Obj(id) => worklist.push(id),
+                    GcRoot::DynStr(idx) => {
+                        if let Some(slot) = marked_strs.get_mut(idx as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
             }
         }
         for sc in &self.call_queue {
@@ -2100,7 +2196,7 @@ impl VmCore {
                 worklist.push(id);
             }
             for &a in &sc.args {
-                push_val(a, &mut worklist);
+                push_val(a, &mut worklist, &mut marked_strs);
             }
         }
         for rpc in &self.rpc_handlers {
@@ -2119,12 +2215,12 @@ impl VmCore {
                 match obj {
                     HeapObject::Instance { fields, .. } => {
                         for &v in fields {
-                            push_val(v, &mut worklist);
+                            push_val(v, &mut worklist, &mut marked_strs);
                         }
                     }
                     HeapObject::Array { items, .. } | HeapObject::Set { items, .. } => {
                         for &v in items {
-                            push_val(v, &mut worklist);
+                            push_val(v, &mut worklist, &mut marked_strs);
                         }
                     }
                     HeapObject::Map { entries, .. } => {
@@ -2132,12 +2228,12 @@ impl VmCore {
                             if let MapKey::Obj(kid) = k {
                                 worklist.push(*kid);
                             }
-                            push_val(*v, &mut worklist);
+                            push_val(*v, &mut worklist, &mut marked_strs);
                         }
                     }
                     HeapObject::Param { arity, values } => {
                         for &v in &values[..(*arity as usize).min(4)] {
-                            push_val(v, &mut worklist);
+                            push_val(v, &mut worklist, &mut marked_strs);
                         }
                     }
                     HeapObject::GameEntity(e) => {
@@ -2154,7 +2250,7 @@ impl VmCore {
                             worklist.push(qid);
                         }
                         for &fv in &e.fields {
-                            push_val(fv, &mut worklist);
+                            push_val(fv, &mut worklist, &mut marked_strs);
                         }
                     }
                     HeapObject::FuncRef { target, .. } => {
@@ -2173,6 +2269,25 @@ impl VmCore {
                 self.live_objects = self.live_objects.saturating_sub(1);
                 self.free_slots.push(idx as u32);
             }
+        }
+
+        for (idx, is_marked) in marked_strs.iter().copied().enumerate() {
+            if !is_marked && let Some(s) = self.dyn_strs[idx].take() {
+                self.live_dyn_strs = self.live_dyn_strs.saturating_sub(1);
+                self.live_dyn_str_bytes = self.live_dyn_str_bytes.saturating_sub(s.len());
+            }
+        }
+        while matches!(self.dyn_strs.last(), Some(None)) {
+            self.dyn_strs.pop();
+        }
+        self.free_dyn_str_slots.clear();
+        for (idx, slot) in self.dyn_strs.iter().enumerate() {
+            if slot.is_none() {
+                self.free_dyn_str_slots.push(idx as u32);
+            }
+        }
+        if self.live_dyn_strs == 0 {
+            self.live_dyn_str_bytes = 0;
         }
     }
 
@@ -2379,7 +2494,7 @@ impl VmCore {
         }
         let mut init_steps = 0u32;
         let mut init_layers = 0usize;
-        self.active_roots.push(oid);
+        self.pin_obj(oid);
         let res = self.init_instance_fields_and_ctors(
             oid,
             class_id,
@@ -2403,6 +2518,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         self.mission_instance = None;
         self.telemetry.hooks_executed += 1;
         let mut steps_used = 0u32;
@@ -2430,6 +2546,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         ctx.player_uid = uid.to_string();
         ctx.player_name = name.to_string();
         ctx.player_position = pos;
@@ -2441,14 +2558,15 @@ impl VmCore {
                 name: name.to_string(),
                 player_id: (self.players.len() as i32) + 1,
             }))?;
-            self.active_roots.push(ident_id);
+            self.pin_obj(ident_id);
             self.hook_identity_obj = Some(ident_id);
             let read_ctx_id = self.alloc_obj(HeapObject::ParamsReadContext {
                 params: Vec::new(),
                 cursor: 0,
             })?;
-            self.active_roots.push(read_ctx_id);
+            self.pin_obj(read_ctx_id);
             let char_val = self.push_dyn_str(character_name.to_string());
+            self.pin_val(char_val);
             let args = [
                 Val::Obj(ident_id),
                 Val::Vec3(pos),
@@ -2458,6 +2576,7 @@ impl VmCore {
             self.run_mission_hook(program, interner, "CreateCharacter", Some(&args), ctx)
         })();
         self.active_roots.truncate(root_mark);
+        self.maybe_post_hook_gc();
         res
     }
 
@@ -2470,6 +2589,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         let root_mark = self.active_roots.len();
         let res = (|| -> Result<VmHookOutcome, VmExecError> {
             let param_val = if params.is_empty() {
@@ -2478,16 +2598,42 @@ impl VmCore {
                 let arity = params.len().clamp(1, 4) as u8;
                 let mut values = [Val::Null; 4];
                 for (i, p) in params.iter().take(4).enumerate() {
-                    values[i] = self.mod_param_to_val(p);
+                    let pv = self.mod_param_to_val(p);
+                    self.pin_val(pv);
+                    values[i] = pv;
                 }
                 let pobj = self.alloc_obj(HeapObject::Param { arity, values })?;
-                self.active_roots.push(pobj);
+                self.pin_obj(pobj);
                 Val::Obj(pobj)
             };
             let args = [Val::Int(event_type_id), param_val];
             self.run_mission_hook(program, interner, "OnEvent", Some(&args), ctx)
         })();
         self.active_roots.truncate(root_mark);
+        self.maybe_post_hook_gc();
+        res
+    }
+
+    pub fn run_mission_hook_with_params(
+        &mut self,
+        program: &RuntimeProgram,
+        interner: &StringInterner,
+        method_name: &str,
+        params: &[ModParamValue],
+        ctx: &mut VmExecContext,
+    ) -> Result<VmHookOutcome, VmExecError> {
+        self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
+        let root_mark = self.active_roots.len();
+        let mut vals = Vec::with_capacity(params.len());
+        for p in params {
+            let v = self.mod_param_to_val(p);
+            self.pin_val(v);
+            vals.push(v);
+        }
+        let res = self.run_mission_hook(program, interner, method_name, Some(&vals), ctx);
+        self.active_roots.truncate(root_mark);
+        self.maybe_post_hook_gc();
         res
     }
 
@@ -2498,6 +2644,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         let Some(main_id) = interner.get_id("main") else {
             return Ok(VmHookOutcome {
                 executed_layers: 0,
@@ -2547,6 +2694,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         let mut init_steps = 0u32;
         let mut init_layers = 0usize;
         let mission_obj = self.ensure_mission_instance(
@@ -2649,6 +2797,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<(ModParamValue, VmHookOutcome), VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         let Some(fid) = interner.get_id(func_name) else {
             return Ok((
                 ModParamValue::Int(0),
@@ -2676,11 +2825,17 @@ impl VmCore {
                 },
             ));
         };
-        let val_args: Vec<Val> = args.iter().map(|p| self.mod_param_to_val(p)).collect();
+        let root_mark = self.active_roots.len();
+        let mut val_args = Vec::with_capacity(args.len());
+        for p in args {
+            let v = self.mod_param_to_val(p);
+            self.pin_val(v);
+            val_args.push(v);
+        }
         self.telemetry.hooks_executed += 1;
         let mut steps_used = 0u32;
         let mut layers_run = 0usize;
-        let res = self.exec_func_by_id(
+        let mut res = self.exec_func_by_id(
             top_fn,
             &val_args,
             Val::Null,
@@ -2695,7 +2850,16 @@ impl VmCore {
             &mut layers_run,
             ctx,
         );
-        match res {
+        self.active_roots.truncate(root_mark);
+        if let Some((used, limit)) = self.dyn_str_limit_error.take()
+            && res.is_ok()
+        {
+            res = Err(VmExecError::HeapLimitExceeded {
+                objects: used,
+                max_objects: limit,
+            });
+        }
+        let outcome = match res {
             Ok(val) => {
                 self.telemetry.steps_executed += u64::from(steps_used);
                 let out_param = self.val_to_mod_param(val, interner, program);
@@ -2714,7 +2878,9 @@ impl VmCore {
                 }
                 Err(e)
             }
-        }
+        };
+        self.maybe_post_hook_gc();
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2729,6 +2895,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         let matching: Vec<RegisteredRpc> = self
             .rpc_handlers
             .iter()
@@ -2755,12 +2922,12 @@ impl VmCore {
                 name: sender_uid.to_string(),
                 player_id: 1,
             }))?;
-            self.active_roots.push(sender_obj);
+            self.pin_obj(sender_obj);
             let read_ctx_obj = self.alloc_obj(HeapObject::ParamsReadContext {
                 params: params.to_vec(),
                 cursor: 0,
             })?;
-            self.active_roots.push(read_ctx_obj);
+            self.pin_obj(read_ctx_obj);
 
             self.telemetry.hooks_executed += 1;
 
@@ -2804,13 +2971,21 @@ impl VmCore {
                     let mut arr = [Val::Null; 4];
                     let arity = params.len().clamp(1, 4) as u8;
                     for (i, p) in params.iter().take(4).enumerate() {
-                        arr[i] = self.mod_param_to_val(p);
+                        let pv = self.mod_param_to_val(p);
+                        self.pin_val(pv);
+                        arr[i] = pv;
                     }
                     let pobj = self.alloc_obj(HeapObject::Param { arity, values: arr })?;
-                    self.active_roots.push(pobj);
+                    self.pin_obj(pobj);
                     vec![Val::Obj(pobj)]
                 } else {
-                    params.iter().map(|p| self.mod_param_to_val(p)).collect()
+                    let mut out = Vec::with_capacity(params.len());
+                    for p in params {
+                        let pv = self.mod_param_to_val(p);
+                        self.pin_val(pv);
+                        out.push(pv);
+                    }
+                    out
                 };
 
                 let res = self.exec_func_by_id(
@@ -2845,6 +3020,7 @@ impl VmCore {
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.ensure_initialized(program, interner, ctx)?;
+        self.dyn_str_limit_error = None;
         ctx.game_time_ms = ctx.game_time_ms.saturating_add(elapsed_ms);
         if self.call_queue.is_empty() {
             return Ok(VmHookOutcome {
@@ -2884,7 +3060,7 @@ impl VmCore {
         let root_mark = self.active_roots.len();
         for call in &due {
             if let Some(tid) = call.target {
-                self.active_roots.push(tid);
+                self.pin_obj(tid);
             }
             for &a in &call.args {
                 self.pin_val(a);
@@ -2942,13 +3118,32 @@ impl VmCore {
         self.finalize_outcome(exec_res, layers_run, steps_used)
     }
 
+    fn maybe_post_hook_gc(&mut self) {
+        if self.frame_local_roots.is_empty()
+            && self.active_roots.is_empty()
+            && (self.live_dyn_strs >= DYN_STR_POST_HOOK_GC_THRESHOLD
+                || self.live_dyn_str_bytes >= DYN_STR_POST_HOOK_GC_BYTES)
+        {
+            self.run_gc();
+        }
+    }
+
     fn finalize_outcome(
         &mut self,
-        res: Result<(), VmExecError>,
+        mut res: Result<(), VmExecError>,
         layers_run: usize,
         steps_used: u32,
     ) -> Result<VmHookOutcome, VmExecError> {
         self.telemetry.steps_executed += u64::from(steps_used);
+        if let Some((used, limit)) = self.dyn_str_limit_error.take()
+            && res.is_ok()
+        {
+            res = Err(VmExecError::HeapLimitExceeded {
+                objects: used,
+                max_objects: limit,
+            });
+        }
+        self.maybe_post_hook_gc();
         match res {
             Ok(()) => Ok(VmHookOutcome {
                 executed_layers: layers_run,
@@ -2965,6 +3160,12 @@ impl VmCore {
 
     #[inline]
     pub fn bump_step(&self, steps_used: &mut u32) -> Result<(), VmExecError> {
+        if let Some((used, limit)) = self.dyn_str_limit_error {
+            return Err(VmExecError::HeapLimitExceeded {
+                objects: used,
+                max_objects: limit,
+            });
+        }
         *steps_used = steps_used.saturating_add(1);
         if *steps_used > self.max_steps {
             return Err(VmExecError::FuelExhausted {
@@ -3033,7 +3234,7 @@ impl VmCore {
             self.alloc_obj(HeapObject::Instance { class_id, fields })?
         };
 
-        self.active_roots.push(oid);
+        self.pin_obj(oid);
         let init_res = self.init_instance_fields_and_ctors(
             oid, class_id, args, program, interner, depth, steps_used, layers_run, ctx,
         );
@@ -3845,10 +4046,14 @@ impl VmCore {
                                 .collect(),
                             Some(HeapObject::Map { entries, .. }) => {
                                 let cloned: Vec<(MapKey, Val)> = entries.clone();
-                                cloned
-                                    .into_iter()
-                                    .map(|(k, v)| (self.map_key_to_val(&k), v))
-                                    .collect()
+                                let mut out = Vec::with_capacity(cloned.len());
+                                for (k, v) in cloned {
+                                    let kv = self.map_key_to_val(&k);
+                                    self.pin_val(kv);
+                                    self.pin_val(v);
+                                    out.push((kv, v));
+                                }
+                                out
                             }
                             _ => Vec::new(),
                         },
@@ -4272,6 +4477,7 @@ impl VmCore {
                         layers_run,
                         ctx,
                     )?;
+                    self.pin_val(rv);
                     Ok(self.eval_binary_op(*op, lv, rv, interner, program))
                 })();
                 self.active_roots.truncate(root_mark);
@@ -5106,8 +5312,7 @@ impl VmCore {
                     "int" => Ok(Val::Int(match v {
                         Val::StaticStr(id) => interner.get(id).trim().parse::<i64>().unwrap_or(0),
                         Val::DynStr(idx) => self
-                            .dyn_strs
-                            .get(idx as usize)
+                            .get_dyn_str(idx)
                             .and_then(|s| s.trim().parse::<i64>().ok())
                             .unwrap_or(0),
                         other => other.as_i64(),
@@ -5115,8 +5320,7 @@ impl VmCore {
                     "float" => Ok(Val::Float(match v {
                         Val::StaticStr(id) => interner.get(id).trim().parse::<f64>().unwrap_or(0.0),
                         Val::DynStr(idx) => self
-                            .dyn_strs
-                            .get(idx as usize)
+                            .get_dyn_str(idx)
                             .and_then(|s| s.trim().parse::<f64>().ok())
                             .unwrap_or(0.0),
                         other => other.as_f64(),
@@ -5438,8 +5642,7 @@ impl VmCore {
             Val::DynStr(didx) => {
                 let idx = idx_val.as_i64();
                 let ch = if idx >= 0 {
-                    self.dyn_strs
-                        .get(didx as usize)
+                    self.get_dyn_str(didx)
                         .and_then(|s| s.chars().nth(idx as usize))
                 } else {
                     None

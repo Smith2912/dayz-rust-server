@@ -642,6 +642,14 @@ impl EnforceVmRuntime {
         self.core.max_heap_objects = max_objects.max(1);
     }
 
+    pub fn set_max_dyn_strs(&mut self, max_dyn_strs: usize) {
+        self.core.max_dyn_strs = max_dyn_strs.max(1);
+    }
+
+    pub fn set_max_dyn_str_bytes(&mut self, max_bytes: usize) {
+        self.core.max_dyn_str_bytes = max_bytes.max(1);
+    }
+
     pub fn set_max_call_depth(&mut self, max_depth: usize) {
         self.core.max_call_depth = max_depth.max(1);
     }
@@ -652,6 +660,18 @@ impl EnforceVmRuntime {
 
     pub fn heap_live_objects(&self) -> usize {
         self.core.live_objects
+    }
+
+    pub fn live_dyn_strs(&self) -> usize {
+        self.core.live_dyn_strs
+    }
+
+    pub fn live_dyn_str_bytes(&self) -> usize {
+        self.core.live_dyn_str_bytes
+    }
+
+    pub fn dyn_str_pool_len(&self) -> usize {
+        self.core.dyn_strs.len()
     }
 
     pub fn pending_call_queue_len(&self) -> usize {
@@ -719,14 +739,11 @@ impl EnforceVmRuntime {
         args: &[ModParamValue],
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
-        self.core
-            .ensure_initialized(&program.runtime_program, &program.interner, ctx)?;
-        let vals: Vec<runtime::Val> = args.iter().map(|a| self.core.mod_param_to_val(a)).collect();
-        self.core.run_mission_hook(
+        self.core.run_mission_hook_with_params(
             &program.runtime_program,
             &program.interner,
             method_name,
-            Some(&vals),
+            args,
             ctx,
         )
     }

@@ -35,6 +35,7 @@ pub const SQLITE_DB_HEADER_LEN: usize = 100;
 pub const MAX_SQLITE_ROWS: usize = 100_000;
 pub const MAX_SQLITE_BTREE_DEPTH: usize = 64;
 pub const MAX_SQLITE_FILE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SQLITE_PAGES: usize = MAX_SQLITE_FILE_BYTES / SQLITE_PAGE_SIZE;
 const SQLITE_WRITER_VERSION_NUM: u32 = 3_050_006;
 
 const PAGE_TYPE_INDEX_INTERIOR: u8 = 0x02;
@@ -46,6 +47,7 @@ const PAGE_TYPE_TABLE_LEAF: u8 = 0x0D;
 pub enum SqliteStorageError {
     Io(String),
     Truncated { len: usize, min: usize },
+    FileTooLarge { len: usize, max: usize },
     BadMagic,
     InvalidHeader { reason: &'static str },
     InvalidPageNumber { page: u32, total_pages: u32 },
@@ -65,6 +67,9 @@ impl fmt::Display for SqliteStorageError {
             Self::Io(msg) => write!(f, "sqlite players.db I/O error: {msg}"),
             Self::Truncated { len, min } => {
                 write!(f, "sqlite players.db truncated ({len} < {min} bytes)")
+            }
+            Self::FileTooLarge { len, max } => {
+                write!(f, "sqlite players.db size {len} exceeds limit {max} bytes")
             }
             Self::BadMagic => write!(f, "sqlite players.db invalid SQLite format 3 header magic"),
             Self::InvalidHeader { reason } => {
@@ -1736,8 +1741,9 @@ struct SqliteReader<'a> {
 impl<'a> SqliteReader<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self, SqliteStorageError> {
         if bytes.len() > MAX_SQLITE_FILE_BYTES {
-            return Err(SqliteStorageError::InvalidHeader {
-                reason: "SQLite file exceeds safety size ceiling",
+            return Err(SqliteStorageError::FileTooLarge {
+                len: bytes.len(),
+                max: MAX_SQLITE_FILE_BYTES,
             });
         }
         if bytes.len() < SQLITE_DB_HEADER_LEN {
@@ -2253,31 +2259,39 @@ fn canonical_master_ddl(stmt: &str) -> String {
 
 struct SqlitePageAllocator {
     pages: Vec<[u8; SQLITE_PAGE_SIZE]>,
+    max_pages: usize,
 }
 
 impl SqlitePageAllocator {
-    fn new() -> Self {
+    fn new(max_pages: usize) -> Self {
         // Reserve Page 1 for DB header + sqlite_master.
         Self {
             pages: vec![[0u8; SQLITE_PAGE_SIZE]],
+            max_pages: max_pages.max(1),
         }
     }
 
-    fn alloc_page(&mut self) -> u32 {
+    fn alloc_page(&mut self) -> Result<u32, SqliteStorageError> {
+        if self.pages.len() >= self.max_pages {
+            return Err(SqliteStorageError::FileTooLarge {
+                len: self.pages.len().saturating_add(1).saturating_mul(SQLITE_PAGE_SIZE),
+                max: self.max_pages.saturating_mul(SQLITE_PAGE_SIZE),
+            });
+        }
         self.pages.push([0u8; SQLITE_PAGE_SIZE]);
-        self.pages.len() as u32
+        Ok(self.pages.len() as u32)
     }
 
     fn page_mut(&mut self, page_no: u32) -> &mut [u8; SQLITE_PAGE_SIZE] {
         &mut self.pages[(page_no as usize) - 1]
     }
 
-    fn alloc_overflow_chain(&mut self, overflow_bytes: &[u8]) -> u32 {
+    fn alloc_overflow_chain(&mut self, overflow_bytes: &[u8]) -> Result<u32, SqliteStorageError> {
         let chunk_cap = SQLITE_PAGE_SIZE - 4;
         let num_pages = overflow_bytes.len().div_ceil(chunk_cap);
         let mut page_nums = Vec::with_capacity(num_pages);
         for _ in 0..num_pages {
-            page_nums.push(self.alloc_page());
+            page_nums.push(self.alloc_page()?);
         }
         for (idx, &pno) in page_nums.iter().enumerate() {
             let next_pno = page_nums.get(idx + 1).copied().unwrap_or(0);
@@ -2287,7 +2301,7 @@ impl SqlitePageAllocator {
             page[0..4].copy_from_slice(&next_pno.to_be_bytes());
             page[4..4 + (end - start)].copy_from_slice(&overflow_bytes[start..end]);
         }
-        page_nums[0]
+        Ok(page_nums[0])
     }
 
     fn write_btree_page(
@@ -2328,11 +2342,15 @@ impl SqlitePageAllocator {
         }
     }
 
-    fn encode_table_leaf_cell(&mut self, rowid: i64, payload: &[u8]) -> Vec<u8> {
+    fn encode_table_leaf_cell(
+        &mut self,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, SqliteStorageError> {
         let p = payload.len();
         let local_len = table_leaf_local_payload_len(p, SQLITE_PAGE_SIZE);
         let first_ovf = if local_len < p {
-            Some(self.alloc_overflow_chain(&payload[local_len..]))
+            Some(self.alloc_overflow_chain(&payload[local_len..])?)
         } else {
             None
         };
@@ -2343,14 +2361,14 @@ impl SqlitePageAllocator {
         if let Some(ovf) = first_ovf {
             cell.extend_from_slice(&ovf.to_be_bytes());
         }
-        cell
+        Ok(cell)
     }
 
-    fn encode_index_cell_body(&mut self, payload: &[u8]) -> Vec<u8> {
+    fn encode_index_cell_body(&mut self, payload: &[u8]) -> Result<Vec<u8>, SqliteStorageError> {
         let p = payload.len();
         let local_len = index_local_payload_len(p, SQLITE_PAGE_SIZE);
         let first_ovf = if local_len < p {
-            Some(self.alloc_overflow_chain(&payload[local_len..]))
+            Some(self.alloc_overflow_chain(&payload[local_len..])?)
         } else {
             None
         };
@@ -2360,15 +2378,15 @@ impl SqlitePageAllocator {
         if let Some(ovf) = first_ovf {
             body.extend_from_slice(&ovf.to_be_bytes());
         }
-        body
+        Ok(body)
     }
 
     /// Builds a table B-tree (`0x0D` leaves + `0x05` interiors) for `(rowid, payload)` sorted ascending by `rowid`.
-    fn build_table_btree(&mut self, rows: &[(i64, Vec<u8>)]) -> u32 {
+    fn build_table_btree(&mut self, rows: &[(i64, Vec<u8>)]) -> Result<u32, SqliteStorageError> {
         if rows.is_empty() {
-            let root = self.alloc_page();
+            let root = self.alloc_page()?;
             self.write_btree_page(root, PAGE_TYPE_TABLE_LEAF, &[], None);
-            return root;
+            return Ok(root);
         }
 
         let leaf_avail = SQLITE_PAGE_SIZE - 8;
@@ -2378,10 +2396,10 @@ impl SqlitePageAllocator {
         let mut cur_max_rowid = 0i64;
 
         for (rowid, payload) in rows {
-            let cell = self.encode_table_leaf_cell(*rowid, payload);
+            let cell = self.encode_table_leaf_cell(*rowid, payload)?;
             let need = 2 + cell.len();
             if !cur_cells.is_empty() && cur_used + need > leaf_avail {
-                let pno = self.alloc_page();
+                let pno = self.alloc_page()?;
                 self.write_btree_page(pno, PAGE_TYPE_TABLE_LEAF, &cur_cells, None);
                 level.push((pno, cur_max_rowid));
                 cur_cells.clear();
@@ -2392,7 +2410,7 @@ impl SqlitePageAllocator {
             cur_cells.push(cell);
         }
         if !cur_cells.is_empty() {
-            let pno = self.alloc_page();
+            let pno = self.alloc_page()?;
             self.write_btree_page(pno, PAGE_TYPE_TABLE_LEAF, &cur_cells, None);
             level.push((pno, cur_max_rowid));
         }
@@ -2444,35 +2462,35 @@ impl SqlitePageAllocator {
                     encode_varint(child_max_rowid as u64, &mut c);
                     cells.push(c);
                 }
-                let pno = self.alloc_page();
+                let pno = self.alloc_page()?;
                 self.write_btree_page(pno, PAGE_TYPE_TABLE_INTERIOR, &cells, Some(right_most));
                 next_level.push((pno, max_rowid));
             }
             level = next_level;
         }
 
-        level[0].0
+        Ok(level[0].0)
     }
 
     /// Builds an index B-tree (`0x0A` leaves + `0x02` interiors) for sorted index record payloads.
-    fn build_index_btree(&mut self, payloads: &[Vec<u8>]) -> u32 {
+    fn build_index_btree(&mut self, payloads: &[Vec<u8>]) -> Result<u32, SqliteStorageError> {
         if payloads.is_empty() {
-            let root = self.alloc_page();
+            let root = self.alloc_page()?;
             self.write_btree_page(root, PAGE_TYPE_INDEX_LEAF, &[], None);
-            return root;
+            return Ok(root);
         }
 
-        let bodies: Vec<Vec<u8>> = payloads
-            .iter()
-            .map(|p| self.encode_index_cell_body(p))
-            .collect();
+        let mut bodies = Vec::with_capacity(payloads.len());
+        for p in payloads {
+            bodies.push(self.encode_index_cell_body(p)?);
+        }
 
         let leaf_avail = SQLITE_PAGE_SIZE - 8;
         let single_leaf_bytes: usize = bodies.iter().map(|b| 2 + b.len()).sum();
         if single_leaf_bytes <= leaf_avail {
-            let root = self.alloc_page();
+            let root = self.alloc_page()?;
             self.write_btree_page(root, PAGE_TYPE_INDEX_LEAF, &bodies, None);
-            return root;
+            return Ok(root);
         }
 
         // Split into multiple 0x0A leaf pages with promoted separators between adjacent leaves.
@@ -2492,7 +2510,7 @@ impl SqlitePageAllocator {
                 i += 1;
             }
             if i == bodies.len() {
-                let pno = self.alloc_page();
+                let pno = self.alloc_page()?;
                 self.write_btree_page(pno, PAGE_TYPE_INDEX_LEAF, &leaf_cells, None);
                 child_pages.push(pno);
                 break;
@@ -2502,7 +2520,7 @@ impl SqlitePageAllocator {
                 leaf_cells.pop().expect("leaf holds >= 2 index cells");
                 i -= 1;
             }
-            let pno = self.alloc_page();
+            let pno = self.alloc_page()?;
             self.write_btree_page(pno, PAGE_TYPE_INDEX_LEAF, &leaf_cells, None);
             child_pages.push(pno);
             separators.push(bodies[i].clone());
@@ -2523,9 +2541,9 @@ impl SqlitePageAllocator {
                     cells.push(c);
                 }
                 let right_most = *child_pages.last().expect("non-empty child_pages");
-                let root = self.alloc_page();
+                let root = self.alloc_page()?;
                 self.write_btree_page(root, PAGE_TYPE_INDEX_INTERIOR, &cells, Some(right_most));
-                return root;
+                return Ok(root);
             }
 
             let mut next_children: Vec<u32> = Vec::new();
@@ -2548,7 +2566,7 @@ impl SqlitePageAllocator {
                 }
                 if s_idx == separators.len() {
                     let right_most = child_pages[s_idx];
-                    let pno = self.alloc_page();
+                    let pno = self.alloc_page()?;
                     self.write_btree_page(
                         pno,
                         PAGE_TYPE_INDEX_INTERIOR,
@@ -2564,7 +2582,7 @@ impl SqlitePageAllocator {
                     s_idx -= 1;
                 }
                 let right_most = child_pages[s_idx];
-                let pno = self.alloc_page();
+                let pno = self.alloc_page()?;
                 self.write_btree_page(pno, PAGE_TYPE_INDEX_INTERIOR, &int_cells, Some(right_most));
                 next_children.push(pno);
                 next_seps.push(separators[s_idx].clone());
@@ -2582,6 +2600,29 @@ fn write_sqlite_players_db_into(
     sorted_rows: &[&PlayerDbRow],
     out: &mut Vec<u8>,
 ) -> Result<(), SqliteStorageError> {
+    write_sqlite_players_db_into_with_limit(
+        db_version,
+        change_counter,
+        sorted_rows,
+        out,
+        MAX_SQLITE_FILE_BYTES,
+    )
+}
+
+fn write_sqlite_players_db_into_with_limit(
+    db_version: (i32, i32),
+    change_counter: u32,
+    sorted_rows: &[&PlayerDbRow],
+    out: &mut Vec<u8>,
+    max_file_bytes: usize,
+) -> Result<(), SqliteStorageError> {
+    if max_file_bytes < SQLITE_PAGE_SIZE {
+        return Err(SqliteStorageError::FileTooLarge {
+            len: SQLITE_PAGE_SIZE,
+            max: max_file_bytes,
+        });
+    }
+    let mut raw_total = SQLITE_PAGE_SIZE;
     for row in sorted_rows {
         if row.id <= 0 {
             return Err(SqliteStorageError::Db(PlayersDbError::InvalidPlayerId {
@@ -2601,16 +2642,26 @@ fn write_sqlite_players_db_into(
                 max: MAX_CHARACTER_BLOB_BYTES,
             }));
         }
+        raw_total = raw_total
+            .saturating_add(row.uid.len())
+            .saturating_add(row.data.as_ref().map_or(0, Vec::len));
+        if raw_total > max_file_bytes {
+            return Err(SqliteStorageError::FileTooLarge {
+                len: raw_total,
+                max: max_file_bytes,
+            });
+        }
     }
 
-    let mut alloc = SqlitePageAllocator::new();
+    let max_pages = max_file_bytes / SQLITE_PAGE_SIZE;
+    let mut alloc = SqlitePageAllocator::new(max_pages);
 
     // 1. DB_Versions table B-tree.
     let ver_record = encode_record(&[
         SqliteValue::Null, // INTEGER PRIMARY KEY alias stored in cell rowid
         SqliteValue::Integer(i64::from(db_version.1)),
     ]);
-    let db_versions_root = alloc.build_table_btree(&[(i64::from(db_version.0), ver_record)]);
+    let db_versions_root = alloc.build_table_btree(&[(i64::from(db_version.0), ver_record)])?;
 
     // 2. Players table B-tree (rows already sorted ascending by Id).
     let mut player_records = Vec::with_capacity(sorted_rows.len());
@@ -2627,7 +2678,7 @@ fn write_sqlite_players_db_into(
         ]);
         player_records.push((row.id, rec));
     }
-    let players_root = alloc.build_table_btree(&player_records);
+    let players_root = alloc.build_table_btree(&player_records)?;
 
     // 3. sqlite_autoindex_Players_1 index B-tree for `UID CHAR(64) UNIQUE NOT NULL`.
     let mut uid_sorted: Vec<&PlayerDbRow> = sorted_rows.to_vec();
@@ -2641,7 +2692,7 @@ fn write_sqlite_players_db_into(
             ])
         })
         .collect();
-    let uid_index_root = alloc.build_index_btree(&index_records);
+    let uid_index_root = alloc.build_index_btree(&index_records)?;
 
     // 4. Populate sqlite_master on Page 1 with exact vanilla DDL from `players_db::sql`.
     let db_versions_ddl = canonical_master_ddl(sql::CREATE_DB_VERSIONS_TABLE);
@@ -2678,14 +2729,28 @@ fn write_sqlite_players_db_into(
             ]),
         ),
     ];
-    let master_cells: Vec<Vec<u8>> = master_payloads
-        .iter()
-        .map(|(rowid, payload)| alloc.encode_table_leaf_cell(*rowid, payload))
-        .collect();
+    let mut master_cells = Vec::with_capacity(master_payloads.len());
+    for (rowid, payload) in &master_payloads {
+        master_cells.push(alloc.encode_table_leaf_cell(*rowid, payload)?);
+    }
     alloc.write_btree_page(1, PAGE_TYPE_TABLE_LEAF, &master_cells, None);
 
     // 5. Write 100-byte SQLite 3 database header at offset 0 of Page 1.
     let total_pages = alloc.pages.len() as u32;
+    let total_bytes = alloc
+        .pages
+        .len()
+        .checked_mul(SQLITE_PAGE_SIZE)
+        .ok_or(SqliteStorageError::FileTooLarge {
+            len: usize::MAX,
+            max: max_file_bytes,
+        })?;
+    if total_bytes > max_file_bytes {
+        return Err(SqliteStorageError::FileTooLarge {
+            len: total_bytes,
+            max: max_file_bytes,
+        });
+    }
     let hdr = &mut alloc.pages[0][0..SQLITE_DB_HEADER_LEN];
     hdr[0..16].copy_from_slice(SQLITE_HEADER_MAGIC);
     hdr[16..18].copy_from_slice(&(SQLITE_PAGE_SIZE as u16).to_be_bytes());
@@ -2713,7 +2778,7 @@ fn write_sqlite_players_db_into(
 
     // 6. Flatten pages into output buffer.
     out.clear();
-    out.reserve(alloc.pages.len() * SQLITE_PAGE_SIZE);
+    out.reserve(total_bytes);
     for page in &alloc.pages {
         out.extend_from_slice(page);
     }
@@ -2894,6 +2959,48 @@ mod tests {
             Err(PlayersDbError::InvalidPlayerId { id: i64::MAX })
         );
         assert_eq!(decoded.row(i64::MAX).unwrap().uid, "final_max_player");
+    }
+
+    #[test]
+    fn sqlite_writer_enforces_file_size_ceiling_before_overwriting_output() {
+        let rows = [
+            PlayerDbRow {
+                id: 1,
+                alive: true,
+                uid: "uid_page_overhead_1".to_string(),
+                data: Some(vec![0xAA; 3000]),
+            },
+            PlayerDbRow {
+                id: 2,
+                alive: true,
+                uid: "uid_page_overhead_2".to_string(),
+                data: Some(vec![0xBB; 3000]),
+            },
+            PlayerDbRow {
+                id: 3,
+                alive: true,
+                uid: "uid_page_overhead_3".to_string(),
+                data: Some(vec![0xCC; 3000]),
+            },
+        ];
+        let refs: Vec<&PlayerDbRow> = rows.iter().collect();
+
+        // Raw data is ~9 KiB, well under a 16 KiB limit, yet page/index/header overhead pushes
+        // total pages beyond 4 pages (16 KiB) -> allocator must fail closed without clearing `out`.
+        let sentinel = b"KEEP_EXISTING_OUTPUT_BUFFER".to_vec();
+        let mut out = sentinel.clone();
+        let err = write_sqlite_players_db_into_with_limit(
+            (DB_VERSION_ID, DB_VERSION_STRUCTURE),
+            1,
+            &refs,
+            &mut out,
+            4 * SQLITE_PAGE_SIZE,
+        )
+        .expect_err("page overhead exceeding max_file_bytes must fail");
+        assert!(
+            matches!(err, SqliteStorageError::FileTooLarge { max, .. } if max == 4 * SQLITE_PAGE_SIZE)
+        );
+        assert_eq!(out, sentinel, "output buffer must remain intact on error");
     }
 }
 

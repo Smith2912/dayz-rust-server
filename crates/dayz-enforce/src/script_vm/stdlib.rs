@@ -198,8 +198,7 @@ pub(crate) fn eval_method_builtin(
                     matched = interner.get(id).eq_ignore_ascii_case(&target_name);
                 } else if let Val::Builtin(BuiltinRef::DynItem(idx)) = receiver {
                     matched = vm
-                        .dyn_strs
-                        .get(idx as usize)
+                        .get_dyn_str(idx)
                         .is_some_and(|s| s.eq_ignore_ascii_case(&target_name));
                 }
             }
@@ -210,6 +209,13 @@ pub(crate) fn eval_method_builtin(
 
     // Dispatch by receiver kind
     match receiver {
+        Val::Int(_) | Val::Float(_) | Val::Bool(_) => match method {
+            "ToString" => {
+                let s = vm.val_to_string(receiver, interner, program);
+                Ok(Some(vm.push_dyn_str(s)))
+            }
+            _ => Ok(None),
+        },
         Val::Builtin(BuiltinRef::Math) => Ok(eval_math_method(method, args, ctx)),
         Val::Builtin(BuiltinRef::ClassNs) => match method {
             "CastTo" => Ok(Some(perform_cast_to(
@@ -342,10 +348,9 @@ pub(crate) fn eval_method_builtin(
         }
         Val::Builtin(BuiltinRef::DynItem(idx)) => {
             let item_name = vm
-                .dyn_strs
-                .get(idx as usize)
-                .cloned()
-                .unwrap_or_else(|| "item".to_string());
+                .get_dyn_str(idx)
+                .unwrap_or("item")
+                .to_string();
             eval_fast_item_method(vm, None, &item_name, method, args, program, interner, ctx)
         }
         Val::Obj(oid) => {
@@ -857,12 +862,22 @@ fn eval_map_method(
                     ),
                     _ => (String::new(), Vec::new()),
                 };
-            let items: Vec<Val> = keys.iter().map(|k| vm.map_key_to_val(k)).collect();
-            let arr_id = vm.alloc_obj(HeapObject::Array {
-                elem_type: key_type,
-                items,
-            })?;
-            Ok(Some(Val::Obj(arr_id)))
+            let root_mark = vm.root_mark();
+            let res = (|| -> Result<Option<Val>, VmExecError> {
+                let mut items = Vec::with_capacity(keys.len());
+                for k in &keys {
+                    let kv = vm.map_key_to_val(k);
+                    vm.pin_val(kv);
+                    items.push(kv);
+                }
+                let arr_id = vm.alloc_obj(HeapObject::Array {
+                    elem_type: key_type,
+                    items,
+                })?;
+                Ok(Some(Val::Obj(arr_id)))
+            })();
+            vm.truncate_roots(root_mark);
+            res
         }
         "GetValueArray" => {
             let (val_type, items): (String, Vec<Val>) =
@@ -1112,33 +1127,40 @@ fn eval_string_method(
                 s.split(&delim).map(str::to_string).collect()
             };
             let mut vals = Vec::with_capacity(parts.len().min(MAX_CONTAINER_LEN));
-            for p in parts.into_iter().take(MAX_CONTAINER_LEN) {
-                vals.push(vm.push_dyn_str(p));
-            }
-            // Support 2-arg Enforce idiom `str.Split(",", outArr)` AND 1-arg `str.Split(",")`
-            if let Some(&arg1) = args.get(1) {
-                if let Val::Obj(arr_id) = arg1
-                    && let Some(Some(HeapObject::Array { items, .. })) =
-                        vm.heap.get_mut(arr_id.0 as usize)
-                {
-                    *items = vals;
-                    return Ok(Some(Val::Obj(arr_id)));
+            let root_mark = vm.root_mark();
+            let res = (|| -> Result<Option<Val>, VmExecError> {
+                for p in parts.into_iter().take(MAX_CONTAINER_LEN) {
+                    let dv = vm.push_dyn_str(p);
+                    vm.pin_val(dv);
+                    vals.push(dv);
                 }
-                let arr_id = vm.alloc_obj(HeapObject::Array {
-                    elem_type: "string".to_string(),
-                    items: vals,
-                })?;
-                if let Some(Some(lv)) = arg_lvalues.get(1) {
-                    vm.write_lvalue(lv, Val::Obj(arr_id), locals, interner);
+                // Support 2-arg Enforce idiom `str.Split(",", outArr)` AND 1-arg `str.Split(",")`
+                if let Some(&arg1) = args.get(1) {
+                    if let Val::Obj(arr_id) = arg1
+                        && let Some(Some(HeapObject::Array { items, .. })) =
+                            vm.heap.get_mut(arr_id.0 as usize)
+                    {
+                        *items = vals;
+                        return Ok(Some(Val::Obj(arr_id)));
+                    }
+                    let arr_id = vm.alloc_obj(HeapObject::Array {
+                        elem_type: "string".to_string(),
+                        items: vals,
+                    })?;
+                    if let Some(Some(lv)) = arg_lvalues.get(1) {
+                        vm.write_lvalue(lv, Val::Obj(arr_id), locals, interner);
+                    }
+                    Ok(Some(Val::Obj(arr_id)))
+                } else {
+                    let arr_id = vm.alloc_obj(HeapObject::Array {
+                        elem_type: "string".to_string(),
+                        items: vals,
+                    })?;
+                    Ok(Some(Val::Obj(arr_id)))
                 }
-                Ok(Some(Val::Obj(arr_id)))
-            } else {
-                let arr_id = vm.alloc_obj(HeapObject::Array {
-                    elem_type: "string".to_string(),
-                    items: vals,
-                })?;
-                Ok(Some(Val::Obj(arr_id)))
-            }
+            })();
+            vm.truncate_roots(root_mark);
+            res
         }
         "Replace" => {
             let from = args
@@ -2049,8 +2071,7 @@ fn create_item_for_owner(
                         ctx.starting_inventory.push(classname.clone());
                     }
                 }
-                let idx = vm.dyn_strs.len() as u32;
-                vm.dyn_strs.push(classname);
+                let idx = vm.alloc_dyn_str_idx(classname);
                 return Ok(Some(Val::Builtin(BuiltinRef::DynItem(idx))));
             }
         }
@@ -2145,8 +2166,7 @@ fn find_attachment_for_owner(
     match args.first().copied() {
         Some(Val::StaticStr(id)) => Ok(Some(Val::Builtin(BuiltinRef::StaticItem(id)))),
         _ => {
-            let idx = vm.dyn_strs.len() as u32;
-            vm.dyn_strs.push(slot_name);
+            let idx = vm.alloc_dyn_str_idx(slot_name);
             Ok(Some(Val::Builtin(BuiltinRef::DynItem(idx))))
         }
     }
