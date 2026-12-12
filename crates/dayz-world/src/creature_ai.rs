@@ -523,8 +523,16 @@ impl CreatureAiWorld {
         self.navmesh.as_ref()
     }
 
+    /// Publish both sets together so each cached path is invalidated once.
+    pub fn set_door_positions(&mut self, open: Vec<[f32; 3]>, closed: Vec<[f32; 3]>) {
+        self.open_doors = open;
+        self.closed_doors = closed;
+        self.invalidate_door_paths();
+    }
+
     pub fn set_closed_doors(&mut self, doors: Vec<[f32; 3]>) {
         self.closed_doors = doors;
+        self.invalidate_door_paths();
     }
 
     pub fn closed_doors(&self) -> &[[f32; 3]] {
@@ -533,6 +541,15 @@ impl CreatureAiWorld {
 
     pub fn set_open_doors(&mut self, doors: Vec<[f32; 3]>) {
         self.open_doors = doors;
+        self.invalidate_door_paths();
+    }
+
+    fn invalidate_door_paths(&mut self) {
+        for agent in &mut self.agents {
+            agent.path_replan_timer_secs = 0.;
+            agent.path_waypoints.clear();
+            agent.path_cursor = 0;
+        }
     }
 
     pub fn open_doors(&self) -> &[[f32; 3]] {
@@ -1169,6 +1186,10 @@ fn resolve_ai_step(
     closed_doors: &[[f32; 3]],
     open_doors: &[[f32; 3]],
 ) -> Option<([f32; 3], bool)> {
+    let checked = |p, hit| {
+        (!static_colliders.is_some_and(|sc| sc.blocks_movement(old_pos, p, 1.65)))
+            .then_some((p, hit))
+    };
     if let Some(nm) = navmesh {
         if let Some(mv) = nm.move_along_surface_with_doors(
             old_pos,
@@ -1189,7 +1210,7 @@ fn resolve_ai_step(
             {
                 return None;
             }
-            return Some(([mv.position[0], y, mv.position[2]], mv.hit_wall));
+            return checked([mv.position[0], y, mv.position[2]], mv.hit_wall);
         }
         // If spawned/pushed slightly off navmesh, steer gently back onto nearest walkable polygon
         // rather than falling through onto raw terrain inside buildings/obstacles.
@@ -1207,7 +1228,7 @@ fn resolve_ai_step(
                 (old_pos[0] + dx * s, old_pos[2] + dz * s)
             };
             let ry = resolve_nav_surface_y(rx, rz, near_pos[1], poly_area, terrain);
-            return Some(([rx, ry, rz], true));
+            return checked([rx, ry, rz], true);
         }
         return None;
     }
@@ -1232,7 +1253,7 @@ fn resolve_ai_step(
     }) {
         return None;
     }
-    Some(([next_x, next_y, next_z], false))
+    checked([next_x, next_y, next_z], false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1261,6 +1282,12 @@ fn step_single_agent(
     let post_cooldown_dt = (dt_secs - prev_attack_cooldown).max(0.0);
     agent.stagger_timer_secs = (agent.stagger_timer_secs - dt_secs).max(0.0);
     agent.detour_timer_secs = (agent.detour_timer_secs - dt_secs).max(0.0);
+    let mesh_visible = |a: [f32; 3], b: [f32; 3]| {
+        !static_colliders.is_some_and(|sc| sc.mesh_occludes(
+            [a[0], a[1] + 1.2, a[2]],
+            [b[0], b[1] + 1.2, b[2]],
+        ))
+    };
     agent.path_replan_timer_secs = (agent.path_replan_timer_secs - dt_secs).max(0.0);
     agent.turn_cmd_cooldown_secs = (agent.turn_cmd_cooldown_secs - dt_secs).max(0.0);
     let prev_brain = agent.brain;
@@ -1298,6 +1325,7 @@ fn step_single_agent(
                 let in_front = dist < 0.35 || (dx * fx + dz * fz) >= dist * 0.42;
                 let in_reach = in_front && dist <= reach && dy_abs <= 1.8;
                 let melee_los_clear = in_reach
+                    && mesh_visible(agent.position, target_p.position)
                     && match navmesh {
                         Some(nm) => nm.is_walkable_segment_clear(
                             agent.position,
@@ -1346,7 +1374,7 @@ fn step_single_agent(
             });
         let los_clear = remembered
             || audible
-            || close_nav_los
+            || (close_nav_los && mesh_visible(agent.position, p.position))
             || !static_colliders.is_some_and(|sc| {
                 sc.segment_intersects_static(
                     [agent.position[0], agent.position[1] + 1.4, agent.position[2]],
@@ -1381,6 +1409,7 @@ fn step_single_agent(
             let target_yaw = dx.atan2(dz);
             let in_melee_range = dist_sq <= atk_range * atk_range && dy_abs <= 1.8;
             let melee_los_clear = in_melee_range
+                && mesh_visible(agent.position, target_pos)
                 && match navmesh {
                     Some(nm) => nm.is_walkable_segment_clear(
                         agent.position,

@@ -12,6 +12,27 @@ pub enum FoodStageType {
     Rotten = 6,
 }
 
+impl FoodStageType {
+    // Only tagged DynamicLoot flags carry a stage. Old CE flags remain valid.
+    pub fn ground_flags(self) -> u32 {
+        0x4653_0100 | self as u32
+    }
+    pub fn from_ground_flags(flags: u32) -> Option<Self> {
+        if flags & !255 != 0x4653_0100 {
+            return None;
+        }
+        Some(match flags as u8 {
+            1 => Self::Raw,
+            2 => Self::Baked,
+            3 => Self::Boiled,
+            4 => Self::Dried,
+            5 => Self::Burned,
+            6 => Self::Rotten,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum CookingMethodType {
@@ -38,6 +59,8 @@ pub enum FireplaceFireState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CookingSlotState {
     pub item_oid: u64,
+    #[serde(default)]
+    pub in_cookware: bool,
     pub classname: String,
     pub stage: FoodStageType,
     pub method: CookingMethodType,
@@ -93,24 +116,21 @@ impl FireplaceState {
 
     pub fn add_consumable(&mut self, classname: &str, count: u16) -> bool {
         let low = classname.trim().to_ascii_lowercase();
-        let n = f32::from(count.max(1));
-        if low.contains("firewood") {
-            self.fuel_energy = (self.fuel_energy + 100.0 * n).min(1200.0);
-            true
-        } else if low.contains("woodenstick") || low.contains("stick") {
-            self.fuel_energy = (self.fuel_energy + 30.0 * n).min(1200.0);
-            true
-        } else if low.contains("rag")
-            || low.contains("bandage")
-            || low.contains("bark")
-            || low.contains("paper")
-            || low.contains("book")
-        {
-            self.kindling_energy = (self.kindling_energy + 10.0 * n).min(200.0);
-            true
-        } else {
-            false
+        let (pool, per_unit, capacity) = match low.as_str() {
+            "firewood" => (&mut self.fuel_energy, 100., 1200.),
+            "woodenstick" => (&mut self.fuel_energy, 30., 1200.),
+            "rag" | "bandagedressing" | "paper" | "giftwrappaper" | "itembook" | "bark_oak"
+            | "bark_birch" | "bark_palm" | "oakbark" | "birchbark" | "palmbark" => {
+                (&mut self.kindling_energy, 10., 200.)
+            }
+            _ => return false,
+        };
+        let amount = f32::from(count) * per_unit;
+        if count == 0 || *pool + amount > capacity {
+            return false;
         }
+        *pool += amount;
+        true
     }
 
     pub fn total_energy(&self) -> f32 {
@@ -164,12 +184,19 @@ impl FireplaceState {
     }
 
     pub fn attach_food_on_stick(&mut self, item_oid: u64, classname: &str) {
-        if let Some(existing) = self.cooking_slots.iter_mut().find(|s| s.item_oid == item_oid) {
-            existing.classname = classname.to_owned();
+        if let Some(existing) = self
+            .cooking_slots
+            .iter_mut()
+            .find(|s| s.item_oid == item_oid)
+        {
+            if existing.classname != classname {
+                existing.classname = classname.to_owned();
+            }
             return;
         }
         self.cooking_slots.push(CookingSlotState {
             item_oid,
+            in_cookware: false,
             classname: classname.to_owned(),
             stage: FoodStageType::Raw,
             method: CookingMethodType::Baking,
@@ -194,6 +221,35 @@ impl FireplaceState {
             return outcome;
         }
 
+        if !(0.0..=1200.).contains(&self.fuel_energy)
+            || !(0.0..=200.).contains(&self.kindling_energy)
+        {
+            self.fuel_energy = 0.;
+            self.kindling_energy = 0.;
+            self.extinguish(false);
+            outcome.state_changed = true;
+            return outcome;
+        }
+        // Bound heat integration steps and never apply more cooking time than
+        // available fuel. Large idle intervals can cool down in one step.
+        if dt_s > 1. && self.is_burning {
+            let mut left = dt_s;
+            while left > 0. && self.is_burning {
+                let step = left.min(1.);
+                let tick = self.tick(step, rain_intensity_01, ambient_temp_c);
+                outcome.state_changed |= tick.state_changed;
+                outcome.extinguished_by_rain |= tick.extinguished_by_rain;
+                outcome.burned_out |= tick.burned_out;
+                outcome.finished_cooking_items += tick.finished_cooking_items;
+                left -= step;
+            }
+            if left > 0. {
+                outcome.state_changed |= self
+                    .tick(left, rain_intensity_01, ambient_temp_c)
+                    .state_changed;
+            }
+            return outcome;
+        }
         let prev_burning = self.is_burning;
         let prev_state = self.fire_state;
         let prev_ashes = self.has_ashes;
@@ -213,12 +269,10 @@ impl FireplaceState {
         }
 
         if self.is_burning {
-            let burn_rate = 1.0 * dt_s;
-            if self.kindling_energy > 0.0 {
-                self.kindling_energy = (self.kindling_energy - burn_rate).max(0.0);
-            } else {
-                self.fuel_energy = (self.fuel_energy - burn_rate).max(0.0);
-            }
+            let burn_time = self.total_energy().min(dt_s);
+            let kindling = burn_time.min(self.kindling_energy);
+            self.kindling_energy -= kindling;
+            self.fuel_energy = (self.fuel_energy - (burn_time - kindling)).max(0.);
             self.has_ashes = true;
             let total = self.total_energy();
             if total <= 0.0 {
@@ -240,25 +294,34 @@ impl FireplaceState {
                     FireplaceFireState::EndFire => 320.0,
                     _ => ambient_temp_c,
                 };
-                self.temperature_c += (target_temp - self.temperature_c) * (0.25 * dt_s).clamp(0.0, 1.0);
+                self.temperature_c +=
+                    (target_temp - self.temperature_c) * (0.25 * dt_s).clamp(0.0, 1.0);
             }
 
             // Advance cooking slots when fire is hot (>= 150 C).
             if self.temperature_c >= 150.0 {
                 for slot in &mut self.cooking_slots {
                     slot.temperature_c =
-                        (slot.temperature_c + 12.0 * dt_s).min(self.temperature_c.min(200.0));
+                        (slot.temperature_c + 12.0 * burn_time).min(self.temperature_c.min(200.0));
                     if slot.temperature_c >= 100.0 {
-                        slot.cooking_time_s += dt_s;
+                        if matches!(slot.stage, FoodStageType::Burned | FoodStageType::Rotten) {
+                            continue;
+                        }
+                        slot.cooking_time_s += burn_time;
                         let target_stage = match (slot.method, slot.cooking_time_s) {
                             (CookingMethodType::Boiling, t) if t >= 20.0 => FoodStageType::Boiled,
                             (CookingMethodType::Drying, t) if t >= 35.0 => FoodStageType::Dried,
-                            (_, t) if t >= 45.0 => FoodStageType::Burned,
-                            (_, t) if t >= 15.0 => FoodStageType::Baked,
+                            (CookingMethodType::Baking, t) if t >= 45.0 => FoodStageType::Burned,
+                            (CookingMethodType::Baking, t)
+                                if t >= 15.0 && slot.stage == FoodStageType::Raw =>
+                            {
+                                FoodStageType::Baked
+                            }
                             _ => slot.stage,
                         };
                         if target_stage != slot.stage {
                             slot.stage = target_stage;
+                            outcome.state_changed = true;
                             if target_stage != FoodStageType::Burned {
                                 outcome.finished_cooking_items += 1;
                             }
@@ -267,7 +330,11 @@ impl FireplaceState {
                 }
             }
         } else {
-            self.temperature_c += (ambient_temp_c - self.temperature_c) * (0.08 * dt_s).clamp(0.0, 1.0);
+            for slot in &mut self.cooking_slots {
+                slot.temperature_c += (ambient_temp_c - slot.temperature_c) * (0.08 * dt_s).min(1.);
+            }
+            self.temperature_c +=
+                (ambient_temp_c - self.temperature_c) * (0.08 * dt_s).clamp(0.0, 1.0);
             if self.temperature_c < ambient_temp_c + 1.0
                 && self.fire_state == FireplaceFireState::ExtinguishedFire
             {
@@ -324,5 +391,51 @@ mod tests {
         fp.extinguish(true);
         assert!(!fp.is_burning);
         assert_eq!(fp.fire_state, FireplaceFireState::ExtinguishedFire);
+    }
+
+    #[test]
+    fn ground_food_tag_roundtrips_and_ignores_unrelated_flags() {
+        for stage in [
+            FoodStageType::Raw,
+            FoodStageType::Baked,
+            FoodStageType::Dried,
+            FoodStageType::Boiled,
+            FoodStageType::Burned,
+            FoodStageType::Rotten,
+        ] {
+            assert_eq!(
+                FoodStageType::from_ground_flags(stage.ground_flags()),
+                Some(stage)
+            );
+        }
+        assert_eq!(FoodStageType::from_ground_flags(2), None);
+    }
+
+    #[test]
+    fn finite_fuel_and_cooking_methods_survive_long_ticks() {
+        let mut fp = FireplaceState::new(1, [0.; 3]);
+        assert!(!fp.add_consumable("Firewood", 0));
+        assert!(!fp.add_consumable("GlowStick", 1));
+        assert!(!fp.add_consumable("Firewood", 12));
+        fp.try_ignite(true, 0., 0.).unwrap();
+        for i in 1..=4 {
+            fp.attach_food_on_stick(i, "Apple");
+        }
+        fp.cooking_slots[1].method = CookingMethodType::Boiling;
+        fp.cooking_slots[2].method = CookingMethodType::Drying;
+        fp.cooking_slots[3].stage = FoodStageType::Rotten;
+        let out = fp.tick(25., 0., 10.);
+        assert_eq!(out.finished_cooking_items, 1);
+        assert_eq!(fp.cooking_slots[1].stage, FoodStageType::Raw);
+        assert_eq!(fp.cooking_slots[2].stage, FoodStageType::Raw);
+        assert_eq!(fp.total_energy(), 50.);
+        let out = fp.tick(100., 0., 10.);
+        assert!(out.burned_out);
+        assert_eq!(out.finished_cooking_items, 2);
+        assert_eq!(fp.cooking_slots[0].stage, FoodStageType::Burned);
+        assert_eq!(fp.cooking_slots[1].stage, FoodStageType::Boiled);
+        assert_eq!(fp.cooking_slots[2].stage, FoodStageType::Dried);
+        assert_eq!(fp.cooking_slots[3].stage, FoodStageType::Rotten);
+        assert_eq!(fp.radial_warmth_and_drying(0.), (0., 0.));
     }
 }

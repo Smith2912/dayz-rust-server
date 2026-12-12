@@ -124,6 +124,9 @@ impl<I, N, A, C> ServerInputRuntime<I, N, A, C> {
     pub fn active_auth_request_details(&self, session: SessionId) -> Option<PendingAuthRequest> {
         self.manager.active_auth_request_details(session)
     }
+    pub fn session_peer(&self, session: SessionId) -> Option<std::net::SocketAddr> {
+        self.manager.session_peer(session)
+    }
     pub fn is_session_admitted(&self, session: SessionId) -> bool {
         self.manager.is_session_admitted(session)
     }
@@ -291,7 +294,7 @@ impl<I: ReplySink, N, A: RetireCommittedAdmission, C> ServerInputRuntime<I, N, A
 impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServices>
     ServerInputRuntime<I, N, A, C>
 {
-    /// Process the owned one-peer waiting queue before the next receive.
+    /// Send at most one changed login queue position before the next receive.
     pub fn process_auth_queue(
         &mut self,
     ) -> Result<Option<RawSendOutcome>, QueueProcessError<I::Error>> {
@@ -645,13 +648,13 @@ mod tests {
         peer_keys_windows::PeerKeyProvider, receive_crypto_windows::HashMode,
         rsa_public_windows::RsaBindingProvider,
     };
-    use std::net::SocketAddrV4;
+    use std::net::SocketAddr;
     struct Io {
         reads: usize,
     }
     impl ReplySink for Io {
         type Error = ();
-        fn submit(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<RawSendOutcome, ()> {
+        fn submit(&mut self, _: SocketAddr, _: &[u8]) -> Result<RawSendOutcome, ()> {
             Ok(RawSendOutcome::WouldBlock)
         }
     }
@@ -677,7 +680,7 @@ mod tests {
         calls: usize,
     }
     impl MissAdmissionPolicy for Disabled {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             self.calls += 1;
             Ok(MissDecision::Disabled)
         }
@@ -738,7 +741,7 @@ mod tests {
     }
     struct PanicAdmission;
     impl MissAdmissionPolicy for PanicAdmission {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             panic!("fixture")
         }
         fn commit(
@@ -806,7 +809,7 @@ mod tests {
     }
     impl ReplySink for BurstIo {
         type Error = ();
-        fn submit(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<RawSendOutcome, ()> {
+        fn submit(&mut self, _: SocketAddr, _: &[u8]) -> Result<RawSendOutcome, ()> {
             Ok(RawSendOutcome::WouldBlock)
         }
     }

@@ -739,3 +739,23 @@ mod tests {
         );
     }
 }
+
+/// ODOL v56 and WRP32 use the same size-triggered LZO array encoding.
+pub(crate) fn read_array(input: &[u8], offset: &mut usize, expected: usize) -> Option<Vec<u8>> {
+    if expected > 8 << 20 {
+        return None;
+    }
+    let mut reader = Reader {
+        input,
+        pos: *offset,
+        limits: Limits::default(),
+        cancelled: &AtomicBool::new(false),
+        nodes: 0,
+        work: 0,
+        live: 0,
+        peak: 0,
+    };
+    let data = reader.encoded(expected).ok()?;
+    *offset = reader.pos;
+    Some(data)
+}

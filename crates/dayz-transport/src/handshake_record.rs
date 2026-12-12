@@ -29,21 +29,42 @@ pub struct PendingSelector(pub u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EstablishedAssociation(pub u16);
 
-/// Retains eight owned bytes; native lookup identity compares only the first6.
+/// Only the legacy IPv4 representation has two trailing padding bytes.
+/// IPv6 routing always uses the complete endpoint, including the scope ID.
 #[derive(Debug, Clone, Copy)]
-pub struct HandshakePeer(pub [u8; 8]);
+pub enum HandshakePeer {
+    V4([u8; 8]),
+    V6(std::net::SocketAddrV6),
+}
+
+impl From<std::net::SocketAddr> for HandshakePeer {
+    fn from(source: std::net::SocketAddr) -> Self {
+        match source {
+            std::net::SocketAddr::V4(addr) => {
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&addr.ip().octets());
+                bytes[4..6].copy_from_slice(&addr.port().to_le_bytes());
+                Self::V4(bytes)
+            }
+            std::net::SocketAddr::V6(addr) => Self::V6(addr),
+        }
+    }
+}
 
 impl HandshakePeer {
-    /// Fresh validated IPv4 source adapter; final2 bytes are Rust-owned zeros.
-    /// This uses R35's address4/host-port2 observations, not a native SocketAddr ABI.
-    pub fn from_ipv4(source: std::net::SocketAddrV4) -> Self {
-        let mut bytes = [0; 8];
-        bytes[..4].copy_from_slice(&source.ip().octets());
-        bytes[4..6].copy_from_slice(&source.port().to_le_bytes());
-        Self(bytes)
+    /// IPv4-only record metadata. Never use these bytes for routing.
+    pub fn auxiliary(self) -> [u8; 8] {
+        match self {
+            Self::V4(bytes) => bytes,
+            Self::V6(_) => [0; 8],
+        }
     }
 
     pub fn same_identity(self, other: Self) -> bool {
-        self.0[..6] == other.0[..6]
+        match (self, other) {
+            (Self::V4(a), Self::V4(b)) => a[..6] == b[..6],
+            (Self::V6(a), Self::V6(b)) => a == b,
+            _ => false,
+        }
     }
 }

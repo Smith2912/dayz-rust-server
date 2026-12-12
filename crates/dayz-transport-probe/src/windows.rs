@@ -1,9 +1,9 @@
-//! Fixed, finite scenario using the unchanged public N6 API.
+//! Fixed, finite scenario using the selected loopback family.
 
 use dayz_transport::{OBSERVED_RECEIVE_CAPACITY, ReceiveError, ReceiveOutcome, WindowsReceiver};
 use serde_json::{Value, json};
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     thread,
     time::{Duration, Instant},
 };
@@ -20,14 +20,14 @@ enum Expected<'a> {
     Oversize,
 }
 
-pub(super) fn scenario(started: Instant, cases: &mut Vec<Value>) -> Result<(), String> {
+pub(super) fn scenario(started: Instant, ip: IpAddr, cases: &mut Vec<Value>) -> Result<(), String> {
     let deadline = started + POLLING_BUDGET;
-    let receiver_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|error| format!("receiver loopback bind: {error}"))?;
-    let receiver_address = local_endpoint(&receiver_socket)?;
-    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|error| format!("sender loopback bind: {error}"))?;
-    let sender_address = local_endpoint(&sender)?;
+    let receiver_socket =
+        UdpSocket::bind((ip, 0)).map_err(|error| format!("receiver loopback bind: {error}"))?;
+    let receiver_address = local_endpoint(&receiver_socket, ip)?;
+    let sender =
+        UdpSocket::bind((ip, 0)).map_err(|error| format!("sender loopback bind: {error}"))?;
+    let sender_address = local_endpoint(&sender, ip)?;
     sender
         .set_nonblocking(true)
         .map_err(|error| format!("sender nonblocking setup: {error}"))?;
@@ -97,13 +97,11 @@ pub(super) fn scenario(started: Instant, cases: &mut Vec<Value>) -> Result<(), S
     Ok(())
 }
 
-fn local_endpoint(socket: &UdpSocket) -> Result<SocketAddrV4, String> {
+fn local_endpoint(socket: &UdpSocket, ip: IpAddr) -> Result<SocketAddr, String> {
     match socket.local_addr().map_err(|error| error.to_string())? {
-        SocketAddr::V4(address) if *address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0 => {
-            Ok(address)
-        }
+        address if address.ip() == ip && ip.is_loopback() && address.port() != 0 => Ok(address),
         address => Err(format!(
-            "unexpected local endpoint {address}; expected 127.0.0.1:ephemeral"
+            "unexpected local endpoint {address}; expected loopback {ip} with ephemeral port"
         )),
     }
 }
@@ -122,7 +120,7 @@ fn require_empty(
 fn wait_for_result(
     receiver: &mut WindowsReceiver,
     storage: &mut [u8],
-    sender: SocketAddrV4,
+    sender: SocketAddr,
     expected: Expected<'_>,
     deadline: Instant,
 ) -> Result<Value, String> {

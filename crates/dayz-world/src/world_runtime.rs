@@ -399,6 +399,20 @@ pub fn default_item_quantity_for_classname(classname: &str) -> Option<ItemQuanti
             ItemNetSyncLayout::BottleBase,
         ));
     }
+    // Individual gathered pieces start at one. Larger stacks come from
+    // combining, crafting, or an explicit CE quantity.
+    let stack_max = match low.as_str() {
+        "woodenstick" | "firewood" | "metalplate" | "stone" => 10.,
+        "woodenplank" | "bone" | "smallstone" => 20.,
+        "nail" => 99.,
+        "burlapstrip" => 10.,
+        "netting" => 4.,
+        "tomatoseeds" | "pepperseeds" | "pumpkinseeds" | "zucchiniseeds" => 20.,
+        _ => 0.,
+    };
+    if stack_max > 0. {
+        return Some(ItemQuantityState::with_layout(1., 0., stack_max, ItemNetSyncLayout::InventoryBase));
+    }
     if low == "bandagedressing" {
         return Some(ItemQuantityState::with_layout(
             4.0,
@@ -1586,8 +1600,11 @@ fn process_single_client(
     }
 
     for &left_id in &tick.left {
-        client.dirty_entities_seen.remove(&left_id);
-        if let Some(obj) = registry.get(left_id) {
+        // A deferred Create may have been cancelled by this refresh. Only
+        // delete objects whose Create actually left the deferred queue.
+        if client.dirty_entities_seen.remove(&left_id).is_some()
+            && let Some(obj) = registry.get(left_id)
+        {
             let pkt = ReplicationMessage::DeleteObject(DeleteObjectMsg { id: obj.object_id })
                 .encode_framed()?;
             reliable_packets.push(pkt);
@@ -2021,6 +2038,29 @@ mod tests {
             step2[0].unreliable_packets.is_empty(),
             "DayZCreature must not emit UpdatePositionVehicle(37)"
         );
+    }
+
+    #[test]
+    fn leaving_before_deferred_create_does_not_send_a_phantom_delete() {
+        let mut rt = setup_runtime();
+        let mut items = Vec::new();
+        for _ in 0..12 {
+            items.push(rt.spawn_world_object(NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "Apple".into(),
+                position: [1001.0, 10.0, 1000.0],
+                ..Default::default()
+            }, 0).unwrap());
+        }
+        rt.tick_replication(0.0, true).unwrap();
+        let pending = *items.iter().find(|&&id| !rt.client_bubble(1).unwrap().is_entity_created(id)).unwrap();
+        let oid = rt.registry().get(pending).unwrap().object_id;
+        rt.update_entity_transform(pending, [2000.0, 10.0, 1000.0], None, 1).unwrap();
+        let tick = rt.tick_replication(0.1, true).unwrap();
+        assert!(tick[0].left.contains(&pending));
+        assert!(!tick[0].reliable_packets.iter().any(|pkt| {
+            matches!(decode_framed(pkt), Ok(ReplicationMessage::DeleteObject(m)) if m.id == oid)
+        }));
     }
 
     #[test]

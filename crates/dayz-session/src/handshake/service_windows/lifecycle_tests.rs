@@ -8,8 +8,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-fn source(port: u16) -> SocketAddrV4 {
-    SocketAddrV4::new([10, 2, 3, 4].into(), port)
+fn source(port: u16) -> SocketAddr {
+    SocketAddr::new([10, 2, 3, 4].into(), port)
 }
 fn context() -> ServiceContext {
     ServiceContext {
@@ -49,7 +49,7 @@ impl ServiceOwner for Fixture {
     type Error = &'static str;
     fn consume(
         &self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         _: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -150,7 +150,7 @@ fn lease_survives_removal_duplicate_and_full_return_original_arcs() {
     assert!(
         services
             .owners()
-            .lookup_replace(ServiceKey::from_ipv4(source(1)), &mut lease)
+            .lookup_replace(ServiceKey::from(source(1)), &mut lease)
     );
     assert!(services.unregister_endpoint(&original));
     drop(original);

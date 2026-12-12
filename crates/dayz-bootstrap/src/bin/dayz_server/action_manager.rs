@@ -197,7 +197,7 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 37, ascii_id: 37, name: "ActionTurnOffWeaponFlashlight", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 38, ascii_id: 38, name: "ActionNextCombinationLockDial", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 39, ascii_id: 39, name: "ActionCombinationLockUnlock", category: ActionCategory::ComboLockDial, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 40, ascii_id: 40, name: "ActionAttachToConstruction", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 40, ascii_id: 40, name: "ActionAttachToConstruction", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 41, ascii_id: 41, name: "ActionClapBearTrapWithThisItem", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 42, ascii_id: 42, name: "ActionDisarmMine", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 43, ascii_id: 43, name: "ActionPlaceFireplaceIntoBarrel", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
@@ -627,7 +627,8 @@ pub(super) enum DecodedUdt {
         finisher_type: i32,
         raw_len: usize,
     },
-    ItemManipulation { raw: Vec<u8> },
+    ItemManipulation { kind: i32, item_oid: u64 },
+    LegacyStack { src_oid: u64, dst_oid: u64, raw: Vec<u8> },
     WeaponAction {
         action_id: i32,
         ack_id: i32,
@@ -905,7 +906,11 @@ pub(super) fn parse_action_end_request_command_id(entry: &[u8]) -> Option<i32> {
     if rd.read_int().ok()? != INPUT_UDT_STANDARD_ACTION_END_REQUEST {
         return None;
     }
-    Some(rd.read_int().unwrap_or(CMD_ACTIONINT_END))
+    if rd.is_empty() {
+        return Some(CMD_ACTIONINT_END);
+    }
+    let command = rd.read_int().ok()?;
+    rd.is_empty().then_some(command)
 }
 
 /// Parse retail `INPUT_UDT_MELEE_TARGET(5)` (`DayZPlayerImplementMeleeCombat.c:237-243`):
@@ -918,8 +923,11 @@ pub(super) fn parse_melee_target_params(entry: &[u8]) -> Option<MeleeTargetPaylo
     let target_oid = rd.read_network_id().ok()?;
     let before_vec = rd.clone();
     if let Ok(hit_pos) = rd.read_vec3() {
-        let hit_zone_idx = rd.read_int().unwrap_or(-1);
-        let finisher_type = rd.read_int().unwrap_or(-1);
+        let hit_zone_idx = rd.read_int().ok()?;
+        let finisher_type = rd.read_int().ok()?;
+        if !rd.is_empty() || !hit_pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         return Some(MeleeTargetPayload {
             target_oid,
             hit_pos,
@@ -929,7 +937,10 @@ pub(super) fn parse_melee_target_params(entry: &[u8]) -> Option<MeleeTargetPaylo
     }
     // Legacy synthetic test layout `(5, target_oid, component_idx)` without vec3.
     let mut rd_legacy = before_vec;
-    let hit_zone_idx = rd_legacy.read_int().unwrap_or(-1);
+    let hit_zone_idx = rd_legacy.read_int().ok()?;
+    if !rd_legacy.is_empty() {
+        return None;
+    }
     Some(MeleeTargetPayload {
         target_oid,
         hit_pos: [0.0; 3],
@@ -946,11 +957,14 @@ pub(super) fn parse_gesture_params(entry: &[u8]) -> Option<GesturePayload> {
     if rd.read_int().ok()? != INPUT_UDT_GESTURE {
         return None;
     }
-    let gesture_id = rd.read_int().unwrap_or(-1);
+    let gesture_id = rd.read_int().ok()?;
     let cancel_id = if gesture_id < 0 { -1 } else { 0 };
-    let forced = rd.read_int().unwrap_or(0);
-    let guaranteed = rd.read_bool().unwrap_or(false);
-    let random = rd.read_int().ok();
+    let forced = rd.read_int().ok()?;
+    let guaranteed = rd.read_bool().ok()?;
+    let random = if rd.is_empty() { None } else { Some(rd.read_int().ok()?) };
+    if !rd.is_empty() {
+        return None;
+    }
     Some(GesturePayload {
         gesture_id,
         cancel_id,
@@ -1226,6 +1240,10 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
             raw_hex_prefix: hex_prefix(entry, 32),
         };
     };
+    let invalid = || DecodedUdt::Unknown {
+        udt_type,
+        raw_hex_prefix: hex_prefix(entry, 32),
+    };
     match udt_type {
         INPUT_UDT_STANDARD_ACTION_START => {
             if let Some(payload) = parse_action_start_params(entry) {
@@ -1237,12 +1255,21 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
                 }
             }
         }
-        INPUT_UDT_STANDARD_ACTION_END_REQUEST => DecodedUdt::StandardActionEndRequest,
-        INPUT_UDT_STANDARD_ACTION_INPUT_END => DecodedUdt::StandardActionInputEnd,
+        INPUT_UDT_STANDARD_ACTION_END_REQUEST
+            if parse_action_end_request_command_id(entry).is_some() =>
+        {
+            DecodedUdt::StandardActionEndRequest
+        }
+        INPUT_UDT_STANDARD_ACTION_INPUT_END if rd.is_empty() => DecodedUdt::StandardActionInputEnd,
         INPUT_UDT_QUICKABARSHORTCUT => {
-            let item_oid = rd.read_network_id().unwrap_or(0);
-            let slot = rd.read_int().unwrap_or(-1);
-            let force = rd.read_bool().unwrap_or(false);
+            let (Ok(item_oid), Ok(slot), Ok(force)) =
+                (rd.read_network_id(), rd.read_int(), rd.read_bool())
+            else {
+                return invalid();
+            };
+            if !rd.is_empty() {
+                return invalid();
+            }
             DecodedUdt::QuickbarShortcut {
                 slot,
                 item_oid,
@@ -1266,23 +1293,17 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
                     raw_len: entry.len(),
                 }
             } else {
-                DecodedUdt::MeleeTarget {
-                    target_oid: 0,
-                    component_idx: -1,
-                    hit_pos: None,
-                    hit_zone_idx: -1,
-                    finisher_type: -1,
-                    raw_len: entry.len(),
-                }
+                invalid()
             }
         }
         INPUT_UDT_WEAPON_ACTION => {
-            let action_id = rd.read_int().unwrap_or(-1);
-            let ack_id = rd.read_int().unwrap_or(-1);
+            let (Ok(action_id), Ok(ack_id)) = (rd.read_int(), rd.read_int()) else {
+                return invalid();
+            };
             let (target_mag_oid, inv_loc) = match action_id {
-                AT_WPN_ATTACH_MAGAZINE
-                | AT_WPN_LOAD_BULLET
-                | AT_WPN_LOAD_MULTI_BULLETS_START => (rd.read_network_id().ok(), None),
+                AT_WPN_ATTACH_MAGAZINE | AT_WPN_LOAD_BULLET | AT_WPN_LOAD_MULTI_BULLETS_START => {
+                    (rd.read_network_id().ok(), None)
+                }
                 AT_WPN_SWAP_MAGAZINE => {
                     let mag = rd.read_network_id().ok();
                     let loc = read_wire_inventory_location(&mut rd);
@@ -1298,19 +1319,39 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
                 inv_loc,
             }
         }
-        INPUT_UDT_ITEM_MANIPULATION => DecodedUdt::ItemManipulation {
+        INPUT_UDT_ITEM_MANIPULATION => {
+            // Only the old two explicitly tagged Object fixture means stack.
+            // A retail i32 subtype is never a source object identifier.
+            let body = &entry[rd.position()..];
+            if body.len() == 18 && body[0] == 0xd3 && body[9] == 0xd3 {
+                let (Ok(src_oid), Ok(dst_oid)) = (rd.read_network_id(), rd.read_network_id())
+                else {
+                    return invalid();
+                };
+                DecodedUdt::LegacyStack {
+                    src_oid,
+                    dst_oid,
+                    raw: entry.to_vec(),
+                }
+            } else {
+                let (Ok(kind), Ok(item_oid)) = (rd.read_int(), rd.read_network_id()) else {
+                    return invalid();
+                };
+                DecodedUdt::ItemManipulation { kind, item_oid }
+            }
+        }
+        INPUT_UDT_INVENTORY if rd.read_int().is_ok() => DecodedUdt::Inventory {
             raw: entry.to_vec(),
         },
-        INPUT_UDT_INVENTORY => DecodedUdt::Inventory {
-            raw: entry.to_vec(),
-        },
-        INPUT_UDT_ADVANCED_PLACEMENT => DecodedUdt::AdvancedPlacement,
+        INPUT_UDT_ADVANCED_PLACEMENT if rd.is_empty() => DecodedUdt::AdvancedPlacement,
         INPUT_UDT_WEAPON_REMOTE_EVENT => {
-            let packed_type = rd.read_int().unwrap_or(0);
+            let (Ok(packed_type), Ok(player_oid), Ok(mag_oid)) =
+                (rd.read_int(), rd.read_network_id(), rd.read_network_id())
+            else {
+                return invalid();
+            };
             let event_id = (packed_type >> 16) & 0xFFFF;
             let anim_event = packed_type & 0xFFFF;
-            let player_oid = rd.read_network_id().unwrap_or(0);
-            let mag_oid = rd.read_network_id().unwrap_or(0);
             DecodedUdt::WeaponRemoteEvent {
                 packed_type,
                 event_id,
@@ -1320,28 +1361,50 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
                 raw: entry.to_vec(),
             }
         }
-        INPUT_UDT_USER_MUTE_XBOX => {
-            let uid = rd.read_string().unwrap_or_default();
-            let mute = rd.read_bool().unwrap_or(false);
-            DecodedUdt::UserMuteXbox { uid, mute }
+        INPUT_UDT_USER_MUTE_XBOX => match (rd.read_string(), rd.read_bool()) {
+            (Ok(uid), Ok(mute)) if !uid.is_empty() && rd.is_empty() => {
+                DecodedUdt::UserMuteXbox { uid, mute }
+            }
+            _ => DecodedUdt::Unknown {
+                udt_type,
+                raw_hex_prefix: hex_prefix(entry, 32),
+            },
+        },
+        INPUT_UDT_HAND_REMOTE_EVENT if !rd.is_empty() => DecodedUdt::HandRemoteEvent {
+            raw: entry.to_vec(),
+        },
+        INPUT_UDT_WEAPON_LIFT_EVENT => match (rd.read_bool(), rd.read_float()) {
+            (Ok(lifted), Ok(obstruct)) if obstruct.is_finite() && rd.is_empty() => {
+                DecodedUdt::WeaponLift { lifted, obstruct }
+            }
+            _ => invalid(),
+        },
+        INPUT_UDT_RESET_ADS if rd.is_empty() => DecodedUdt::ResetAds,
+        INPUT_UDT_GESTURE => match parse_gesture_params(entry) {
+            Some(g) => DecodedUdt::Gesture {
+                gesture_id: g.gesture_id,
+            },
+            None => invalid(),
+        },
+        INPUT_UDT_INVENTORY_CHECK => {
+            let Some(count) = rd.read_int().ok().and_then(|n| usize::try_from(n).ok()) else {
+                return invalid();
+            };
+            if count > rd.remaining()
+                || !(0..count).all(|_| read_wire_inventory_location(&mut rd).is_some())
+                || !rd.is_empty()
+            {
+                return invalid();
+            }
+            DecodedUdt::InventoryCheck {
+                raw: entry.to_vec(),
+            }
         }
-        INPUT_UDT_HAND_REMOTE_EVENT => DecodedUdt::HandRemoteEvent {
-            raw: entry.to_vec(),
-        },
-        INPUT_UDT_WEAPON_LIFT_EVENT => DecodedUdt::WeaponLift {
-            lifted: rd.read_bool().unwrap_or(false),
-            obstruct: rd.read_float().unwrap_or(0.0),
-        },
-        INPUT_UDT_RESET_ADS => DecodedUdt::ResetAds,
-        INPUT_UDT_GESTURE => DecodedUdt::Gesture {
-            gesture_id: rd.read_int().unwrap_or(0),
-        },
-        INPUT_UDT_INVENTORY_CHECK => DecodedUdt::InventoryCheck {
-            raw: entry.to_vec(),
-        },
-        INPUT_UDT_UNDERGROUND_SYNC => DecodedUdt::UndergroundSync {
-            raw: entry.to_vec(),
-        },
+        INPUT_UDT_UNDERGROUND_SYNC if rd.read_int().is_ok() && rd.is_empty() => {
+            DecodedUdt::UndergroundSync {
+                raw: entry.to_vec(),
+            }
+        }
         other => DecodedUdt::Unknown {
             udt_type: other,
             raw_hex_prefix: hex_prefix(entry, 32),
@@ -1553,7 +1616,7 @@ impl PlayerActionState {
         &mut self,
         payload: &StandardActionStartPayload,
         main_item_classname: Option<&str>,
-        _target_classname: Option<&str>,
+        target_classname: Option<&str>,
         now_ms: u64,
     ) -> ResolvedActionKind {
         let meta = lookup_action_meta(payload.action_id);
@@ -1562,7 +1625,20 @@ impl PlayerActionState {
         let target_oid = payload.target_oid.unwrap_or(0);
         let static_target = is_static_wrp_bit63(target_oid);
 
+        let fire_target = target_classname.is_some_and(|c| {
+            c.eq_ignore_ascii_case("Fireplace") || c.to_ascii_lowercase().starts_with("barrelholes_")
+        });
         let kind = match category {
+            Some(ActionCategory::GenericSingleUse)
+                if fire_target && matches!(payload.action_id, 24 | 25 | 35) =>
+            {
+                ResolvedActionKind::PlaceFireplace
+            }
+            Some(ActionCategory::GenericContinuous)
+                if fire_target && matches!(payload.action_id, 133 | 134) =>
+            {
+                ResolvedActionKind::IgniteFireplace
+            }
             Some(ActionCategory::Field) => ResolvedActionKind::Field,
             Some(ActionCategory::Treatment) => ResolvedActionKind::Treatment,
             Some(ActionCategory::OpenDoor | ActionCategory::OpenFence) => {
@@ -1756,6 +1832,64 @@ impl PlayerActionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_udts_do_not_infer_commands_from_missing_fields() {
+        for bytes in [
+            &[2, 0xd2][..],
+            &[3, 1],
+            &[4, 1],
+            &[5],
+            &[6],
+            &[7, 1],
+            &[8],
+            &[9, 0],
+            &[10],
+            &[11],
+            &[12],
+            &[13, 0xc3],
+            &[14, 1],
+            &[15, 61],
+            &[16, 2, 0],
+            &[17],
+        ] {
+            assert!(
+                matches!(decode_udt(bytes), DecodedUdt::Unknown { .. }),
+                "{bytes:?}"
+            );
+        }
+        assert!(matches!(
+            decode_udt(&[16, 1, 0]),
+            DecodedUdt::InventoryCheck { .. }
+        ));
+        assert!(matches!(
+            decode_udt(&[17, 1]),
+            DecodedUdt::UndergroundSync { .. }
+        ));
+        let mut item = ParamsWriter::new();
+        item.write_int(7);
+        item.write_int(3);
+        item.write_network_id(42);
+        assert!(matches!(
+            decode_udt(&item.into_bytes()),
+            DecodedUdt::ItemManipulation {
+                kind: 3,
+                item_oid: 42
+            }
+        ));
+        let mut pair = ParamsWriter::new();
+        pair.write_int(7);
+        pair.write_network_id(3);
+        pair.write_network_id(42);
+        assert!(matches!(
+            decode_udt(&pair.into_bytes()),
+            DecodedUdt::LegacyStack {
+                src_oid: 3,
+                dst_oid: 42,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn retail_table_matches_dayz_130_indices() {
@@ -2276,6 +2410,10 @@ mod tests {
             part_type: None,
         };
 
+        assert_eq!(st.resolve_start(&base(24), Some("Rag"), Some("Tent"), 0), ResolvedActionKind::NoOpAccepted);
+        assert_eq!(st.resolve_start(&base(24), Some("Rag"), Some("Fireplace"), 0), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(133), Some("Matchbox"), Some("Fireplace"), 0), ResolvedActionKind::IgniteFireplace);
+        assert_eq!(st.end_or_interrupt(), Some(ResolvedActionKind::IgniteFireplace));
         assert_eq!(st.resolve_start(&base(19), None, None, 100), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(21), None, None, 110), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(43), None, None, 120), ResolvedActionKind::PlaceFireplace);

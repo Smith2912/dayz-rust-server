@@ -2,6 +2,7 @@
 //! operator-supplied WRP placements, never from the client's cursor alone.
 use crate::wrp_doors::StaticBuildingCollider;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
@@ -56,9 +57,11 @@ impl Feature {
     }
 }
 
+type FeatureCells = HashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Features {
-    cells: HashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>,
+    cells: Arc<FeatureCells>,
 }
 
 impl Features {
@@ -70,9 +73,10 @@ impl Features {
         }) {
             return;
         }
+        let cells = Arc::make_mut(&mut self.cells);
         for x in cell(bounds.min[0] - 4.0)..=cell(bounds.max[0] + 4.0) {
             for z in cell(bounds.min[2] - 4.0)..=cell(bounds.max[2] + 4.0) {
-                self.cells
+                cells
                     .entry((x, z))
                     .or_default()
                     .push((kind, bounds.clone()));
