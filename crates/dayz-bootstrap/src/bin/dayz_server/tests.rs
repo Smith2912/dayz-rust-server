@@ -1226,6 +1226,26 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
     );
     assert!(parse(&os(&["export-json", "", "out.json"])).is_err());
     assert!(parse(&os(&["import-json", "in.json", ""])).is_err());
+    assert_eq!(
+        parse(&os(&["import-vanilla", "vanilla_storage", "rust_storage"])).unwrap(),
+        Mode::ImportVanilla(
+            PathBuf::from("vanilla_storage"),
+            PathBuf::from("rust_storage")
+        )
+    );
+    assert_eq!(
+        parse(&os(&["export-vanilla", "rust_storage", "vanilla_storage"])).unwrap(),
+        Mode::ExportVanilla(
+            PathBuf::from("rust_storage"),
+            PathBuf::from("vanilla_storage")
+        )
+    );
+    assert!(parse(&os(&["import-vanilla", "", "rust_storage"])).is_err());
+    assert!(parse(&os(&["import-vanilla", "vanilla_storage", ""])).is_err());
+    assert!(parse(&os(&["export-vanilla", "", "vanilla_storage"])).is_err());
+    assert!(parse(&os(&["export-vanilla", "rust_storage", ""])).is_err());
+    assert!(parse(&os(&["import-vanilla", "only_one_arg"])).is_err());
+    assert!(parse(&os(&["export-vanilla", "only_one_arg"])).is_err());
 
     for invalid in [
         vec!["run"],
@@ -6491,6 +6511,171 @@ fn multiclient_wave12_modded_cf_vpp_enforce_vm_and_sigver2() {
 }
 
 #[test]
+fn multiclient_stage12_pbo_enforce_vm_add_rpc_and_call_queue() {
+    use dayz_bootstrap::synthetic_pbo::{
+        SyntheticPboBuilder, TEST_KEYPAIR_CF, TEST_KEYPAIR_DAYZ,
+    };
+    use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
+    use dayz_enforce::{
+        script_vm::ModParamValue,
+        storage_file::AsyncFilePlayersDb,
+        world_storage::AsyncWorldObjectStore,
+    };
+    use dayz_world::replication_wire::{ReplicationMessage, ScriptRpcMsg};
+
+    let root = diagnostic_report_case();
+    let persistence_dir = root.join("storage_1");
+    let mission_dir = root.join("mpmissions/dayzOffline.chernarusplus");
+    for d in [
+        root.join("dta"),
+        root.join("keys"),
+        root.join("@CF/addons"),
+        root.join("@CF/keys"),
+        persistence_dir.clone(),
+        mission_dir.clone(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("dayz.gproj"), b"GameProject {}").unwrap();
+
+    let bin_pbo = SyntheticPboBuilder::new()
+        .with_prefix("bin")
+        .add_file("config.cpp", b"class CfgPatches { class DZ_Data {}; };")
+        .build();
+    let bin_sig = bin_pbo.sign_bisign(&TEST_KEYPAIR_DAYZ, "dayz", 3);
+    std::fs::write(root.join("dta/bin.pbo"), &bin_pbo.pbo_bytes).unwrap();
+    std::fs::write(
+        root.join("dta/bin.pbo.dayz.bisign"),
+        &bin_sig.bisign_bytes,
+    )
+    .unwrap();
+    std::fs::write(root.join("keys/dayz.bikey"), &bin_sig.bikey_bytes).unwrap();
+
+    let cf_pbo = SyntheticPboBuilder::new()
+        .with_prefix("JM\\CF\\Scripts")
+        .add_file("config.cpp", b"class CfgPatches { class JM_CF_Scripts {}; };")
+        .add_file("3_Game\\cf_tag.h", b"#define CF_STAGE12_TAG \"STAGE12_OK\"\n")
+        .add_file(
+            "5_Mission\\cf_stage12.c",
+            br#"
+#include "JM/CF/Scripts/3_Game/cf_tag.h"
+modded class MissionServer {
+    int m_TimerHits = 0;
+    override void OnInit() {
+        super.OnInit();
+        GetRPCManager().AddRPC("Stage12Mod", "EchoNote", this);
+        GetGame().GetCallQueue().CallLater(this.OnPulse, 100, false);
+        Print(CF_STAGE12_TAG);
+    }
+    void OnPulse() {
+        m_TimerHits++;
+        Print("STAGE12_PULSE_OK");
+    }
+    void EchoNote(CallType type, ParamsReadContext ctx, PlayerIdentity sender, Object target) {
+        Param1<string> msg;
+        if (ctx.Read(msg)) {
+            PrintFormat("STAGE12_RPC:%1", msg.param1);
+        }
+    }
+}
+"#,
+        )
+        .build();
+    let cf_sig = cf_pbo.sign_bisign(&TEST_KEYPAIR_CF, "cf_test", 3);
+    std::fs::write(root.join("@CF/meta.cpp"), "publishedid = 1559212036;\n").unwrap();
+    std::fs::write(root.join("@CF/addons/scripts.pbo"), &cf_pbo.pbo_bytes).unwrap();
+    std::fs::write(
+        root.join("@CF/addons/scripts.pbo.cf_test.bisign"),
+        &cf_sig.bisign_bytes,
+    )
+    .unwrap();
+    std::fs::write(root.join("@CF/keys/cf_test.bikey"), &cf_sig.bikey_bytes).unwrap();
+
+    std::fs::write(
+        mission_dir.join("cfgplayerspawnpoints.xml"),
+        FALLBACK_CHERNARUS_SPAWN_XML,
+    )
+    .unwrap();
+    std::fs::write(
+        mission_dir.join("types.xml"),
+        r#"<types><type name="Apple"><nominal>4</nominal><lifetime>1800</lifetime><restock>0</restock><min>2</min><quantmin>-1</quantmin><quantmax>-1</quantmax><cost>100</cost><flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/></type></types>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("serverDZ.cfg"),
+        "hostname=\"Stage12 PBO VM\"; maxPlayers=8; verifySignatures=2; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+    )
+    .unwrap();
+
+    let cfg = DedicatedServerConfig::load_from_server_root(
+        &root,
+        DedicatedCliArgs {
+            config_path: Some(root.join("serverDZ.cfg")),
+            persistence_dir: Some(persistence_dir.clone()),
+            mods: vec!["@CF".to_owned()],
+            verify_signatures: Some(2),
+            no_file_patching: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let async_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+    let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+    let mut coord = super::stage4::Stage4Coordinator::from_dedicated_config_async_with_world_store(
+        &cfg,
+        Some(&root),
+        async_db,
+        world_store,
+    );
+    assert!(coord.enforce_ctx.print_log.iter().any(|l| l == "STAGE12_OK"));
+    assert_eq!(coord.enforce_vm.pending_call_queue_len(), 1);
+    coord.sig_ver_required = 0;
+
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_addr, mut input, _sp, _tx, peers) =
+        spawn_paired_multi_peers(1, 38600, &mut coord, &journal);
+
+    // Script-registered `Stage12Mod::EchoNote` executes via CF ScriptRPC(10042).
+    let rpc_pkt = ReplicationMessage::ScriptRPC(ScriptRpcMsg {
+        rpc_type: 10_042,
+        rpc_target: 0,
+        rpc_params: super::stage4::encode_cf_script_rpc(
+            "Stage12Mod",
+            "EchoNote",
+            &[ModParamValue::Str("hello-vm".into())],
+        ),
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(
+        &mut input,
+        peers[0].session,
+        peers[0].source,
+        &rpc_pkt,
+        &journal,
+    );
+    assert!(
+        coord
+            .enforce_ctx
+            .print_log
+            .iter()
+            .any(|l| l == "STAGE12_RPC:hello-vm")
+    );
+
+    // `tick_world` advances the Enforce VM CallQueue and fires `OnPulse`.
+    coord.tick_world(&mut input, 150, &journal);
+    assert!(
+        coord
+            .enforce_ctx
+            .print_log
+            .iter()
+            .any(|l| l == "STAGE12_PULSE_OK")
+    );
+    coord.shutdown_persistence();
+}
+
+#[test]
 fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
     use super::dedicated::{STORAGE_BUNDLE_SCHEMA, run_export_json, run_import_json};
     use super::metrics_http::{LiveMetricsSnapshot, MetricsHttpServer};
@@ -6808,6 +6993,28 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
     let bad_bundle = root.join("exports/bad.json");
     std::fs::write(&bad_bundle, r#"{"schema":"wrong","players":{},"world_objects":{}}"#).unwrap();
     assert!(run_import_json(&bad_bundle, &imported_dir).is_err());
+
+    // Bidirectional Vanilla SQLite/CE migration CLI handlers (`export-vanilla` <-> `import-vanilla`).
+    let vanilla_dir = root.join("vanilla_export");
+    let reimported_vanilla_dir = root.join("reimported_from_vanilla");
+    super::dedicated::run_export_vanilla(&storage_dir, &vanilla_dir).unwrap();
+    assert!(vanilla_dir.join("players.db").is_file());
+    super::dedicated::run_import_vanilla(&vanilla_dir, &reimported_vanilla_dir).unwrap();
+    let mut van_players = FilePlayersDb::open(&reimported_vanilla_dir).unwrap();
+    let van_world = WorldObjectStore::open(&reimported_vanilla_dir).unwrap();
+    let LookupOutcome::AliveExisting { id: van_pid } = van_players
+        .lookup_or_create_by_uid("76561198000009999")
+        .unwrap()
+    else {
+        panic!("expected vanilla-roundtripped existing alive row");
+    };
+    assert_eq!(
+        van_players.load_blob(van_pid).unwrap(),
+        LoadBlobOutcome::Loaded {
+            data: b"wave13-blob-v1".to_vec()
+        }
+    );
+    assert!(van_world.get(90_013).is_some());
 }
 
 #[test]

@@ -24,7 +24,10 @@ use super::{
     },
     transport::{Io, LocalTransportAdmission, VonBridge},
 };
-use dayz_bootstrap::server_runtime_windows::ServerRuntime;
+use dayz_bootstrap::{
+    mod_loader::{self, ModEnvironmentScan, ScriptExtractLimits},
+    server_runtime_windows::ServerRuntime,
+};
 use dayz_config::{
     admin_lists::{AccessControlLists, normalize_player_id},
     beta_config::DedicatedServerConfig,
@@ -74,7 +77,7 @@ use dayz_enforce::{
     },
     script_vm::{
         CompiledScriptProgram, DEFAULT_VM_MAX_STEPS, EnforceVmRuntime, ModParamValue,
-        ModRpcDecision, ModRpcRouter, ModScriptSource, VmExecContext, VppAction,
+        ModRpcDecision, ModRpcRouter, VmExecContext, VppAction,
     },
     storage_file::{AsyncFilePlayersDb, FilePlayersDb},
     survival::{
@@ -96,12 +99,12 @@ use dayz_enforce::{
     },
 };
 use dayz_pbo::{
-    catalog::{LoadedModKind, PboCatalog, PboScanConfig, bohemia_crc32},
+    LoadedModSummary,
     session_verifier::{
         ChallengeFraming, PboSessionVerdict, PboSessionVerifier, PboSessionVerifierConfig,
-        PboVerifierStep, SigVerMode, load_server_keys_allowlist,
+        PboVerifierStep, SigVerMode,
     },
-    verify::{PboVerificationEngine, PboVerificationPolicy, SignatureVerificationLevel},
+    verify::PboVerificationEngine,
     wire::PboManifestMessage,
 };
 use dayz_session::{
@@ -177,7 +180,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
     time::Instant,
 };
@@ -578,6 +581,7 @@ pub(super) struct Stage4Coordinator {
     pub enforce_program: CompiledScriptProgram,
     pub enforce_vm: EnforceVmRuntime,
     pub enforce_ctx: VmExecContext,
+    pub has_enforce_on_update: bool,
     pub mod_rpc_router: ModRpcRouter,
     pub synthetic_mod_rpc_sent: bool,
     pub access_control: AccessControlLists,
@@ -883,6 +887,7 @@ impl Stage4Coordinator {
                 .expect("builtin init.c compiles"),
             enforce_vm: EnforceVmRuntime::new(DEFAULT_VM_MAX_STEPS),
             enforce_ctx: VmExecContext::default(),
+            has_enforce_on_update: false,
             mod_rpc_router: ModRpcRouter::new(Vec::<String>::new()),
             synthetic_mod_rpc_sent: false,
             access_control: AccessControlLists::default(),
@@ -1034,7 +1039,7 @@ impl Stage4Coordinator {
     }
 
     pub(super) fn from_server_root(server_root: &Path) -> Self {
-        let scan_res = build_pbo_engine_with_mods(server_root, 0, &[], &[]);
+        let scan_res = mod_loader::scan_server_mods(server_root, 0, &[], &[]);
         let spawn_path =
             server_root.join("mpmissions/dayzOffline.chernarusplus/cfgplayerspawnpoints.xml");
         let spawn_points = std::fs::read_to_string(&spawn_path)
@@ -1128,23 +1133,9 @@ impl Stage4Coordinator {
         let sig_ver = cfg.verify_signatures();
         let scan_res = match server_root {
             Some(root) => {
-                build_pbo_engine_with_mods(root, sig_ver, cfg.mods(), cfg.server_mods())
+                mod_loader::scan_server_mods(root, sig_ver, cfg.mods(), cfg.server_mods())
             }
-            None => ModScanResult {
-                engine: None,
-                config: PboSessionVerifierConfig {
-                    mode: SigVerMode::from_verify_signatures(sig_ver)
-                        .unwrap_or(SigVerMode::Strict),
-                    framing: ChallengeFraming::StructuredEnfusion,
-                    require_client_gproj_hash: sig_ver > 0,
-                    enforce_transfer_id: sig_ver > 0,
-                    ..Default::default()
-                },
-                mods_loaded: Vec::new(),
-                client_cfg_patches_addons: Vec::new(),
-                loaded_mods: Vec::new(),
-                client_mods_meta: Vec::new(),
-            },
+            None => ModEnvironmentScan::empty(sig_ver),
         };
         let world_raw = super::dedicated::world_name_from_mission_template(cfg.mission_template());
         let world_spec = WorldMapSpec::from_world_name(&world_raw);
@@ -1442,115 +1433,19 @@ impl Stage4Coordinator {
         &mut self,
         cfg: &DedicatedServerConfig,
         server_root: Option<&Path>,
-        loaded_mods: &[(String, Option<i64>)],
+        loaded_mods: &[LoadedModSummary],
     ) {
-        let mut has_cf = false;
-        let mut has_vpp = false;
-        for (name, pub_id) in loaded_mods {
-            let lower = name.to_ascii_lowercase();
-            if *pub_id == Some(1_559_212_036)
-                || lower == "cf"
-                || lower == "@cf"
-                || lower.ends_with("\\@cf")
-                || lower.ends_with("/@cf")
-            {
-                has_cf = true;
-            }
-            if *pub_id == Some(1_828_439_124) || lower.contains("vppadmintools") {
-                has_vpp = true;
-            }
-        }
-        for raw in cfg.mods().iter().chain(cfg.server_mods().iter()) {
-            let lower = raw.to_ascii_lowercase();
-            if lower == "cf"
-                || lower == "@cf"
-                || lower.ends_with("\\@cf")
-                || lower.ends_with("/@cf")
-            {
-                has_cf = true;
-            }
-            if lower.contains("vppadmintools") {
-                has_vpp = true;
-            }
-        }
-
-        let mut mod_sources = Vec::new();
-        if has_cf {
-            mod_sources.push(ModScriptSource::new(
-                "@CF",
-                r#"
-                modded class MissionServer {
-                    override void OnInit() {
-                        super.OnInit();
-                        GetRPCManager().SendRPC("CF", "RecieveModList", 1);
-                    }
-                    override void OnClientReady(PlayerIdentity identity, PlayerBase player) {
-                        super.OnClientReady(identity, player);
-                        GetRPCManager().SendRPC("CF", "SyncCore", 1);
-                    }
-                }
-                "#,
-            ));
-        }
-        if has_vpp {
-            mod_sources.push(ModScriptSource::new(
-                "@VPPAdminTools",
-                r#"
-                modded class MissionServer {
-                    override void OnInit() {
-                        super.OnInit();
-                        Print("VPPAdminTools:OnInit");
-                    }
-                    override void OnClientReady(PlayerIdentity identity, PlayerBase player) {
-                        super.OnClientReady(identity, player);
-                        GetRPCManager().SendRPC("VPPAdminTools", "EnableToggles", 1);
-                    }
-                }
-                "#,
-            ));
-        }
-
-        let init_c_path = server_root
-            .map(|r| r.join("mpmissions").join(cfg.mission_template()).join("init.c"))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let p = cfg.mission_dir().join("init.c");
-                p.is_file().then_some(p)
-            });
-        let disk_init_c = init_c_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok().map(|s| (p.clone(), s)))
-            .filter(|(_, s)| !s.trim().is_empty());
-
-        let program = match disk_init_c {
-            Some((path, src)) => match CompiledScriptProgram::compile_bundle(&mod_sources, &src) {
-                Ok(prog) => {
-                    self.has_disk_init_c = true;
-                    Some(prog)
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[stage4] init.c compile diagnostic path={} err={err}",
-                        path.display()
-                    );
-                    self.has_disk_init_c = false;
-                    CompiledScriptProgram::compile_bundle(&mod_sources, VANILLA_BUILTIN_INIT_C)
-                        .ok()
-                }
-            },
-            None => {
-                self.has_disk_init_c = false;
-                CompiledScriptProgram::compile_bundle(&mod_sources, VANILLA_BUILTIN_INIT_C).ok()
-            }
-        };
-        if let Some(prog) = program {
-            self.enforce_program = prog;
-        }
-
-        self.mod_rpc_router = ModRpcRouter::new(cfg.vpp_superadmins().iter().cloned());
-        self.mod_rpc_router.register_cf_rpc("CF", "RecieveModList");
-        self.mod_rpc_router.register_cf_rpc("CF", "SyncCore");
-        self.mod_rpc_router.register_cf_rpc("CF", "Ping");
+        let bundle = mod_loader::assemble_mod_script_bundle(
+            cfg,
+            server_root,
+            loaded_mods,
+            &ScriptExtractLimits::default(),
+        );
+        let (prog, used_disk_init_c) = mod_loader::compile_mod_script_bundle(&bundle);
+        self.has_disk_init_c = used_disk_init_c;
+        self.has_enforce_on_update = mod_loader::program_has_on_update(&prog);
+        self.enforce_program = prog;
+        self.mod_rpc_router = mod_loader::build_mod_rpc_router(cfg);
 
         let ce_files: u64 = cfg
             .economy_core()
@@ -1561,10 +1456,15 @@ impl Stage4Coordinator {
         let types_overlays = cfg.economy_core().files_of_type(CeFileType::Types).len() as u64;
         self.economy_overrides_loaded = ce_files.max(types_overlays);
 
-        let _ = self
-            .enforce_vm
-            .run_main(&self.enforce_program, &mut self.enforce_ctx);
-        let _ = self.run_enforce_hook("OnInit", None);
+        let mission_path = format!("mpmissions\\{}", cfg.mission_template());
+        let executed = mod_loader::initialize_mod_vm(
+            &self.enforce_program,
+            &mut self.enforce_vm,
+            &mut self.enforce_ctx,
+            &mut self.mod_rpc_router,
+            &mission_path,
+        );
+        self.enforce_hooks_executed += executed;
     }
 
     fn run_enforce_hook(&mut self, method_name: &str, player_uid: Option<&str>) -> bool {
@@ -9243,6 +9143,23 @@ impl Stage4Coordinator {
 
         // 2b. Advance WorldEnvironment clock/weather and emit coalesced deltas if dirty.
         self.environment.step((dt_ms as f64) / 1000.0);
+
+        // 2b-enforce. Advance scheduled Enforce VM CallLater timers and optional OnUpdate hook.
+        let vm_tick_hits = mod_loader::tick_mod_vm(
+            &self.enforce_program,
+            &mut self.enforce_vm,
+            &mut self.enforce_ctx,
+            dt_ms,
+            self.has_enforce_on_update,
+        );
+        if vm_tick_hits > 0 {
+            self.enforce_hooks_executed += vm_tick_hits;
+            mod_loader::sync_vm_registered_rpcs(
+                &self.enforce_vm,
+                &self.enforce_ctx,
+                &mut self.mod_rpc_router,
+            );
+        }
         if self.environment_sync_enabled
             && !self.sessions.is_empty()
             && let Some(snap) = self.environment.take_dirty_snapshot()
@@ -14586,6 +14503,18 @@ impl Stage4Coordinator {
                 func_name,
             } => {
                 self.mod_rpcs_handled += 1;
+                let vm_layers = mod_loader::dispatch_allowed_cf_rpc_to_vm(
+                    &self.enforce_program,
+                    &mut self.enforce_vm,
+                    &mut self.enforce_ctx,
+                    &mod_name,
+                    &func_name,
+                    &caller_steam64,
+                    &params,
+                );
+                if vm_layers > 0 {
+                    self.enforce_hooks_executed += vm_layers;
+                }
                 record(
                     journal,
                     Event {
@@ -14597,6 +14526,7 @@ impl Stage4Coordinator {
                         matched_header: Some(serde_json::json!({
                             "mod": mod_name,
                             "func": func_name,
+                            "vm_layers": vm_layers,
                         })),
                     },
                 );
@@ -15228,156 +15158,6 @@ impl Stage4Coordinator {
             }
             BeRconCommand::Unknown(raw) => Some(format!("Unknown command: {raw}")),
         }
-    }
-}
-
-fn resolve_mod_paths(server_root: &Path, entries: &[String]) -> Vec<PathBuf> {
-    entries
-        .iter()
-        .map(|raw| {
-            let p = Path::new(raw);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                server_root.join(p)
-            }
-        })
-        .collect()
-}
-
-struct ModScanResult {
-    engine: Option<PboVerificationEngine>,
-    config: PboSessionVerifierConfig,
-    mods_loaded: Vec<String>,
-    client_cfg_patches_addons: Vec<String>,
-    loaded_mods: Vec<(String, Option<i64>)>,
-    client_mods_meta: Vec<(String, Option<i64>)>,
-}
-
-fn build_pbo_engine_with_mods(
-    server_root: &Path,
-    sig_ver: u32,
-    client_mods: &[String],
-    server_mods: &[String],
-) -> ModScanResult {
-    let mode = SigVerMode::from_verify_signatures(sig_ver).unwrap_or(SigVerMode::Strict);
-    let expected_gproj_hash = std::fs::read(server_root.join("dayz.gproj"))
-        .ok()
-        .map(|bytes| bohemia_crc32(&bytes));
-    let config = PboSessionVerifierConfig {
-        mode,
-        framing: ChallengeFraming::StructuredEnfusion,
-        expected_gproj_hash,
-        require_client_gproj_hash: sig_ver > 0,
-        min_bisign_version: 2,
-        verify_rsa_signatures: sig_ver > 0,
-        enforce_transfer_id: sig_ver > 0,
-        ..Default::default()
-    };
-    let client_paths = resolve_mod_paths(server_root, client_mods);
-    let server_paths = resolve_mod_paths(server_root, server_mods);
-    let mut scan_config = PboScanConfig::default();
-    scan_config.follow_symlinks = true;
-
-    let (
-        catalog_opt,
-        mut allowed_bikeys,
-        mods_loaded,
-        client_cfg_patches_addons,
-        loaded_mods,
-        client_mods_meta,
-    ) =
-        match PboCatalog::scan_server_root_with_mods_config(
-            server_root,
-            &client_paths,
-            &server_paths,
-            &scan_config,
-            config.max_keys,
-            true,
-        ) {
-            Ok(scan) => {
-                let mut loaded = Vec::with_capacity(scan.mods_loaded.len());
-                let mut loaded_meta = Vec::with_capacity(scan.mods_loaded.len());
-                let mut client_meta = Vec::new();
-                let mut addons = Vec::new();
-                for m in scan.mods_loaded {
-                    if m.kind == LoadedModKind::ClientMod {
-                        addons.extend(m.cfg_patches_addons);
-                        client_meta.push((m.name.clone(), m.published_id));
-                    }
-                    loaded_meta.push((m.name.clone(), m.published_id));
-                    loaded.push(m.name);
-                }
-                (
-                    (!scan.catalog.is_empty()).then_some(scan.catalog),
-                    scan.bikeys,
-                    loaded,
-                    merge_mission_addons(&[], &addons),
-                    loaded_meta,
-                    client_meta,
-                )
-            }
-            Err(err) => {
-                eprintln!(
-                    "[dayz-server] PBO/mod scan failed ({err}); falling back to vanilla dta/addons"
-                );
-                let dta_dir = server_root.join("dta");
-                let addons_dir = server_root.join("addons");
-                let catalog = PboCatalog::scan_named_directories(
-                    [
-                        ("dta", dta_dir.as_path()),
-                        ("addons", addons_dir.as_path()),
-                    ],
-                    &scan_config,
-                )
-                .ok()
-                .filter(|c| !c.is_empty());
-                let bikeys = if sig_ver > 0 {
-                    load_server_keys_allowlist(server_root, config.max_keys).unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                (
-                    catalog,
-                    bikeys,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-            }
-        };
-
-    if sig_ver > 0 && allowed_bikeys.is_empty() {
-        allowed_bikeys =
-            load_server_keys_allowlist(server_root, config.max_keys).unwrap_or_default();
-    }
-
-    let engine = catalog_opt.map(|catalog| {
-        let policy = PboVerificationPolicy {
-            signature_level: match sig_ver {
-                0 => SignatureVerificationLevel::HashOnly,
-                1 => SignatureVerificationLevel::AllowlistedBisign,
-                _ => SignatureVerificationLevel::Strict,
-            },
-            require_all_server_pbos: sig_ver > 0,
-            allow_extra_client_pbos: false,
-            require_client_gproj_hash: sig_ver > 0,
-            expected_gproj_hash,
-            min_bisign_version: 2,
-            verify_rsa_signatures: sig_ver > 0,
-            allowed_bikeys,
-            ..Default::default()
-        };
-        PboVerificationEngine::new(catalog, policy)
-    });
-    ModScanResult {
-        engine,
-        config,
-        mods_loaded,
-        client_cfg_patches_addons,
-        loaded_mods,
-        client_mods_meta,
     }
 }
 
