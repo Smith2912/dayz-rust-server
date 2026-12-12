@@ -28,3 +28,16 @@ mod action_manager;
 #[cfg(all(test, not(windows)))]
 #[path = "dayz_server/field_rules.rs"]
 mod field_rules;
+
+#[cfg(all(test, not(windows)))]
+#[path = "dayz_server/door_storage.rs"]
+mod door_storage;
+
+#[cfg(all(test, not(windows)))]
+#[path = "dayz_server/input_window.rs"]
+mod input_window;
+
+#[cfg(all(test, not(windows)))]
+#[allow(dead_code)]
+#[path = "dayz_server/cli.rs"]
+mod cli;

@@ -27,7 +27,7 @@ use std::sync::{
 };
 
 // Synthetic callback fixtures validate ownership, selection and mutations only.
-type ObservedCalls = Arc<Mutex<Vec<(u8, SocketAddrV4, ServiceContext)>>>;
+type ObservedCalls = Arc<Mutex<Vec<(u8, SocketAddr, ServiceContext)>>>;
 #[derive(Debug)]
 struct ObservedOwner {
     id: u8,
@@ -45,7 +45,7 @@ impl ServiceOwner for ObservedOwner {
     type Error = &'static str;
     fn consume(
         &self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -71,7 +71,7 @@ impl AlternateService for ObservedAlternate {
     type Error = &'static str;
     fn consume(
         &mut self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         _: ServiceContext,
     ) -> Result<(), Self::Error> {
@@ -138,7 +138,7 @@ fn actual_selection_forces_fallback_even_on_hit_and_does_not_revert_when_absent(
     let fallback = owner(20, false, &calls, &drops);
     let mut owners = ServiceOwners::new(1).unwrap();
     owners
-        .insert(ServiceKey::from_ipv4(source(1)), matched)
+        .insert(ServiceKey::from(source(1)), matched)
         .unwrap();
     let mut adapter =
         OwnedProcessedServices::for_initial_hook(owners, Some(fallback), None::<ObservedAlternate>);
@@ -181,7 +181,7 @@ fn actual_selection_forces_fallback_even_on_hit_and_does_not_revert_when_absent(
     drop(
         adapter
             .owners_mut()
-            .remove(ServiceKey::from_ipv4(source(1))),
+            .remove(ServiceKey::from(source(1))),
     );
     assert!(weak.upgrade().is_none());
     assert_eq!(drops.load(Ordering::SeqCst), 2);
@@ -220,7 +220,7 @@ fn alternate_is_explicit_and_bypasses_owner_selection_without_masking_errors() {
 struct NoReply;
 impl ReplySink for NoReply {
     type Error = ();
-    fn submit(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<RawSendOutcome, ()> {
+    fn submit(&mut self, _: SocketAddr, _: &[u8]) -> Result<RawSendOutcome, ()> {
         panic!("processed input cannot submit a reply");
     }
 }
@@ -236,7 +236,7 @@ fn real_manager_preserves_service_mutations_on_success_error_and_hash_discard() 
         let selected = owner(30, fail, &calls, &drops);
         let weak = Arc::downgrade(&selected);
         owners
-            .insert(ServiceKey::from_ipv4(source(1)), selected)
+            .insert(ServiceKey::from(source(1)), selected)
             .unwrap();
         let mut services =
             OwnedProcessedServices::for_initial_hook(owners, None, None::<ObservedAlternate>);
@@ -272,7 +272,7 @@ fn real_manager_preserves_service_mutations_on_success_error_and_hash_discard() 
                 processed: &mut services,
             },
         );
-        let changed = SocketAddrV4::new(*source(1).ip(), 101);
+        let changed = SocketAddr::new(source(1).ip(), 101);
         if fail {
             let error = result.unwrap_err();
             assert_eq!(error.phase, ManagerPhase::EnvelopeChecked);

@@ -4,6 +4,8 @@
 use std::f32::consts::PI;
 use std::fmt;
 
+pub mod moves;
+
 const MAX_VARINT_BYTES: usize = 10;
 const MAX_ARRAY_LEN: usize = 65_536;
 
@@ -15,6 +17,7 @@ pub enum WireError {
     InvalidUtf8,
     UnsupportedFormat(u8),
     InvalidPresenceMask,
+    InvalidMove,
     InvalidCount(usize),
     TrailingNulInString,
     NonFiniteFloat,
@@ -28,6 +31,7 @@ impl fmt::Display for WireError {
             Self::VarintOverflow => f.write_str("ULEB128 varint overflow"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 string on wire"),
             Self::UnsupportedFormat(fmt_id) => write!(f, "unsupported wire format {fmt_id}"),
+            Self::InvalidMove => f.write_str("invalid move layout, anchor or quantized field"),
             Self::InvalidPresenceMask => f.write_str("malformed presence bitmask"),
             Self::InvalidCount(c) => write!(f, "wire array count {c} exceeds bounds"),
             Self::TrailingNulInString => f.write_str("string contains embedded NUL byte"),
@@ -397,8 +401,9 @@ pub fn write_network_id(buf: &mut Vec<u8>, net_id: u64, fmt: u8) -> Result<(), W
 
 /// Encode an optional-field presence bitmask (`0x1408978D0`):
 /// trims trailing zero bits, packs 7 bits per byte LSB-first with `0x80` continuation,
-/// or emits a single `0x00` byte when all bits are zero.
+/// emits a single zero for an all-absent nonempty mask, and nothing for width zero.
 pub fn write_presence_mask(buf: &mut Vec<u8>, bits: &[bool]) {
+    if bits.is_empty() { return; }
     let Some(highest_set) = bits.iter().rposition(|&b| b) else {
         buf.push(0x00);
         return;
@@ -425,7 +430,7 @@ pub fn write_presence_mask_u64(buf: &mut Vec<u8>, mask: u64, bit_count: usize) {
     let mut rem = if bit_count >= 64 {
         mask
     } else if bit_count == 0 {
-        0
+        return;
     } else {
         mask & ((1u64 << bit_count) - 1)
     };
@@ -448,7 +453,8 @@ pub fn write_presence_mask_u64(buf: &mut Vec<u8>, mask: u64, bit_count: usize) {
 
 /// Decode a `.423` LSB-first 7-bit-per-byte presence bitmask (`0x1408978D0`).
 pub fn read_presence_mask(rd: &mut WireReader<'_>, max_bits: usize) -> Result<Vec<bool>, WireError> {
-    let max_bytes = max_bits.div_ceil(7).max(1);
+    if max_bits == 0 { return Ok(Vec::new()); }
+    let max_bytes = max_bits.div_ceil(7);
     let mut bits = Vec::new();
     for _ in 0..max_bytes {
         let byte = rd.read_u8()?;
@@ -471,7 +477,8 @@ pub fn read_presence_mask_u64(rd: &mut WireReader<'_>, bit_count: usize) -> Resu
     if bit_count > 64 {
         return Err(WireError::InvalidPresenceMask);
     }
-    let max_bytes = bit_count.div_ceil(7).max(1);
+    if bit_count == 0 { return Ok(0); }
+    let max_bytes = bit_count.div_ceil(7);
     let mut mask = 0u64;
     for i in 0..max_bytes {
         let byte = rd.read_u8()?;
@@ -2116,111 +2123,52 @@ pub fn decode_infected_update_state_with_transform(
 /// - **Bit-packed `TransportMove`:** `[1b flag][32b ts][1b has_base_pos][96b base_pos][46b delta][29b quat]`.
 /// Falls back to headerless payloads (`5..=26+` bytes) for backward compatibility with synthetic tests.
 pub fn decode_latest_move_pose(bytes: &[u8]) -> Result<Option<([f32; 3], Option<f32>)>, WireError> {
-    if bytes.len() >= 25
-        && (1..=64).contains(&bytes[8])
-        && bytes.len() == 9 + 16 * usize::from(bytes[8])
-        && let Some(pos) = decode_dayz_player_latest_move(bytes)
-    {
-        return Ok(Some((pos, None)));
+    if matches!(bytes.len(), 0..=5 | 17 | 22 | 26) {
+        return decode_latest_move_body(bytes);
     }
-    if bytes.len() >= 14 && (1..=64).contains(&bytes[8]) {
-        if let Ok(Some(pose)) = decode_latest_move_body(&bytes[9..]) {
-            return Ok(Some(pose));
-        }
+    if bytes.len() < 9 || !(1..=64).contains(&bytes[8]) {
+        return Ok(None);
     }
-    decode_latest_move_body(bytes)
-}
-
-#[inline]
-fn decode_dayz_player_latest_move(bytes: &[u8]) -> Option<[f32; 3]> {
-    if bytes.len() < 25 || !(1..=64).contains(&bytes[8]) {
-        return None;
+    if bytes.len() == 9 + 16 * usize::from(bytes[8]) {
+        let batch = moves::MoveBatch::decode_player(bytes)?;
+        let moves::MoveRecords::Player(player) = batch.records else { unreachable!() };
+        let pos = player.iter().reduce(|prev, next| {
+            if next.timestamp.wrapping_sub(prev.timestamp) as i32 > 0 { next } else { prev }
+        }).expect("nonempty batch").position;
+        return Ok(moves::valid_position(pos).then_some((pos, None)));
     }
-    let x = f32::from_le_bytes(bytes[13..17].try_into().ok()?);
-    let y = f32::from_le_bytes(bytes[17..21].try_into().ok()?);
-    let z = f32::from_le_bytes(bytes[21..25].try_into().ok()?);
-    if x.is_finite()
-        && y.is_finite()
-        && z.is_finite()
-        && (0.0..=15_360.0).contains(&x)
-        && (-50.0..=1_200.0).contains(&y)
-        && (0.0..=15_360.0).contains(&z)
-        && !(x.abs() < 1e-3 && y.abs() < 1e-3 && z.abs() < 1e-3)
-    {
-        Some([x, y, z])
-    } else {
-        None
-    }
+    // This convenience API also accepts a single Move 0 with a history
+    // count or script tail. Use MoveBatch to require an exact record count.
+    decode_latest_move_body(&bytes[9..])
 }
 
 fn decode_latest_move_body(bytes: &[u8]) -> Result<Option<([f32; 3], Option<f32>)>, WireError> {
     if bytes.len() < 5 {
         return Ok(None);
     }
-    let mut r = MsbBitReader::new(bytes);
-    let _flag = r.read_bits_msb(1)?;
-    for _ in 0..4 {
-        let _ = r.read_bits_msb(8)?;
-    }
-    if r.read_bits_msb(1)? == 0 {
-        return Ok(None);
-    }
-    let base_x = r.read_f32_le_bytes_msb()?;
-    let base_y = r.read_f32_le_bytes_msb()?;
-    let base_z = r.read_f32_le_bytes_msb()?;
-    if !base_x.is_finite() || !base_y.is_finite() || !base_z.is_finite() {
-        return Err(WireError::NonFiniteFloat);
-    }
-    let (x, y, z) = if bytes.len() >= 22 {
-        let dx_q = r.read_bits_msb(16)?;
-        let dy_q = r.read_bits_msb(14)?;
-        let dz_q = r.read_bits_msb(16)?;
-        (
-            base_x + (dx_q as f32) / 650.0 - 50.0,
-            base_y + (dy_q as f32) / 650.0 - 10.0,
-            base_z + (dz_q as f32) / 650.0 - 50.0,
-        )
-    } else {
-        (base_x, base_y, base_z)
-    };
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return Err(WireError::NonFiniteFloat);
-    }
-    if !(0.0..=15_360.0).contains(&x)
-        || !(-50.0..=1_200.0).contains(&y)
-        || !(0.0..=15_360.0).contains(&z)
-    {
-        return Ok(None);
-    }
-    let yaw = if bytes.len() >= 26 {
-        let largest_idx = r.read_bits_msb(2)? as usize;
-        let mut q = [0.0f32; 4];
-        let mut sum_sq = 0.0f32;
-        for (i, slot) in q.iter_mut().enumerate() {
-            if i == largest_idx {
-                continue;
-            }
-            let raw = r.read_bits_msb(9)? as f32;
-            let val = raw * (2.0 / 511.0) - 1.0;
-            *slot = val;
-            sum_sq += val * val;
+    // Older synthetic captures can contain only the base, without deltas.
+    let (position, yaw) = if bytes.len() == 17 {
+        let mut r = MsbBitReader::new(bytes);
+        r.read_bits_msb(1)?;
+        r.read_bits_msb(32)?;
+        if r.read_bits_msb(1)? == 0 {
+            return Ok(None);
         }
-        q[largest_idx] = (1.0 - sum_sq).max(0.0).sqrt();
-        let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-        if norm_sq > 0.0 {
-            let inv = 1.0 / norm_sq.sqrt();
-            for slot in &mut q {
-                *slot *= inv;
-            }
+        let base = [
+            r.read_f32_le_bytes_msb()?,
+            r.read_f32_le_bytes_msb()?,
+            r.read_f32_le_bytes_msb()?,
+        ];
+        if !base.iter().all(|v| v.is_finite()) {
+            return Err(WireError::NonFiniteFloat);
         }
-        let siny_cosp = 2.0 * (q[3] * q[1] + q[0] * q[2]);
-        let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
-        let y_rad = siny_cosp.atan2(cosy_cosp).rem_euclid(std::f32::consts::TAU);
-        y_rad.is_finite().then_some(y_rad)
+        (base, None)
     } else {
-        None
+        let record = moves::TransportMove::decode(&bytes[..bytes.len().min(26)])?;
+        let Some(position) = record.position() else { return Ok(None) };
+        (position, record.yaw())
     };
-    Ok(Some(([x, y, z], yaw)))
+    Ok(moves::valid_position(position).then_some((position, yaw)))
 }
 
 /// Decode `UpdateNetworkInputActionsMsg::latest_move` world position (`DayZ_x64.exe!0x1407AD4F0`).
@@ -2264,26 +2212,7 @@ pub fn encode_latest_move_pose(
     w.write_bits_msb(dz_q, 16);
 
     if let Some(yaw) = yaw_radians.filter(|y| y.is_finite()) {
-        let mut q = quat_from_yaw(yaw);
-        let mut largest_idx = 0usize;
-        for i in 1..4 {
-            if q[i].abs() > q[largest_idx].abs() {
-                largest_idx = i;
-            }
-        }
-        if q[largest_idx] < 0.0 {
-            for slot in &mut q {
-                *slot = -*slot;
-            }
-        }
-        w.write_bits_msb(largest_idx as u32, 2);
-        for (i, &val) in q.iter().enumerate() {
-            if i == largest_idx {
-                continue;
-            }
-            let q_bits = ((val + 1.0) * (511.0 / 2.0)).round().clamp(0.0, 511.0) as u32;
-            w.write_bits_msb(q_bits, 9);
-        }
+        w.write_bits_msb(moves::pack_yaw(yaw), 29);
     }
 
     w.finish()

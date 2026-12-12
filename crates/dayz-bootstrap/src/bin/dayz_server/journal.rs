@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
     io::{self, Write},
-    net::{SocketAddr, SocketAddrV4},
+    net::SocketAddr,
     path::Path,
     rc::Rc,
 };
@@ -112,7 +112,7 @@ pub(super) fn matched_header_json(header: &MatchedControlHeader) -> serde_json::
 }
 
 pub(super) fn matched_control_event(
-    source: SocketAddrV4,
+    source: SocketAddr,
     header: MatchedControlHeader,
     disposition: MatchedControlDisposition,
     reply: Option<RawSendOutcome>,
@@ -131,18 +131,18 @@ pub(super) fn matched_control_event(
     Event {
         stage: "pending_join_matched_control",
         length: 24 + header.payload_length,
-        source: Some(source.into()),
+        source: Some(source),
         sha256: None,
         classification: Some(classification),
         matched_header: Some(matched_header_json(&header)),
     }
 }
 
-pub(super) fn client_disconnect_event(source: SocketAddrV4, close_flag: u8) -> Event {
+pub(super) fn client_disconnect_event(source: SocketAddr, close_flag: u8) -> Event {
     Event {
         stage: "pending_join_client_disconnect",
         length: 0,
-        source: Some(source.into()),
+        source: Some(source),
         sha256: None,
         classification: Some(if close_flag == 0 {
             "destroy_player_no_close"
@@ -153,11 +153,11 @@ pub(super) fn client_disconnect_event(source: SocketAddrV4, close_flag: u8) -> E
     }
 }
 
-pub(super) fn segmented_data_event(source: SocketAddrV4, summary: SegmentedMessageSummary) -> Event {
+pub(super) fn segmented_data_event(source: SocketAddr, summary: SegmentedMessageSummary) -> Event {
     Event {
         stage: "pending_join_segmented_data",
         length: summary.completed_compressed_len.unwrap_or(0) as usize,
-        source: Some(source.into()),
+        source: Some(source),
         sha256: None,
         classification: Some(summary.diagnostic_classification()),
         matched_header: None,
@@ -198,7 +198,7 @@ pub(super) fn manager_failure_event<N, R>(error: &ManagerError<N, R, &'static st
                 ReplyPacketUnavailable => "reply_packet_unavailable",
                 InvalidTicketFragment => "invalid_ticket_fragment",
                 SteamVerificationUnavailable => "steam_verification_unavailable",
-                UnsupportedExtendedAck => "unsupported_extended_ack",
+                InvalidExtendedAck => "invalid_extended_ack",
                 UnsupportedOrderedPayload => "unsupported_ordered_payload",
                 InvalidSegmentedData => "invalid_segmented_data",
             };
@@ -234,7 +234,7 @@ pub(super) fn manager_failure_event<N, R>(error: &ManagerError<N, R, &'static st
     Event {
         stage,
         length: 0,
-        source: Some(error.source.into()),
+        source: Some(error.source),
         sha256: None,
         classification: Some(classification),
         matched_header: None,

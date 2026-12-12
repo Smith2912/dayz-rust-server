@@ -6,25 +6,35 @@ use dayz_world::traversal::Feature;
 
 #[derive(Default, Debug)]
 pub(super) struct FieldState {
+    pub(super) roasting: HashMap<SessionId, u64>,
     pub(super) food_stages: HashMap<u64, FoodStageType>,
     pub(super) blood: HashMap<u64, BloodType>,
     pub(super) contaminated: HashSet<u64>,
     buried: HashMap<u64, u64>,
     traps: HashMap<u64, u64>,
     pub(super) deployed: HashSet<u64>,
-    plots: HashMap<u64, [Option<Crop>; 9]>,
+    pub(super) plots: HashMap<u64, Plot>,
+    pub(super) codes: HashMap<u64, CombinationLockState>,
     harvested: HashMap<u64, u64>,
 }
 
-use super::super::field_rules::{Crop, transfer};
+use super::super::field_rules::{Crop, Plot, decode_plot, encode_plot, transfer};
 
 impl FieldState {
+    pub(super) fn restore_plot(&mut self, oid: u64, data: &[u8], now: u64) {
+        if let Some(plot) = decode_plot(data, now) {
+            self.plots.insert(oid, plot);
+        }
+    }
+
     pub(super) fn locked(&self, oid: u64) -> bool {
         self.buried.contains_key(&oid)
             || self.deployed.contains(&oid)
             || self.plots.contains_key(&oid)
     }
     pub(super) fn remove(&mut self, oid: u64) {
+        self.roasting.retain(|_, o| *o != oid);
+        self.codes.remove(&oid);
         self.food_stages.remove(&oid);
         self.blood.remove(&oid);
         self.contaminated.remove(&oid);
@@ -158,6 +168,22 @@ impl Stage4Coordinator {
             return false;
         }
         let p = self.sessions[&sid].spawn_pos;
+        if matches!(id, 17 | 18 | 130 | 192) {
+            let Some(oid) = item.filter(|oid| self.session_hands_item.get(&sid) == Some(oid)) else {
+                return false;
+            };
+            let Some((nid, name)) = self.accessible(sid, oid) else {
+                return false;
+            };
+            let correct_device = if id == 192 {
+                name == "megaphone"
+            } else {
+                matches!(name.as_str(), "personalradio" | "baseradio")
+            };
+            return correct_device && (!matches!(id, 130 | 192)
+                || self.active_energy_items.get(&nid)
+                    .is_some_and(|power| power.switched_on && power.energy_remaining > 0.0));
+        }
         if kind == DrinkWaterSource && id == 159 {
             return hit.is_some_and(|h| {
                 close(p, h)
@@ -184,6 +210,28 @@ impl Stage4Coordinator {
                                         || name.contains("trough"))
                             }))
             });
+        }
+        if matches!(
+            kind,
+            Craft { .. }
+                | BuildOrDismantle { .. }
+                | CookOnStick
+                | IgniteFireplace
+                | ExtinguishFireplace
+        ) {
+            let needs_target = lookup_action_meta(id).is_some_and(|m| m.has_target);
+            if needs_target && target.and_then(|o| self.accessible(sid, o)).is_none() {
+                return false;
+            }
+            if id != 155
+                && !(id == 132 && item.is_none())
+                && item.and_then(|o| self.accessible(sid, o)).is_none()
+            {
+                return false;
+            }
+            if item.is_some() && item == target {
+                return false;
+            }
         }
         if matches!(id, 215 | 216) {
             return item
@@ -395,11 +443,54 @@ impl Stage4Coordinator {
                     .is_some_and(|v| v.switched_on);
                 self.execute_toggle_energy_item(server, sid, Some(device), None, on, now);
             }
-            79..=81 if item.contains("tent") || item.contains("trap") => {
+            79 | 80
+                if matches!(
+                    item,
+                    "fencekit" | "watchtowerkit" | "shelterkit" | "territoryflagkit"
+                ) =>
+            {
+                let class = match item {
+                    "fencekit" => "Fence",
+                    "watchtowerkit" => "Watchtower",
+                    "shelterkit" => "ShelterSite",
+                    _ => "TerritoryFlag",
+                };
+                self.usable_supply(sid, oid)?;
+                let h = point.unwrap_or(ahead);
+                let pos = self.snap_pos_to_terrain(h[0], p[1], h[2]);
+                if !close(p, pos) || self.water_at(pos).is_some() {
+                    return None;
+                }
+                let nid = self
+                    .world_runtime
+                    .spawn_world_object(
+                        NetworkObjectSpec {
+                            kind: EntityKind::Item,
+                            shape: class.into(),
+                            position: pos,
+                            orientation: yaw_to_mat3(yaw),
+                            ..Default::default()
+                        },
+                        now,
+                    )
+                    .ok()?;
+                let new_oid = self.world_runtime.registry().get(nid)?.object_id;
+                let st = BaseStructureState::new(new_oid, class, pos, yaw);
+                self.field.deployed.insert(new_oid);
+                self.broadcast_base_structure_sync(server, nid, &st, Some(sid));
+                self.base_structures.insert(nid, st);
+                self.save_structure(nid);
+                self.force_replication_refresh = true;
+                consume = 1.;
+            }
+            79..=81 if (id != 81 && item.contains("tent")) || item.contains("trap") => {
                 let (nid, _) = held.as_ref()?;
                 let pos = point.unwrap_or(ahead);
                 let pos = self.snap_pos_to_terrain(pos[0], p[1], pos[2]);
-                if !close(p, pos) || self.field.locked(oid) {
+                if !close(p, pos)
+                    || self.field.locked(oid)
+                    || self.water_at(pos).is_some() && item.contains("tent")
+                {
                     return None;
                 }
                 self.relocate(
@@ -417,9 +508,9 @@ impl Stage4Coordinator {
                     let shape = &self.world_runtime.registry().get(*nid)?.shape;
                     let mut st = BaseStructureState::new(oid, shape, pos, yaw);
                     st.has_base = true;
-                    self.save_tent(&st);
                     self.broadcast_base_structure_sync(server, *nid, &st, Some(sid));
                     self.base_structures.insert(*nid, st);
+                    self.save_structure(*nid);
                 } else {
                     self.field.traps.insert(oid, now + 300_000);
                 }
@@ -463,7 +554,7 @@ impl Stage4Coordinator {
                     st.is_opened = !st.is_opened;
                     st.sync_parts_01 = i32::from(st.is_opened);
                     let snap = st.clone();
-                    self.save_tent(&snap);
+                    self.save_structure(nid);
                     self.broadcast_base_structure_sync(server, nid, &snap, Some(sid));
                 } else {
                     if !self.world_runtime.registry().children_of(nid).is_empty() {
@@ -475,7 +566,21 @@ impl Stage4Coordinator {
                     packed.has_base = false;
                     self.broadcast_base_structure_sync(server, nid, &packed, Some(sid));
                     if let Some(store) = self.world_store.as_mut() {
-                        store.remove(toid);
+                        let saved = *self.ce_persisted_ids.entry(nid).or_insert(toid);
+                        let _ = store.upsert(PersistedWorldObject {
+                            object_id: saved,
+                            kind: WorldObjectKind::DynamicLoot,
+                            classname: packed.classname,
+                            position: packed.position,
+                            yaw: packed.yaw,
+                            health01: self.item_health.get(&nid).copied().unwrap_or(100.) / 100.,
+                            state_flags: 0,
+                            payload: encode_world_container_payload(
+                                self.world_runtime.item_wetness(nid),
+                                None,
+                                &[],
+                            ),
+                        });
                         self.world_store_dirty = true;
                     }
                     self.field.deployed.remove(&toid);
@@ -625,6 +730,7 @@ impl Stage4Coordinator {
                 }
                 let plot = self.spawn_product("GardenPlot", pos, now)?;
                 self.field.plots.insert(plot, [None; 9]);
+                self.save_plot(plot, now);
                 if id == 86 {
                     wear = 3.;
                 }
@@ -639,11 +745,14 @@ impl Stage4Coordinator {
                 wear = 2.;
             }
             13..=15 | 88..=90 | 148 | 249..=251 if other.is_some() => {
+                if matches!(id,13..=15|88..=90|148) {
+                    self.usable_supply(sid, oid)?;
+                }
                 let slot = self
                     .field
                     .plots
                     .get_mut(&toid)?
-                    .get_mut(usize::try_from(component.unwrap_or(0)).ok()?)?;
+                    .get_mut(usize::try_from(component?).ok()?)?;
                 match id {
                     13 | 14 if slot.is_none() => {
                         *slot = Some(Crop::plant(item)?);
@@ -655,14 +764,22 @@ impl Stage4Coordinator {
                         if q.quantity < 100. || slot.as_ref()?.watered.is_some() {
                             return None;
                         }
-                        slot.as_mut()?.watered = Some(now);
                         self.set_volume(server, sid, nid, q.quantity - 100., now)?;
+                        self.field.plots.get_mut(&toid)?[component? as usize]
+                            .as_mut()?
+                            .watered = Some(now);
                     }
                     89 if item.contains("fertilizer") || item == "lime" => {
+                        if slot.as_ref()?.fertilized {
+                            return None;
+                        }
                         slot.as_mut()?.fertilized = true;
                         consume = 1.;
                     }
                     15 | 90 if item.contains("disinfect") || item.contains("spray") => {
+                        if slot.as_ref()?.treated {
+                            return None;
+                        }
                         slot.as_mut()?.treated = true;
                         consume = 1.;
                     }
@@ -722,6 +839,7 @@ impl Stage4Coordinator {
                 fp.has_ashes = false;
                 let snap = fp.clone();
                 self.broadcast_fireplace_sync(server, nid, &snap, Some(sid));
+                self.save_fire(nid);
                 wear = 1.;
             }
             78 | 144 if (id == 78 && cut) || (id == 144 && dig) => {
@@ -852,6 +970,9 @@ impl Stage4Coordinator {
             }
             _ => return None,
         }
+        if self.field.plots.contains_key(&toid) {
+            self.save_plot(toid, now);
+        }
         if consume > 0. || wear > 0. {
             let nid = held.as_ref()?.0;
             let all = consume > 0. && self.world_runtime.item_quantity(nid).is_none();
@@ -866,31 +987,38 @@ impl Stage4Coordinator {
         Some(())
     }
 
-    fn save_tent(&mut self, tent: &BaseStructureState) {
-        if let Some(store) = self.world_store.as_mut() {
-            let _ = store.upsert(PersistedWorldObject {
-                object_id: tent.entity_oid,
-                kind: WorldObjectKind::BaseStructure,
-                classname: tent.classname.clone(),
-                position: tent.position,
-                yaw: tent.yaw,
-                health01: 1.0,
-                state_flags: tent.sync_parts_01 as u32,
-                payload: encode_world_base_structure_payload(
-                    tent.sync_parts_01,
-                    0,
-                    0,
-                    0,
-                    true,
-                    tent.is_opened,
-                    None,
-                ),
-            });
-            self.world_store_dirty = true;
-        }
+    pub(super) fn save_plot(&mut self, oid: u64, now: u64) {
+        let Some(plot) = self.field.plots.get(&oid) else {
+            return;
+        };
+        let Some(obj) = self.world_runtime.registry().get_by_object_id(oid) else {
+            return;
+        };
+        let Some(store) = self.world_store.as_mut() else {
+            return;
+        };
+        let saved = *self.ce_persisted_ids.entry(obj.net_id).or_insert(oid);
+        self.world_store_dirty |= store
+            .upsert(PersistedWorldObject {
+                object_id: saved,
+                kind: WorldObjectKind::DynamicLoot,
+                classname: obj.shape.clone(),
+                position: obj.position,
+                yaw: 0.,
+                health01: 1.,
+                state_flags: 0,
+                payload: encode_plot(plot, now),
+            })
+            .is_ok();
     }
 
     pub(super) fn tick_field(&mut self, now: u64) {
+        let rain = self.environment.weather().rain > 0.35;
+        for plot in self.field.plots.values_mut() {
+            for crop in plot.iter_mut().flatten() {
+                crop.tick(now, rain);
+            }
+        }
         self.field.harvested.retain(|_, until| *until > now);
         let mut catches = Vec::new();
         self.field.traps.retain(|&oid, until| {
@@ -937,7 +1065,7 @@ impl Stage4Coordinator {
         Some(())
     }
 
-    fn set_volume<
+    pub(super) fn set_volume<
         I: DatagramIo,
         N: ControlNotifier,
         A: MissAdmissionPolicy,
@@ -957,6 +1085,7 @@ impl Stage4Coordinator {
                 .remove(&self.world_runtime.registry().get(nid)?.object_id);
         }
         self.broadcast_bubble_reliable_for_net_id(server, nid, Some(sid), &pkt);
+        self.save_ground_condition(nid, None);
         Some(())
     }
 

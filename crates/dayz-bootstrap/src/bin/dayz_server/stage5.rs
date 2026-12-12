@@ -1,3 +1,5 @@
+#[cfg(test)]
+use dayz_world::replication_wire::UpdateNetworkInputActionsMsg;
 use dayz_config::{
     beta_config::DedicatedServerConfig,
     spawnable_types::SpawnableTypesConfig,
@@ -31,9 +33,9 @@ use dayz_world::{
     replication_wire::{
         CreateDayZCreatureMsg, DAMAGE_VALUE_TYPE_BLOOD, DAMAGE_VALUE_TYPE_HEALTH,
         MSG_CREATE_VEHICLE, NetworkInputChunk, RELIABLE_COALESCE_MTU_BYTES, ReplicationMessage,
-        SJ_STAMINA, SJ_STAMINA_MISC, ScriptRpcMsg, SyncJunctureMsg, UpdateNetworkInputActionsMsg,
+        SJ_STAMINA, SJ_STAMINA_MISC, ScriptRpcMsg, SyncJunctureMsg,
         UpdatePersonMsg, UpdateVehicleMsg, WeatherInitMsg, WeatherPropertyInitMsg, WeatherStormMsg,
-        WeatherUpdateMsg, coalesce_framed_packets_into_mtu_batches, decode_latest_move_pos,
+        WeatherUpdateMsg, coalesce_framed_packets_into_mtu_batches,
         decode_message_packet,
     },
     wire_codec::{
@@ -46,7 +48,7 @@ use dayz_world::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddrV4,
+    net::SocketAddr,
     path::Path,
 };
 
@@ -86,10 +88,11 @@ pub(super) struct ActivePlayerSession {
     pub last_synced_unconscious: bool,
     pub last_synced_broken_legs: u8,
     pub last_synced_modifier_mask: i32,
-    pub source_addr: Option<SocketAddrV4>,
+    pub source_addr: Option<SocketAddr>,
     pub on_connect_sent: bool,
     pub voice_level: i32,
     pub von_muted: bool,
+    pub raised_megaphone: Option<u64>,
     pub last_input_ms: u64,
     pub spawn_protected_until_ms: u64,
     pub blocked_ids: HashSet<String>,
@@ -434,41 +437,30 @@ pub(super) fn input_actions_to_frame(msg: &UpdateNetworkInputActionsMsg) -> Play
     frame
 }
 
-/// Extracts chronological `(chunk_ts, dt_secs, PlayerInputFrame)` steps from a `.423`
-/// `UpdateNetworkInputActions(9)` sliding window, filtering out chunks at or before
-/// `prev_processed_ts` and falling back to `decode_latest_move_pos(&msg.latest_move)`
-/// on the newest chunk when `chunk.bit_400` is absent.
-#[allow(dead_code)]
-pub(super) fn input_actions_to_steps(
+#[cfg(test)]
+fn input_actions_to_steps(
     msg: &UpdateNetworkInputActionsMsg,
     prev_processed_ts: Option<u32>,
 ) -> Vec<(u32, f32, PlayerInputFrame)> {
-    let mut ordered: Vec<(u32, PlayerInputFrame)> = msg
-        .input_data
-        .chunks
-        .iter()
-        .filter_map(|chunk| {
-            let chunk_ts = msg
-                .input_data
-                .frame_or_timestamp
-                .wrapping_sub(chunk.chunk_id);
-            if let Some(prev) = prev_processed_ts
-                && (chunk_ts.wrapping_sub(prev) as i32) <= 0
-            {
-                return None;
-            }
-            let mut frame = PlayerInputFrame::idle(chunk_ts);
-            populate_frame_from_chunk(chunk, &mut frame);
-            Some((chunk_ts, frame))
-        })
-        .collect();
+    let window = super::input_window::InputWindow::new(msg, prev_processed_ts, None);
+    input_window_steps(&window, prev_processed_ts)
+}
 
-    ordered.sort_by(|(a, _), (b, _)| (a.wrapping_sub(*b) as i32).cmp(&0));
-    ordered.dedup_by_key(|(ts, _)| *ts);
-
+pub(super) fn input_window_steps(
+    window: &super::input_window::InputWindow<'_>,
+    prev_processed_ts: Option<u32>,
+) -> Vec<(u32, f32, PlayerInputFrame)> {
     let mut prev_ts = prev_processed_ts;
-    let mut steps: Vec<(u32, f32, PlayerInputFrame)> = Vec::with_capacity(ordered.len());
-    for (chunk_ts, frame) in ordered {
+    let mut steps: Vec<(u32, f32, PlayerInputFrame)> = Vec::with_capacity(window.chunks.len());
+    for &(chunk_ts, chunk) in &window.chunks {
+        let mut frame = PlayerInputFrame::idle(chunk_ts);
+        populate_frame_from_chunk(chunk, &mut frame);
+        if frame.latest_move_pos.is_none()
+            && let Some((pos, _)) = window.pose(chunk_ts)
+            && is_valid_chernarus_pos(pos)
+        {
+            frame.latest_move_pos = Some(Vec3::new(pos[0], pos[1], pos[2]));
+        }
         let dt_secs = prev_ts.map_or(1.0 / 30.0, |p| {
             let delta = (chunk_ts.wrapping_sub(p) as i32).max(1) as f32;
             if delta <= 10.0 {
@@ -479,15 +471,6 @@ pub(super) fn input_actions_to_steps(
         });
         prev_ts = Some(chunk_ts);
         steps.push((chunk_ts, dt_secs, frame));
-    }
-
-    if let Some((_, _, newest_frame)) = steps.last_mut()
-        && newest_frame.latest_move_pos.is_none()
-        && !msg.latest_move.is_empty()
-        && let Ok(Some(pos)) = decode_latest_move_pos(&msg.latest_move)
-        && is_valid_chernarus_pos(pos)
-    {
-        newest_frame.latest_move_pos = Some(Vec3::new(pos[0], pos[1], pos[2]));
     }
 
     steps
@@ -553,112 +536,7 @@ fn is_valid_persisted_loot_pos(
     true
 }
 
-/// Populates initial Central Economy loot items into `WorldReplicationRuntime` using exact
-/// `mapgroupproto.xml` + `mapgrouppos.xml` + `db/types.xml` placements when present (returning
-/// an active `CeLootSpawner` for periodic restocking), falling back to `CentralEconomySpawner`.
-///
-/// Restores persisted `world_objects.bin` entities first, quarantines legacy out-of-bounds/sunken
-/// `DynamicLoot` artifacts without disturbing `players.bin` or valid `DoorState`/`StashContainer`,
-/// and checks `restored_dynamic_loot_count` so restarts only top up missing quota up to
-/// `MAX_LIVE_MAPGROUP_LOOT` instead of double-spawning.
-const DR01_MAGIC: [u8; 4] = *b"DR01";
-const DR02_MAGIC: [u8; 4] = *b"DR02";
-
-#[allow(dead_code)]
-pub(super) fn encode_static_door_dr01_payload(building_oid: u64, doors: &[bool]) -> Vec<u8> {
-    let count = doors.len().min(256);
-    let mut out = Vec::with_capacity(14 + count);
-    out.extend_from_slice(&DR01_MAGIC);
-    out.extend_from_slice(&building_oid.to_le_bytes());
-    out.extend_from_slice(&(count as u16).to_le_bytes());
-    for &open in &doors[..count] {
-        out.push(u8::from(open));
-    }
-    out
-}
-
-/// Encode static building door open/closed flags together with known world positions of open doors
-/// so restored open doors immediately unlock `POLY_AREA_DOOR_CLOSED` navmesh polygons after restart.
-pub(super) fn encode_static_door_dr02_payload(
-    building_oid: u64,
-    doors: &[bool],
-    open_positions: &HashMap<(u64, usize), [f32; 3]>,
-) -> Vec<u8> {
-    let count = doors.len().min(256);
-    let mut pos_entries: Vec<(u16, [f32; 3])> = Vec::new();
-    for (idx, &open) in doors[..count].iter().enumerate() {
-        if open
-            && let Some(&pos) = open_positions.get(&(building_oid, idx))
-            && pos.iter().all(|v| v.is_finite())
-        {
-            pos_entries.push((idx as u16, pos));
-        }
-    }
-    let mut out = Vec::with_capacity(16 + count + pos_entries.len() * 14);
-    out.extend_from_slice(&DR02_MAGIC);
-    out.extend_from_slice(&building_oid.to_le_bytes());
-    out.extend_from_slice(&(count as u16).to_le_bytes());
-    for &open in &doors[..count] {
-        out.push(u8::from(open));
-    }
-    out.extend_from_slice(&(pos_entries.len() as u16).to_le_bytes());
-    for (idx, pos) in pos_entries {
-        out.extend_from_slice(&idx.to_le_bytes());
-        out.extend_from_slice(&pos[0].to_le_bytes());
-        out.extend_from_slice(&pos[1].to_le_bytes());
-        out.extend_from_slice(&pos[2].to_le_bytes());
-    }
-    out
-}
-
-pub(super) fn decode_static_door_dr01_payload(payload: &[u8]) -> Option<(u64, Vec<bool>)> {
-    if payload.len() < 14 || payload.get(0..4) != Some(&DR01_MAGIC) {
-        return None;
-    }
-    let building_oid = u64::from_le_bytes(payload[4..12].try_into().ok()?);
-    let count = usize::from(u16::from_le_bytes(payload[12..14].try_into().ok()?));
-    if count > 256 || payload.len() != 14 + count {
-        return None;
-    }
-    let doors = payload[14..].iter().map(|&b| b != 0).collect();
-    Some((building_oid, doors))
-}
-
-pub(super) fn decode_static_door_payload(
-    payload: &[u8],
-) -> Option<(u64, Vec<bool>, Vec<(usize, [f32; 3])>)> {
-    if let Some((oid, doors)) = decode_static_door_dr01_payload(payload) {
-        return Some((oid, doors, Vec::new()));
-    }
-    if payload.len() < 16 || payload.get(0..4) != Some(&DR02_MAGIC) {
-        return None;
-    }
-    let building_oid = u64::from_le_bytes(payload[4..12].try_into().ok()?);
-    let count = usize::from(u16::from_le_bytes(payload[12..14].try_into().ok()?));
-    if count > 256 || payload.len() < 16 + count {
-        return None;
-    }
-    let doors: Vec<bool> = payload[14..14 + count].iter().map(|&b| b != 0).collect();
-    let pos_count = usize::from(u16::from_le_bytes(
-        payload[14 + count..16 + count].try_into().ok()?,
-    ));
-    if pos_count > 256 || payload.len() != 16 + count + pos_count * 14 {
-        return None;
-    }
-    let mut positions = Vec::with_capacity(pos_count);
-    let mut off = 16 + count;
-    for _ in 0..pos_count {
-        let idx = usize::from(u16::from_le_bytes(payload[off..off + 2].try_into().ok()?));
-        let x = f32::from_le_bytes(payload[off + 2..off + 6].try_into().ok()?);
-        let y = f32::from_le_bytes(payload[off + 6..off + 10].try_into().ok()?);
-        let z = f32::from_le_bytes(payload[off + 10..off + 14].try_into().ok()?);
-        off += 14;
-        if idx < doors.len() && doors[idx] && x.is_finite() && y.is_finite() && z.is_finite() {
-            positions.push((idx, [x, y, z]));
-        }
-    }
-    Some((building_oid, doors, positions))
-}
+pub(super) use super::door_storage::*;
 
 #[derive(Debug)]
 pub(super) struct WorldRestoreResult {
@@ -667,7 +545,7 @@ pub(super) struct WorldRestoreResult {
     pub ce_spawner: Option<CeLootSpawner>,
     pub persisted_to_live: HashMap<u64, (NetId, u64)>,
     pub restored_static_doors: HashMap<u64, Vec<bool>>,
-    pub restored_open_door_positions: HashMap<(u64, usize), [f32; 3]>,
+    pub restored_door_positions: HashMap<(u64, usize), [f32; 3]>,
 }
 
 #[cfg(test)]
@@ -721,7 +599,7 @@ pub(super) fn spawn_ce_world_objects_with_restore(
     let mut quarantined_loot_ids: Vec<u64> = Vec::new();
     let mut persisted_to_live: HashMap<u64, (NetId, u64)> = HashMap::new();
     let mut restored_static_doors: HashMap<u64, Vec<bool>> = HashMap::new();
-    let mut restored_open_door_positions: HashMap<(u64, usize), [f32; 3]> = HashMap::new();
+    let mut restored_door_positions: HashMap<(u64, usize), [f32; 3]> = HashMap::new();
     let mut restored_loot_items: Vec<(String, [f32; 3], NetId)> = Vec::new();
 
     if let Some(store) = world_store.as_deref()
@@ -737,16 +615,16 @@ pub(super) fn spawn_ce_world_objects_with_restore(
                 }
                 WorldObjectKind::DoorState => {
                     has_door_state = true;
-                    if let Some((building_oid, doors, open_positions)) =
+                    if let Some((building_oid, doors, positions)) =
                         decode_static_door_payload(&obj.payload)
                     {
                         restored_static_doors.insert(building_oid, doors);
-                        for (door_idx, pos) in open_positions {
-                            restored_open_door_positions.insert((building_oid, door_idx), pos);
+                        for (door_idx, pos) in positions {
+                            restored_door_positions.insert((building_oid, door_idx), pos);
                         }
                         continue;
                     }
-                    if has_static_wrp_doors {
+                    if has_static_wrp_doors || obj.payload.starts_with(b"DR0") {
                         // Pre-baked static WRP map buildings already exist in the client map;
                         // never spawn duplicate network entities (especially not as StaticObject,
                         // which sends UpdateEntityAI(45) to a Building and crashes DayZ_x64.exe!0x1406F330F).
@@ -972,7 +850,7 @@ pub(super) fn spawn_ce_world_objects_with_restore(
         ce_spawner,
         persisted_to_live,
         restored_static_doors,
-        restored_open_door_positions,
+        restored_door_positions,
     }
 }
 

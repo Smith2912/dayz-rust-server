@@ -61,7 +61,7 @@ impl PlainPeerDatagram {
     pub fn submit_once(
         &self,
         socket: &std::net::UdpSocket,
-        destination: std::net::SocketAddrV4,
+        destination: std::net::SocketAddr,
     ) -> Result<crate::send::RawSendOutcome, crate::send::RawSendError> {
         crate::send::send_on_socket(socket, destination, self.bytes())
     }

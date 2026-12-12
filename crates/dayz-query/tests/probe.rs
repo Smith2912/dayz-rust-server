@@ -208,3 +208,28 @@ fn ipv6_loopback_queries_work_without_inventing_a_dayz_address_hint() {
     assert!(result.local.is_ipv6());
     assert_eq!(result.connect_address_hint, None);
 }
+
+#[test]
+fn public_responder_and_probe_complete_a_loopback_challenge() {
+    use dayz_query::responder::{Challenges, Request};
+    let (address, worker) = oracle(|socket| {
+        let challenges = Challenges::default();
+        let (first, peer) = receive(&socket);
+        let Request::Challenge(cookie) = challenges.classify(peer.ip(), 29, true, &first) else {
+            panic!("expected a cookie");
+        };
+        let reply = encode_reply(&Reply::Challenge(cookie)).unwrap();
+        socket.send_to(&reply, peer).unwrap();
+        let (retry, source) = receive(&socket);
+        assert_eq!(source, peer);
+        assert_eq!(
+            challenges.classify(peer.ip(), 30, true, &retry),
+            Request::Info
+        );
+        socket.send_to(INFO, peer).unwrap();
+    });
+    let result = probe_info(address, Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(result.exchanges.len(), 2);
+    assert_eq!(result.info, info());
+}

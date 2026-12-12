@@ -1,7 +1,9 @@
 mod action_manager;
 mod cli;
 mod dedicated;
+mod door_storage;
 mod field_rules;
+mod input_window;
 mod journal;
 mod metrics_http;
 mod observe;
@@ -116,6 +118,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         Mode::ImportJson(in_json_path, storage_dir) => {
             dedicated::run_import_json(&in_json_path, &storage_dir)
+        }
+        Mode::ImportVanilla(vanilla_storage_dir, rust_storage_dir) => {
+            dedicated::run_import_vanilla(&vanilla_storage_dir, &rust_storage_dir)
+        }
+        Mode::ExportVanilla(rust_storage_dir, vanilla_storage_dir) => {
+            dedicated::run_export_vanilla(&rust_storage_dir, &vanilla_storage_dir)
         }
         Mode::Run(run_args) => dedicated::run_dedicated(run_args),
     }

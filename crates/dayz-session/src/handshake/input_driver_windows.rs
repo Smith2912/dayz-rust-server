@@ -9,11 +9,11 @@ use super::{
     miss_admission::{MissAdmissionPolicy, MissPanicPhase},
 };
 use dayz_transport::{ReceiveError, ReceiveOutcome, WindowsReceiver};
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatagramPoll {
-    Received { source: SocketAddrV4, length: usize },
+    Received { source: SocketAddr, length: usize },
     WouldBlock,
     ZeroLengthDatagram,
 }
@@ -127,7 +127,7 @@ impl<I> WindowsInputDriver<I> {
     }
 }
 type NextDatagramOutcome<E> =
-    Result<Result<(SocketAddrV4, usize), DatagramPoll>, DriverReceiveError<E>>;
+    Result<Result<(SocketAddr, usize), DatagramPoll>, DriverReceiveError<E>>;
 
 impl<I: DatagramIo> WindowsInputDriver<I> {
     fn receive_next_datagram<N: ControlNotifier>(
@@ -262,13 +262,13 @@ mod tests {
         reads: usize,
         sends: usize,
         sent_len: usize,
-        sent_source: Option<SocketAddrV4>,
+        sent_source: Option<SocketAddr>,
     }
     impl ReplySink for FakeIo {
         type Error = &'static str;
         fn submit(
             &mut self,
-            source: SocketAddrV4,
+            source: SocketAddr,
             bytes: &[u8],
         ) -> Result<RawSendOutcome, Self::Error> {
             self.sends += 1;
@@ -298,7 +298,7 @@ mod tests {
     impl MissAdmissionPolicy for Policy {
         fn reserve(
             &mut self,
-            source: SocketAddrV4,
+            source: SocketAddr,
             bytes: &[u8],
         ) -> Result<MissDecision, MissPolicyError> {
             self.calls += 1;
@@ -584,7 +584,7 @@ mod tests {
         trace: Option<std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>>,
     }
     impl MissAdmissionPolicy for N159Policy {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             self.reserves += 1;
             if self.panic_on_reserve {
                 panic!("reserve fixture");
@@ -867,7 +867,7 @@ mod tests {
             .expect("fixture admission");
         let selected = Selection {
             id,
-            peer: HandshakePeer::from_ipv4(source(1)),
+            peer: HandshakePeer::from(source(1)),
             pending: PendingSelector(11),
         };
         owner
@@ -1000,7 +1000,7 @@ mod tests {
     }
     impl ReplySink for N160PacketIo {
         type Error = &'static str;
-        fn submit(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, _: SocketAddr, _: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.sends += 1;
             Ok(RawSendOutcome::WouldBlock)
         }
@@ -1064,7 +1064,7 @@ mod tests {
                 .unwrap();
             let selected = Selection {
                 id,
-                peer: HandshakePeer::from_ipv4(source(1)),
+                peer: HandshakePeer::from(source(1)),
                 pending: PendingSelector(11),
             };
             owner

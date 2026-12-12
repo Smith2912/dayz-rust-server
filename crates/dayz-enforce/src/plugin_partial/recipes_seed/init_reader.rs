@@ -607,7 +607,7 @@ pub(super) fn parse(
     limits: &BatchLimits,
     usage: &mut BatchUsage,
 ) -> Result<(RecipeState, Vec<HelperEvent>), BatchError> {
-    parse_impl(bytes, selector, limits, usage, None)
+    parse_impl(bytes, (selector.name, selector.member, selector.declaration.1), limits, usage, None)
 }
 #[derive(Default)]
 pub(super) struct MetadataUsage {
@@ -626,15 +626,28 @@ pub(super) fn parse_animated(
 ) -> Result<(RecipeState, Vec<HelperEvent>), BatchError> {
     parse_impl(
         bytes,
-        selector,
+        (selector.name, selector.member, selector.declaration.1),
         &limits.batch,
         usage,
         Some((limits, metadata, ids)),
     )
 }
+/// Read an isolated Init body without publishing or mutating plugin registration state.
+pub(crate) fn read_literal_init(bytes: &[u8], name: &str) -> Option<RecipeState> {
+    let limits = AnimationBatchLimits::default();
+    let (recipe, _) = parse_impl(
+        bytes,
+        (name, 0, 0),
+        &limits.batch,
+        &mut BatchUsage::default(),
+        Some((&limits, &mut MetadataUsage::default(), [1, 2])),
+    ).ok()?;
+    Some(recipe)
+}
+
 fn parse_impl(
     bytes: &[u8],
-    selector: &Selector,
+    (name, member, end): (&str, usize, usize),
     limits: &BatchLimits,
     usage: &mut BatchUsage,
     mut animation: Option<(&AnimationBatchLimits, &mut MetadataUsage, [i32; 2])>,
@@ -649,9 +662,9 @@ fn parse_impl(
     charge(
         usage,
         limits.max_string_bytes,
-        selector.name.len() + "RecipeBase default name".len(),
+        name.len() + "RecipeBase default name".len(),
     )?;
-    let mut recipe = RecipeState::base(selector.name, selector.member, selector.declaration.1);
+    let mut recipe = RecipeState::base(name, member, end);
     let mut events = Vec::new();
     loop {
         let (kind, token) = r.next().ok_or(BatchError::Unsupported)?;

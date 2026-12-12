@@ -151,16 +151,21 @@ impl CreatureAgent {
                 && (contact || distance <= (base + noise) * visibility)
                 && (py - y).abs() <= 3. + distance * 0.6
                 && (!infected || contact || !perception.obscured(self.position, p.position))
-                && ((distance <= 12.
-                    && nav.is_some_and(|nm| {
-                        nm.is_walkable_segment_clear(self.position, p.position, closed, open)
-                    }))
-                    || !colliders.is_some_and(|sc| {
-                        sc.segment_intersects_static(
-                            [x, y + 1.4, z],
-                            [px, py + 1.4 * visibility, pz],
-                        )
-                    }));
+                && !colliders.is_some_and(|sc| {
+                    let eye = [x, y + 1.4, z];
+                    let target = [px, py + 1.4 * visibility, pz];
+                    // A walkable doorway overrides an approximate building box,
+                    // but a solid mesh between the eyes and target still blocks sight.
+                    if distance <= 12.
+                        && nav.is_some_and(|nm| {
+                            nm.is_walkable_segment_clear(self.position, p.position, closed, open)
+                        })
+                    {
+                        sc.mesh_occludes(eye, target)
+                    } else {
+                        sc.segment_intersects_static(eye, target)
+                    }
+                });
             if fresh_hit || audible || visible {
                 best = Some(Goal {
                     player: Some(p.player_id),

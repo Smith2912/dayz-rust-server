@@ -49,6 +49,10 @@ Copy-Item -LiteralPath $probeExe -Destination $destProbe -Force
 Copy-Item -LiteralPath $licenseMit -Destination (Join-Path $outPath 'LICENSE-MIT') -Force
 Copy-Item -LiteralPath $licenseApache -Destination (Join-Path $outPath 'LICENSE-APACHE') -Force
 
+foreach ($doc in @('AUTH_AND_DISCOVERY.md', 'dayz_be_adapter.h')) {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\$doc") -Destination (Join-Path $outPath $doc) -Force
+}
+
 # 2. Stage watchdog launcher (start-rust-dayz-server.ps1)
 $watchdogScript = @'
 param(
@@ -59,6 +63,8 @@ param(
     [string]$BindIp = '0.0.0.0',
     [int]$GamePort = 2302,
     [int]$QueryPort = 27016,
+    [switch]$SteamPublic,
+    [string]$BattlEyeAdapter = '',
     [ValidateSet(0, 1, 2)]
     [int]$VerifySignatures = 2,
     [int]$MaxPlayers = 60,
@@ -113,6 +119,13 @@ $argsList.Add(('--verify-signatures={0}' -f $VerifySignatures))
 $argsList.Add(('--max-players={0}' -f $MaxPlayers))
 $argsList.Add(('--persistence-backups={0}' -f $PersistenceBackups))
 $argsList.Add('--steam-auth')
+if ($SteamPublic) {
+    $argsList.Add('--steam-public')
+}
+if (-not [string]::IsNullOrWhiteSpace($BattlEyeAdapter)) {
+    $adapterPath = (Resolve-Path -LiteralPath $BattlEyeAdapter).ProviderPath
+    $argsList.Add(('--battleye-adapter="{0}"' -f $adapterPath))
+}
 $argsList.Add(('--server-root="{0}"' -f $ServerRoot))
 if ($MetricsPort -gt 0) {
     $argsList.Add(('--metrics-bind={0}' -f $MetricsBind))
@@ -301,7 +314,7 @@ Standalone drop-in deployment package for `dayz-server.exe` targeting retail **D
 ## Contents
 
 - `dayz-server.exe` — Release dedicated server binary (`check`, `observe`, `run`, `export-json`, `import-json`)
-- `dayz-query-probe.exe` — UDP `A2S_INFO` / `A2S_RULES` / `A2S_PLAYER` query probe utility
+- `dayz-query-probe.exe` — Loopback UDP `A2S_INFO` probe
 - `start-rust-dayz-server.ps1` — Crash-restart watchdog launcher (2s..30s exponential backoff, clean `Ctrl+C` flush)
 - `install-windows-service.ps1` — Task Scheduler / NSSM registration helper (dry-run unless `-Apply` is passed)
 - `serverDZ.sample.cfg` — Sample server config (`verifySignatures = 2`, `metricsPort = 29480`, `persistenceBackups = 5`)
@@ -327,7 +340,7 @@ Standalone drop-in deployment package for `dayz-server.exe` targeting retail **D
    ```powershell
    .\dayz-query-probe.exe 127.0.0.1:27016
    ```
-6. Connect via **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with **BattlEye disabled** (BattlEye anti-cheat driver integration is not enabled).
+6. Connect via **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with **BattlEye disabled** for the default configuration. See [Authentication and Community discovery](AUTH_AND_DISCOVERY.md) before using `-SteamPublic` or `-BattlEyeAdapter`. A licensed adapter must be supplied separately.
 
 ## Live HTTP Metrics & Persistence Backups
 
@@ -352,6 +365,8 @@ $stagedNames = @(
     'serverDZ.sample.cfg'
     'BEServer_x64.sample.cfg'
     'README_DROPIN.md'
+    'AUTH_AND_DISCOVERY.md'
+    'dayz_be_adapter.h'
     'LICENSE-MIT'
     'LICENSE-APACHE'
 )

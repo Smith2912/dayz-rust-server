@@ -301,9 +301,6 @@ impl AdmissionGate {
         if entry.cancelled {
             return Err(AdmissionRejectReason::RequestCancelled);
         }
-        if entry.admitted {
-            return Err(AdmissionRejectReason::AlreadyAdmitted);
-        }
         if entry.request.local_key != origin.local_key {
             return Err(AdmissionRejectReason::LocalKeyMismatch);
         }
@@ -317,6 +314,18 @@ impl AdmissionGate {
         }
         if entry.provider_stream_closed {
             return Err(AdmissionRejectReason::ProviderStreamClosed);
+        }
+        // Steam may revoke an open ticket after the initial approval. Only
+        // the exact, still-open request above can revoke its authority.
+        if entry.steam == VerdictState::Approved
+            && let SteamVerdict::Rejected { code } = event.verdict
+        {
+            entry.steam = VerdictState::Rejected { code };
+            entry.admitted = false;
+            return Ok(AdmissionProgress::Denied);
+        }
+        if entry.admitted {
+            return Err(AdmissionRejectReason::AlreadyAdmitted);
         }
         if entry.steam != VerdictState::Pending {
             return Err(AdmissionRejectReason::DuplicateSteamVerdict);
@@ -522,6 +531,56 @@ mod tests {
             gate.try_admit(s1, 7),
             Err(AdmissionRejectReason::AlreadyAdmitted)
         );
+    }
+
+    #[test]
+    fn correlated_ticket_revocation_is_terminal_before_and_after_admission() {
+        for admitted in [false, true] {
+            let mut reg = SessionRegistry::new(1).unwrap();
+            let session = reg.admit(peer(1), ()).unwrap();
+            let mut gate = AdmissionGate::new(1, 1);
+            let req = gate.open_request(session, 7, 42).unwrap();
+            let event = |verdict| SteamVerdictEvent {
+                correlation: SteamResultCorrelation::Correlated(req),
+                reported_steam_id: 42,
+                verdict,
+            };
+            gate.apply_steam_verdict(event(SteamVerdict::Approved))
+                .unwrap();
+            if admitted {
+                gate.apply_content_verdict(ContentVerdictEvent {
+                    session,
+                    local_key: 7,
+                    expected_steam_id: 42,
+                    request_id: req.request_id,
+                    verdict: ContentVerdict::Approved,
+                })
+                .unwrap();
+                gate.try_admit(session, 7).unwrap();
+            }
+            let revoke = event(SteamVerdict::Rejected { code: 6 });
+            assert!(
+                gate.apply_steam_verdict(SteamVerdictEvent {
+                    reported_steam_id: 99,
+                    ..revoke
+                })
+                .is_err()
+            );
+            assert_eq!(gate.is_admitted(session), admitted);
+            assert_eq!(
+                gate.apply_steam_verdict(revoke),
+                Ok(AdmissionProgress::Denied)
+            );
+            assert!(!gate.is_admitted(session));
+            assert!(
+                gate.apply_steam_verdict(event(SteamVerdict::Approved))
+                    .is_err()
+            );
+            assert_eq!(
+                gate.try_admit(session, 7),
+                Err(AdmissionRejectReason::SteamDenied { code: 6 })
+            );
+        }
     }
 
     #[test]
