@@ -3,6 +3,7 @@ mod field;
 mod mobility;
 mod protection;
 use super::{
+    vehicle_world,
     action_manager::{
         CMD_ACTIONINT_INTERRUPT, DecodedUdt, PlayerActionState, ResolvedActionKind,
         WireInventoryLocation, decode_udt, encode_ack_accept, encode_action_interrupt,
@@ -97,7 +98,6 @@ use dayz_enforce::{
     encode_world_weapon_payload,
     vehicles::{
         VehicleDriverInput, VehicleKind, VehicleRuntimeState, decode_vehicle_payload,
-        encode_vehicle_payload,
     },
     world_storage::{
         AsyncWorldObjectStore, PersistedChildItem, PersistedWorldObject, WorldObjectKind,
@@ -1376,7 +1376,7 @@ impl Stage4Coordinator {
                 .map(|o| o.net_id)
                 .collect();
             for veh_nid in vehicle_candidates {
-                if !coord.vehicles.contains_key(&veh_nid)
+                if !restored.contains(&veh_nid)
                     && let Some(v) = equip_vehicle_from_spawnable_types(
                         &mut coord.world_runtime,
                         coord.world_store.as_mut(),
@@ -1388,6 +1388,7 @@ impl Stage4Coordinator {
                     let veh_oid = v.object_id;
                     coord.vehicles.insert(veh_nid, v);
                     coord.vehicle_by_object_id.insert(veh_oid, veh_nid);
+                    coord.persist_vehicle_state(veh_nid);
                 }
             }
         }
@@ -3257,7 +3258,8 @@ impl Stage4Coordinator {
             && let Some(v) = self.vehicles.get_mut(&veh_net_id)
         {
             v.remove_occupant(p_oid);
-            if seat_idx == 0 && v.engine_on {
+            if seat_idx == 0 {
+                self.vehicle_driver_inputs.remove(&veh_net_id);
                 v.stop_engine();
             }
         }
@@ -3331,6 +3333,9 @@ impl Stage4Coordinator {
 
     pub(super) fn shutdown_persistence(&mut self) {
         self.checkpoint_camp();
+        for id in self.vehicles.keys().copied().collect::<Vec<_>>() {
+            self.persist_vehicle_state(id);
+        }
         self.save_active_players_to_db();
         if let Some(db) = self.players_db.take() {
             db.shutdown_and_flush();
@@ -3377,7 +3382,25 @@ impl Stage4Coordinator {
             let mut remote_flag_packets: Vec<Vec<u8>> = Vec::new();
             for pkt in &batch.reliable_packets {
                 if let Ok(eid) = decode_uleb128(pkt, &mut 0) {
-                    if eid == MSG_CREATE_DAYZ_CREATURE {
+                    if matches!(eid, dayz_world::replication_wire::MSG_CREATE_CAR | dayz_world::replication_wire::MSG_CREATE_BOAT)
+                        && let Ok(ReplicationMessage::CreateCar(msg) | ReplicationMessage::CreateBoat(msg)) = ReplicationMessage::decode_framed(pkt)
+                        && let Some(v) = self.vehicle_by_object_id.get(&msg.vehicle.object_id).and_then(|id| self.vehicles.get(id))
+                    {
+                        let mut state = UpdateTransportMsg::lights_update(v.object_id, v.headlights_on);
+                        state.crew = Some(v.crew_network_ids());
+                        if v.spec.door_count > 0 {
+                            state.vehicle.animations = Some((0..v.spec.door_count)
+                                .map(|i| f32::from((v.parts.doors_open_mask >> i) & 1)).collect());
+                        }
+                        let packet = if v.kind == VehicleKind::Boat {
+                            ReplicationMessage::UpdateTransport(state)
+                        } else {
+                            ReplicationMessage::UpdateCar(state)
+                        };
+                        if let Ok(bytes) = packet.encode_framed() {
+                            remote_flag_packets.push(bytes);
+                        }
+                    } else if eid == MSG_CREATE_DAYZ_CREATURE {
                         self.creatures_replicated += 1;
                         if let Ok(ReplicationMessage::CreateDayZCreature(msg)) =
                             ReplicationMessage::decode_framed(pkt)
@@ -3998,23 +4021,6 @@ impl Stage4Coordinator {
         }
     }
 
-    fn vehicle_terrain_sample(&self, x: f32, z: f32) -> (f32, [f32; 3], bool) {
-        let Some(tf) = self.terrain.as_ref() else {
-            return (0.0, [0.0, 1.0, 0.0], false);
-        };
-        let h = tf.height_at(x, z).unwrap_or(0.0);
-        let is_water = h <= 0.05;
-        let h_px = tf.height_at(x + 1.0, z).unwrap_or(h);
-        let h_mx = tf.height_at(x - 1.0, z).unwrap_or(h);
-        let h_pz = tf.height_at(x, z + 1.0).unwrap_or(h);
-        let h_mz = tf.height_at(x, z - 1.0).unwrap_or(h);
-        let nx = (h_mx - h_px) * 0.5;
-        let nz = (h_mz - h_pz) * 0.5;
-        let ny = 1.0f32;
-        let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-4);
-        (h, [nx / len, ny / len, nz / len], is_water)
-    }
-
     fn ensure_vehicle_state(&mut self, net_id: NetId) -> Option<u64> {
         if let Some(v) = self.vehicles.get(&net_id) {
             return Some(v.object_id);
@@ -4033,12 +4039,18 @@ impl Stage4Coordinator {
             .iter()
             .filter_map(|&cid| {
                 let c = self.world_runtime.registry().get(cid)?;
-                let hp = self.item_health.get(&cid).copied().unwrap_or(1.0);
+                if !matches!(
+                    self.world_runtime.item_location(cid),
+                    Some(CreateLocation::Attachment { .. })
+                ) {
+                    return None;
+                }
+                let hp = self.item_health.get(&cid).copied().unwrap_or(100.0) / 100.0;
                 Some((c.object_id, c.shape.clone(), hp))
             })
             .collect();
         if !children.is_empty() {
-            v.parts.attached_items.clear();
+            v.parts = dayz_enforce::vehicles::VehiclePartsState::empty(&v.spec);
             for (coid, ccls, hp) in children {
                 v.parts.attach_part(&v.spec, coid, &ccls, hp);
             }
@@ -4054,16 +4066,19 @@ impl Stage4Coordinator {
         pos: [f32; 3],
         max_dist: f32,
     ) -> Option<(NetId, u64)> {
-        if let Some(toid) = target_oid.filter(|&o| o != 0)
-            && let Some(obj) = self
-                .world_runtime
-                .registry()
-                .get_by_object_id(toid)
-                .filter(|o| o.kind == EntityKind::Vehicle)
-        {
+        if let Some(toid) = target_oid.filter(|&o| o != 0) {
+            let obj = self.world_runtime.registry().get_by_object_id(toid)?;
+            if obj.kind != EntityKind::Vehicle
+                || !obj.is_active()
+                || (pos[0] - obj.position[0])
+                    .hypot(pos[2] - obj.position[2])
+                    .hypot(pos[1] - obj.position[1])
+                    > max_dist
+            {
+                return None;
+            }
             let net_id = obj.net_id;
-            let oid = self.ensure_vehicle_state(net_id)?;
-            return Some((net_id, oid));
+            return Some((net_id, self.ensure_vehicle_state(net_id)?));
         }
 
         // Index any directly spawned vehicles in world_runtime not yet tracked.
@@ -4159,15 +4174,17 @@ impl Stage4Coordinator {
             return;
         };
         let sync = match v.kind {
-            VehicleKind::Car | VehicleKind::Truck => encode_car_script_sync(
-                i32::from(v.horn_mode),
-                v.last_engine_sound_state,
-                i32::from(v.horn_mode),
-                v.brakes_pressed,
-                crash_severity == 1,
-                crash_severity >= 2,
-                false,
-            ),
+            VehicleKind::Car | VehicleKind::Truck | VehicleKind::Motorbike => {
+                encode_car_script_sync(
+                    i32::from(v.horn_mode),
+                    v.last_engine_sound_state,
+                    i32::from(v.horn_mode),
+                    v.brakes_pressed,
+                    crash_severity == 1,
+                    crash_severity >= 2,
+                    false,
+                )
+            }
             VehicleKind::Boat => encode_boat_script_sync(
                 v.engine_stalled_no_fuel_signal,
                 v.push_sound_active,
@@ -4175,7 +4192,6 @@ impl Stage4Coordinator {
                 crash_severity >= 2,
                 false,
             ),
-            VehicleKind::Motorbike => return,
         };
         if let Ok(pkt) = ReplicationMessage::UpdateEntityAiIncremental(
             UpdateEntityAiIncrementalMsg::script_sync(v.object_id, sync),
@@ -4192,21 +4208,49 @@ impl Stage4Coordinator {
             return;
         };
         if let Some(store) = self.world_store.as_mut() {
-            let _ = store.upsert(PersistedWorldObject {
-                object_id: v.object_id,
+            let (payload, children) = vehicle_world::save(
+                &self.world_runtime,
+                &self.item_health,
+                &self.weapon_states,
+                &self.magazine_ammo,
+                vehicle_net_id,
+                v,
+            );
+            let result = store.upsert(PersistedWorldObject {
+                object_id: self
+                    .ce_persisted_ids
+                    .get(&vehicle_net_id)
+                    .copied()
+                    .unwrap_or(v.object_id),
                 kind: WorldObjectKind::Vehicle,
                 classname: v.classname.clone(),
                 position: v.position,
                 yaw: v.yaw,
                 health01: v.chassis_health01,
                 state_flags: u32::from(v.parts.doors_open_mask),
-                payload: encode_vehicle_payload(v),
+                payload,
             });
-            self.world_store_dirty = true;
+            if let Err(err) = result {
+                eprintln!("[vehicles] could not save {}: {err:?}", v.object_id);
+            } else {
+                // Otherwise nested cargo and attachments could also respawn as ground loot.
+                for child in children {
+                    if let Some(saved) = self.ce_persisted_ids.remove(&child) {
+                        store.remove(saved);
+                    }
+                }
+                self.world_store_dirty = true;
+            }
         }
     }
 
-    fn sync_seated_player_pose(&mut self, player_oid: u64, seat_pos: [f32; 3], yaw: f32, now_ms: u64) {
+    fn sync_seated_player_pose(
+        &mut self,
+        player_oid: u64,
+        seat_pos: [f32; 3],
+        yaw: f32,
+        now_ms: u64,
+    ) {
         let target_sess = self
             .sessions
             .values()
@@ -4216,13 +4260,9 @@ impl Stage4Coordinator {
             self.sync_mission_player_pose(&uid, seat_pos, Some(yaw));
             self.movement_validator
                 .register_player(u64::from(dpnid_u32), seat_pos);
-            let _ = self.world_runtime.update_player_state(
-                dpnid_u32,
-                seat_pos,
-                yaw,
-                0,
-                now_ms,
-            );
+            let _ = self
+                .world_runtime
+                .update_player_state(dpnid_u32, seat_pos, yaw, 0, now_ms);
             self.von_relay.update_peer_position(dpnid_u32, seat_pos);
             if let Some(sess_mut) = self.sessions.get_mut(&sid) {
                 sess_mut.spawn_pos = seat_pos;
@@ -4247,6 +4287,9 @@ impl Stage4Coordinator {
         let Some((veh_net_id, seat_idx)) = self.player_vehicle_seat.remove(&player_oid) else {
             return;
         };
+        if seat_idx == 0 {
+            self.vehicle_driver_inputs.remove(&veh_net_id);
+        }
         let mut engine_stopped = false;
         if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
             v.remove_occupant(player_oid);
@@ -4284,22 +4327,27 @@ impl Stage4Coordinator {
         component_idx: Option<i32>,
         now_ms: u64,
     ) -> &'static str {
-        let Some((player_oid, ppos, pyaw, current_veh_oid)) = self.sessions.get(&session).map(|s| {
-            (
-                s.world_object_id.unwrap_or(0),
-                s.spawn_pos,
-                s.spawn_yaw,
-                s.seated_vehicle_oid,
-            )
-        }) else {
+        let Some((player_oid, ppos, pyaw, current_veh_oid)) =
+            self.sessions.get(&session).map(|s| {
+                (
+                    s.world_object_id.unwrap_or(0),
+                    s.spawn_pos,
+                    s.spawn_yaw,
+                    s.seated_vehicle_oid,
+                )
+            })
+        else {
             return "vehicle_no_session";
         };
-        if player_oid == 0 {
-            return "vehicle_no_player_oid";
+        if player_oid == 0 || !self.can_act(session, 0) {
+            return "vehicle_cannot_act";
         }
 
         match kind {
             ResolvedActionKind::VehicleGetIn => {
+                if current_veh_oid.is_some() {
+                    return "vehicle_already_seated";
+                }
                 let Some((veh_net_id, veh_oid)) = self.find_vehicle_near(target_oid, ppos, 4.5)
                 else {
                     return "vehicle_get_in_missing";
@@ -4309,6 +4357,9 @@ impl Stage4Coordinator {
                     let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
                         return "vehicle_get_in_missing";
                     };
+                    if v.speed_ms.abs() > 3.0 {
+                        return "vehicle_moving";
+                    }
                     v.enter_seat(player_oid, pref)
                         .map(|idx| (idx, v.seat_world_position(idx), v.yaw))
                 };
@@ -4326,21 +4377,34 @@ impl Stage4Coordinator {
                 "vehicle_get_in"
             }
             ResolvedActionKind::VehicleGetOut => {
-                let Some((veh_net_id, _old_seat)) = self.player_vehicle_seat.remove(&player_oid)
+                let Some((veh_net_id, old_seat)) =
+                    self.player_vehicle_seat.get(&player_oid).copied()
                 else {
                     return "vehicle_not_seated";
                 };
+                if old_seat == 0 {
+                    self.vehicle_driver_inputs.remove(&veh_net_id);
+                }
                 let exit_res = {
                     let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
                         return "vehicle_get_out_missing";
                     };
-                    v.exit_seat(player_oid).map(|(seat_idx, pos, spd)| (seat_idx, pos, spd, v.yaw))
+                    v.exit_seat(player_oid)
+                        .map(|(seat_idx, pos, spd)| (seat_idx, pos, spd, v.yaw))
                 };
                 let Some((_seat_idx, mut exit_pos, eject_speed, veh_yaw)) = exit_res else {
                     return "vehicle_not_seated";
                 };
-                let (h, _, is_water) = self.vehicle_terrain_sample(exit_pos[0], exit_pos[2]);
-                exit_pos[1] = if is_water { h.max(0.0) } else { h };
+                self.player_vehicle_seat.remove(&player_oid);
+                if let Some(surface) = vehicle_world::surface(
+                    self.terrain.as_ref(),
+                    &self.static_building_colliders,
+                    exit_pos[1],
+                    exit_pos[0],
+                    exit_pos[2],
+                ) {
+                    exit_pos[1] = surface.water.unwrap_or(surface.bed);
+                }
                 if let Some(sess_mut) = self.sessions.get_mut(&session) {
                     sess_mut.seated_vehicle_oid = None;
                     sess_mut.seated_seat_index = None;
@@ -4356,6 +4420,11 @@ impl Stage4Coordinator {
                     {
                         sim.vitals.health = (sim.vitals.health - dmg).max(0.0);
                         sim.vitals.shock = (sim.vitals.shock + shock).min(100.0);
+                        if !sim.vitals.is_alive() {
+                            self.finalize_player_death(
+                                server, session, player_oid, player_oid, false, now_ms,
+                            );
+                        }
                     }
                     self.sync_session_vitals(server, session);
                 }
@@ -4378,6 +4447,9 @@ impl Stage4Coordinator {
                 let Some((next_idx, seat_pos, veh_yaw)) = switched else {
                     return "vehicle_seat_occupied";
                 };
+                if next_idx == 0 || self.player_vehicle_seat[&player_oid].1 == 0 {
+                    self.vehicle_driver_inputs.remove(&veh_net_id);
+                }
                 self.player_vehicle_seat
                     .insert(player_oid, (veh_net_id, next_idx));
                 if let Some(sess_mut) = self.sessions.get_mut(&session) {
@@ -4388,17 +4460,8 @@ impl Stage4Coordinator {
                 "vehicle_switch_seat"
             }
             ResolvedActionKind::VehicleStartEngine => {
-                let veh_net_id = if let Some((nid, seat_idx)) =
-                    self.player_vehicle_seat.get(&player_oid).copied()
-                {
-                    if seat_idx != 0 {
-                        return "vehicle_not_driver";
-                    }
-                    nid
-                } else if let Some((nid, _)) = self.find_vehicle_near(target_oid, ppos, 4.5) {
-                    nid
-                } else {
-                    return "vehicle_engine_missing";
+                let Some(&(veh_net_id, 0)) = self.player_vehicle_seat.get(&player_oid) else {
+                    return "vehicle_not_driver";
                 };
                 let (started, vpos) = {
                     let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
@@ -4416,7 +4479,7 @@ impl Stage4Coordinator {
                 }
             }
             ResolvedActionKind::VehicleStopEngine => {
-                let Some((veh_net_id, _)) = self.player_vehicle_seat.get(&player_oid).copied()
+                let Some((veh_net_id, 0)) = self.player_vehicle_seat.get(&player_oid).copied()
                 else {
                     return "vehicle_not_seated";
                 };
@@ -4433,39 +4496,44 @@ impl Stage4Coordinator {
                 else {
                     return "vehicle_fill_missing";
                 };
-                if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
-                    match action_id {
-                        204 => {
-                            v.fluids.fill_coolant(&v.spec, 5.0);
-                        }
-                        205 => {
-                            v.fluids.fill_oil(&v.spec, 2.0);
-                        }
-                        _ => {
-                            v.fluids.fill_fuel(&v.spec, 10.0);
-                        }
-                    }
-                }
-                if let Some(cont_oid) = main_item_oid.filter(|&o| o != 0) {
-                    self.apply_item_wear_or_consume(server, session, cont_oid, 250.0, true, 1.0, now_ms);
-                }
+                let Some((item, name)) =
+                    main_item_oid.and_then(|oid| self.accessible(session, oid))
+                else {
+                    return "vehicle_container_missing";
+                };
+                let Some(q) = self.world_runtime.item_quantity(item) else {
+                    return "vehicle_container_empty";
+                };
+                let Some(remaining) = self
+                    .vehicles
+                    .get_mut(&veh_net_id)
+                    .and_then(|v| vehicle_world::fill(v, action_id, &name, q.quantity))
+                else {
+                    return "vehicle_fluid_rejected";
+                };
+                self.set_volume(server, session, item, remaining, now_ms);
+                self.db_dirty = true;
                 self.persist_vehicle_state(veh_net_id);
                 "vehicle_fluid_filled"
             }
-            ResolvedActionKind::VehicleDoor { .. } => {
-                let resolved_nid = if let Some((nid, _)) =
-                    self.player_vehicle_seat.get(&player_oid).copied()
-                {
-                    Some(nid)
-                } else {
-                    self.find_vehicle_near(target_oid, ppos, 4.5).map(|x| x.0)
-                };
+            ResolvedActionKind::VehicleDoor { want_open, .. } => {
+                let resolved_nid =
+                    if let Some((nid, _)) = self.player_vehicle_seat.get(&player_oid).copied() {
+                        Some(nid)
+                    } else {
+                        self.find_vehicle_near(target_oid, ppos, 4.5).map(|x| x.0)
+                    };
                 let Some(veh_net_id) = resolved_nid else {
                     return "vehicle_door_missing";
                 };
                 let door_idx = component_idx.unwrap_or(0).clamp(0, 7) as u8;
                 let upd_pkt = if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
-                    let (_open, phases) = v.toggle_door(door_idx);
+                    if door_idx >= v.spec.door_count
+                        || ((v.parts.doors_open_mask >> door_idx) & 1 != 0) == want_open
+                    {
+                        return "vehicle_door_unchanged";
+                    }
+                    let (_, phases) = v.toggle_door(door_idx);
                     ReplicationMessage::UpdateVehicle(UpdateVehicleMsg {
                         object_id: v.object_id,
                         animations: Some(phases),
@@ -4488,7 +4556,7 @@ impl Stage4Coordinator {
                 "vehicle_door_toggled"
             }
             ResolvedActionKind::VehicleLights => {
-                let Some((veh_net_id, _)) = self.player_vehicle_seat.get(&player_oid).copied()
+                let Some((veh_net_id, 0)) = self.player_vehicle_seat.get(&player_oid).copied()
                 else {
                     return "vehicle_not_seated";
                 };
@@ -4502,7 +4570,7 @@ impl Stage4Coordinator {
                 "vehicle_lights_toggled"
             }
             ResolvedActionKind::VehicleHorn { long_horn } => {
-                let Some((veh_net_id, _)) = self.player_vehicle_seat.get(&player_oid).copied()
+                let Some((veh_net_id, 0)) = self.player_vehicle_seat.get(&player_oid).copied()
                 else {
                     return "vehicle_not_seated";
                 };
@@ -4520,29 +4588,56 @@ impl Stage4Coordinator {
                 let Some((veh_net_id, _)) = self.find_vehicle_near(target_oid, ppos, 4.5) else {
                     return "vehicle_push_missing";
                 };
-                let dir_xz = [pyaw.sin(), pyaw.cos()];
-                let tf_snap = {
-                    let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
-                        return "vehicle_push_missing";
-                    };
-                    // Sample terrain at predicted destination around push origin.
-                    let terrain = self.terrain.as_ref();
-                    let ori = v.push(dir_xz, 0.25, |x, z| {
-                        let Some(tf) = terrain else {
-                            return (0.0, [0.0, 1.0, 0.0], false);
-                        };
-                        let h = tf.height_at(x, z).unwrap_or(0.0);
-                        (h, [0.0, 1.0, 0.0], h <= 0.05)
-                    });
-                    (v.position, ori, v.kind == VehicleKind::Boat)
+                let Some(mut proposed) = self.vehicles.get(&veh_net_id).cloned() else {
+                    return "vehicle_push_missing";
                 };
+                if current_veh_oid.is_some()
+                    || proposed.has_any_occupant()
+                    || proposed.speed_ms.abs() > 0.5
+                {
+                    return "vehicle_push_occupied";
+                }
+                let old = proposed.body();
+                let boat = proposed.kind == VehicleKind::Boat;
+                let colliders = &self.static_building_colliders;
+                let mut valid = true;
+                let ori = proposed.push([pyaw.sin(), pyaw.cos()], 0.25, |x, z| {
+                    let Some(g) = vehicle_world::surface(
+                        self.terrain.as_ref(),
+                        colliders,
+                        old.position[1],
+                        x,
+                        z,
+                    ) else {
+                        valid = false;
+                        return (0., [0., 1., 0.], false);
+                    };
+                    let y = if boat {
+                        g.water.unwrap_or(g.bed)
+                    } else {
+                        g.bed
+                    };
+                    (y, [0., 1., 0.], g.water.is_some())
+                });
+                let next = proposed.body();
+                if !valid
+                    || (next.position[1] - old.position[1]).abs() > 0.5
+                    || vehicle_world::blocked(colliders, old, next)
+                    || self
+                        .vehicles
+                        .iter()
+                        .any(|(id, v)| *id != veh_net_id && next.overlaps(v.body()))
+                {
+                    return "vehicle_push_blocked";
+                }
                 let _ = self.world_runtime.update_entity_transform(
                     veh_net_id,
-                    tf_snap.0,
-                    Some(tf_snap.1),
+                    proposed.position,
+                    Some(ori),
                     now_ms,
                 );
-                if tf_snap.2 {
+                self.vehicles.insert(veh_net_id, proposed);
+                if boat {
                     self.broadcast_vehicle_netsync(server, veh_net_id, 0, Some(session));
                 }
                 self.persist_vehicle_state(veh_net_id);
@@ -4553,6 +4648,17 @@ impl Stage4Coordinator {
                     self.find_vehicle_near(target_oid.or(current_veh_oid), ppos, 4.5)
                 else {
                     return "vehicle_repair_missing";
+                };
+                let Some((tool_oid, _)) = main_item_oid
+                    .and_then(|oid| self.accessible(session, oid).map(|(_, name)| (oid, name)))
+                    .filter(|(_, name)| {
+                        matches!(
+                            name.as_str(),
+                            "blowtorch" | "tirerepairkit" | "epoxyputty" | "toolbox" | "wrench"
+                        )
+                    })
+                else {
+                    return "vehicle_repair_tool_missing";
                 };
                 if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
                     match action_id {
@@ -4567,9 +4673,14 @@ impl Stage4Coordinator {
                         }
                     }
                 }
-                if let Some(tool_oid) = main_item_oid.filter(|&o| o != 0) {
-                    self.apply_item_wear_or_consume(server, session, tool_oid, 0.0, false, 4.0, now_ms);
+                if let Some(v) = self.vehicles.get(&veh_net_id) {
+                    let health = v.chassis_health01.min(v.engine_health01);
+                    let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health, 1.);
+                    let _ = self
+                        .world_runtime
+                        .set_entity_health(veh_net_id, level, ruined, now_ms);
                 }
+                self.apply_item_wear_or_consume(server, session, tool_oid, 0.0, false, 4.0, now_ms);
                 self.persist_vehicle_state(veh_net_id);
                 "vehicle_repaired"
             }
@@ -4599,15 +4710,29 @@ impl Stage4Coordinator {
             return;
         }
         self.last_vehicle_tick_ms = now_ms;
-        let dt_secs = ((dt_ms as f32) / 1000.0).clamp(0.005, 0.25);
+        let dt_secs = (dt_ms as f32 / 1000.0).min(0.25);
 
-        let veh_ids: Vec<NetId> = self.vehicles.keys().copied().collect();
+        let mut veh_ids: Vec<NetId> = self.vehicles.keys().copied().collect();
+        veh_ids.sort_unstable();
+        let mut bodies: Vec<_> = veh_ids.iter().map(|id| self.vehicles[id].body()).collect();
         let mut dirty_persist: Vec<NetId> = Vec::new();
         let mut seat_syncs: Vec<(u64, [f32; 3], f32)> = Vec::new();
         let mut crash_injuries: Vec<(u64, f32, f32)> = Vec::new();
         let mut netsync_events: Vec<(NetId, u8)> = Vec::new();
 
-        for veh_net_id in veh_ids {
+        for (index, veh_net_id) in veh_ids.into_iter().enumerate() {
+            let driver = self.vehicles[&veh_net_id].driver_oid();
+            let fresh = driver.is_some_and(|oid| {
+                self.sessions.values().any(|s| {
+                    s.world_object_id == Some(oid)
+                        && s.seated_seat_index == Some(0)
+                        && now_ms.saturating_sub(s.last_input_ms) <= 500
+                        && self.can_act(s.session, 0)
+                })
+            });
+            if !fresh {
+                self.vehicle_driver_inputs.remove(&veh_net_id);
+            }
             let input = self
                 .vehicle_driver_inputs
                 .get(&veh_net_id)
@@ -4616,8 +4741,11 @@ impl Stage4Coordinator {
             let active = self.vehicles.get(&veh_net_id).is_some_and(|v| {
                 v.engine_on
                     || v.driver_oid().is_some()
-                    || v.speed_ms.abs() > 0.01
+                    || v.speed_ms != 0.
+                    || v.last_crash_ms != 0
                     || v.horn_mode != 0
+                    || v.push_sound_active
+                    || v.velocity[1].abs() > 0.01
             });
             if !active {
                 continue;
@@ -4627,25 +4755,51 @@ impl Stage4Coordinator {
                 let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
                     continue;
                 };
-                let out = v.step(dt_secs, input, |x, z| {
-                    let Some(tf) = terrain_ref else {
-                        return (0.0, [0.0, 1.0, 0.0], false);
-                    };
-                    let h = tf.height_at(x, z).unwrap_or(0.0);
-                    let h_px = tf.height_at(x + 1.0, z).unwrap_or(h);
-                    let h_mx = tf.height_at(x - 1.0, z).unwrap_or(h);
-                    let h_pz = tf.height_at(x, z + 1.0).unwrap_or(h);
-                    let h_mz = tf.height_at(x, z - 1.0).unwrap_or(h);
-                    let nx = (h_mx - h_px) * 0.5;
-                    let nz = (h_mz - h_pz) * 0.5;
-                    let len = (nx * nx + 1.0 + nz * nz).sqrt().max(1e-4);
-                    (h, [nx / len, 1.0 / len, nz / len], h <= 0.05)
-                });
-                let occ: Vec<(usize, u64, [f32; 3])> = v
-                    .seats
-                    .iter()
+                let colliders = &self.static_building_colliders;
+                let origin_y = v.position[1];
+                let seats = v.seats.clone();
+                let mut out = v.step_in_world(
+                    dt_secs,
+                    input,
+                    |x, z| vehicle_world::surface(terrain_ref, colliders, origin_y, x, z),
+                    |old, next| {
+                        vehicle_world::blocked(colliders, old, next)
+                            || bodies.iter().enumerate().any(|(i, other)| {
+                                i != index && next.overlaps(*other) && !old.overlaps(*other)
+                            })
+                    },
+                );
+                bodies[index] = v.body();
+                if out.crash_severity > 0 {
+                    v.last_crash_ms = now_ms;
+                } else if v.last_crash_ms != 0 && now_ms.saturating_sub(v.last_crash_ms) >= 250 {
+                    // Clear the one-shot impact sound, including on stopped vehicles.
+                    v.last_crash_ms = 0;
+                    out.netsync_dirty = true;
+                }
+                let occ: Vec<_> = seats
+                    .into_iter()
                     .enumerate()
-                    .filter_map(|(i, s)| s.map(|oid| (i, oid, v.seat_world_position(i))))
+                    .filter_map(|(i, s)| {
+                        let oid = s?;
+                        let mut pos = if out.crew_dirty {
+                            v.exit_world_position(i)
+                        } else {
+                            v.seat_world_position(i)
+                        };
+                        if out.crew_dirty
+                            && let Some(surface) = vehicle_world::surface(
+                                terrain_ref,
+                                colliders,
+                                origin_y,
+                                pos[0],
+                                pos[2],
+                            )
+                        {
+                            pos[1] = surface.water.unwrap_or(surface.bed);
+                        }
+                        Some((i, oid, pos))
+                    })
                     .collect();
                 (
                     out,
@@ -4657,6 +4811,24 @@ impl Stage4Coordinator {
                 )
             };
 
+            if outcome.crew_dirty {
+                self.vehicle_driver_inputs.remove(&veh_net_id);
+                for (_, oid, pos) in &occupants {
+                    self.player_vehicle_seat.remove(oid);
+                    if let Some(s) = self
+                        .sessions
+                        .values_mut()
+                        .find(|s| s.world_object_id == Some(*oid))
+                    {
+                        s.seated_vehicle_oid = None;
+                        s.seated_seat_index = None;
+                        s.fall_peak_y = None;
+                        s.fall_descending_ticks = 0;
+                    }
+                    seat_syncs.push((*oid, *pos, new_yaw));
+                }
+                self.broadcast_vehicle_crew_sync(server, veh_net_id, None);
+            }
             if outcome.moved {
                 let _ = self.world_runtime.update_entity_transform(
                     veh_net_id,
@@ -4665,32 +4837,37 @@ impl Stage4Coordinator {
                     now_ms,
                 );
                 self.movement_updates_broadcast += 1;
-                for (_idx, oid, seat_pos) in &occupants {
-                    seat_syncs.push((*oid, *seat_pos, new_yaw));
+                if !outcome.crew_dirty {
+                    for (_, oid, seat_pos) in &occupants {
+                        seat_syncs.push((*oid, *seat_pos, new_yaw));
+                    }
                 }
-                dirty_persist.push(veh_net_id);
+            }
+            if outcome.crash_severity > 0 || outcome.engine_overheated || outcome.netsync_dirty {
+                let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health01, 1.);
+                if self
+                    .world_runtime
+                    .registry()
+                    .get(veh_net_id)
+                    .is_some_and(|obj| {
+                        obj.global_health_level != level || obj.is_destroyed != ruined
+                    })
+                {
+                    let _ = self
+                        .world_runtime
+                        .set_entity_health(veh_net_id, level, ruined, now_ms);
+                }
             }
             if outcome.crash_severity > 0 {
-                let hlevel = if health01 <= 0.01 {
-                    4
-                } else if health01 <= 0.3 {
-                    3
-                } else if health01 <= 0.6 {
-                    2
-                } else if health01 <= 0.85 {
-                    1
-                } else {
-                    0
-                };
-                let _ = self.world_runtime.set_entity_health(
-                    veh_net_id,
-                    hlevel,
-                    health01 <= 0.01,
-                    now_ms,
-                );
-                for (_idx, oid, _) in &occupants {
+                for (_, oid, _) in &occupants {
                     crash_injuries.push((*oid, outcome.occupant_damage, outcome.occupant_shock));
                 }
+            }
+            if outcome.netsync_dirty
+                || outcome.crash_severity > 0
+                || ((outcome.moved || engine_on) && now_ms % 1000 < dt_ms)
+                || (outcome.moved && self.vehicles[&veh_net_id].speed_ms == 0.)
+            {
                 dirty_persist.push(veh_net_id);
             }
             if outcome.netsync_dirty {
@@ -5196,9 +5373,22 @@ impl Stage4Coordinator {
                     );
                     if let Some(snap) = decode_vehicle_payload(&persisted.payload) {
                         v.apply_persisted_snapshot(&snap);
+                        vehicle_world::restore(
+                            &mut self.world_runtime,
+                            &mut self.item_health,
+                            &mut self.weapon_states,
+                            &mut self.magazine_ammo,
+                            net_id,
+                            &mut v,
+                            &persisted.payload,
+                        );
+                        self.ce_persisted_ids.insert(net_id, persisted.object_id);
                     }
                     self.vehicles.insert(net_id, v);
                     self.vehicle_by_object_id.insert(live_oid, net_id);
+                    let health = self.vehicles[&net_id].engine_health01.min(self.vehicles[&net_id].chassis_health01);
+                    let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health, 1.);
+                    let _ = self.world_runtime.set_entity_health(net_id, level, ruined, 0);
                 }
                 WorldObjectKind::StashContainer => {
                     if let Some((wetness01, qty_opt, children)) =
@@ -5552,10 +5742,12 @@ impl Stage4Coordinator {
         if let Some(w) = self.weapon_states.get(&net_id) {
             self.item_health.insert(net_id, w.durability_hp);
         }
-        let in_player_inventory = matches!(
-            self.root_entity_of(net_id),
-            Some((_, EntityKind::DayZPlayer, _))
-        );
+        let root = self.root_entity_of(net_id);
+        if let Some((vehicle, EntityKind::Vehicle, _)) = root {
+            self.persist_vehicle_state(vehicle);
+            return;
+        }
+        let in_player_inventory = matches!(root, Some((_, EntityKind::DayZPlayer, _)));
         let Some(store) = self.world_store.as_mut() else {
             return;
         };
@@ -9202,7 +9394,8 @@ impl Stage4Coordinator {
                                 && let Some(v) = self.vehicles.get_mut(&veh_net_id)
                             {
                                 v.remove_occupant(p_oid);
-                                if seat_idx == 0 && v.engine_on {
+                                if seat_idx == 0 {
+                                    self.vehicle_driver_inputs.remove(&veh_net_id);
                                     v.stop_engine();
                                 }
                             }
@@ -11311,7 +11504,8 @@ impl Stage4Coordinator {
                         if mv.item_oid == 0 {
                             continue;
                         }
-                        if self.field_item_blocked(mv.item_oid, player_pos)
+                        if (!self.anti_cheat_enabled && !self.validate_vehicle_move(player_oid, player_pos, mv))
+                            || self.field_item_blocked(mv.item_oid, player_pos)
                             || (inv_payload.hand_event_id == Some(4)
                                 && (self.session_hands_item.get(&session) != Some(&mv.item_oid)
                                     || !matches!(mv.dst, WireInventoryLocation::Ground { .. })))
@@ -11360,6 +11554,31 @@ impl Stage4Coordinator {
                         if mv.item_oid == 0 {
                             continue;
                         }
+                        if mv.item_oid == player_oid {
+                            let action = if let WireInventoryLocation::Vehicle { parent_oid, idx, .. } = mv.dst {
+                                let kind = if self.player_vehicle_seat.contains_key(&player_oid) {
+                                    ResolvedActionKind::VehicleSwitchSeat
+                                } else {
+                                    ResolvedActionKind::VehicleGetIn
+                                };
+                                Some((kind, Some(parent_oid), Some(idx)))
+                            } else if matches!(mv.src, Some(WireInventoryLocation::Vehicle { .. })) {
+                                Some((ResolvedActionKind::VehicleGetOut, None, None))
+                            } else { None };
+                            if let Some((kind, target, idx)) = action {
+                                self.execute_vehicle_action(server, session, kind, None, target, idx, now_ms);
+                            }
+                            continue;
+                        }
+                        let previous_vehicle = self.vehicle_root(mv.item_oid);
+                        if let Some(root) = previous_vehicle {
+                            self.ensure_vehicle_state(root);
+                        }
+                        if let WireInventoryLocation::Attachment { parent_oid, .. } = mv.dst
+                            && let Some(root) = self.vehicle_root(parent_oid)
+                        {
+                            self.ensure_vehicle_state(root);
+                        }
                         let item_shape_opt = self
                             .world_runtime
                             .registry()
@@ -11383,39 +11602,6 @@ impl Stage4Coordinator {
                                 if w.attached_mag_oid == Some(mv.item_oid) {
                                     w.attached_mag_oid = None;
                                 }
-                            } else if self.vehicles.contains_key(&parent_net_id)
-                                || self
-                                    .world_runtime
-                                    .registry()
-                                    .get(parent_net_id)
-                                    .is_some_and(|o| o.kind == EntityKind::Vehicle)
-                            {
-                                let _ = self.ensure_vehicle_state(parent_net_id);
-                                let stalled = if let Some(v) = self.vehicles.get_mut(&parent_net_id) {
-                                    if v.parts.detach_part(&v.spec, mv.item_oid).is_none() {
-                                        v.parts.clear_part_by_classname(&v.spec, &item_cls);
-                                    }
-                                    if v.engine_on
-                                        && v.parts
-                                            .can_start_engine(
-                                                &v.spec,
-                                                v.engine_health01,
-                                                v.fluids.fuel_l,
-                                            )
-                                            .is_err()
-                                    {
-                                        v.stop_engine();
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                if stalled {
-                                    self.broadcast_vehicle_netsync(server, parent_net_id, 0, Some(session));
-                                }
-                                self.persist_vehicle_state(parent_net_id);
                             }
                         }
                         if let WireInventoryLocation::Attachment { parent_oid, .. } = &mv.dst
@@ -11437,68 +11623,6 @@ impl Stage4Coordinator {
                                 {
                                     w.attached_mag_oid = Some(mv.item_oid);
                                 }
-                            } else if self.vehicles.contains_key(&parent_net_id)
-                                || self
-                                    .world_runtime
-                                    .registry()
-                                    .get(parent_net_id)
-                                    .is_some_and(|o| o.kind == EntityKind::Vehicle)
-                            {
-                                let _ = self.ensure_vehicle_state(parent_net_id);
-                                let item_hp = self
-                                    .world_runtime
-                                    .registry()
-                                    .get_by_object_id(mv.item_oid)
-                                    .and_then(|o| self.item_health.get(&o.net_id).copied())
-                                    .unwrap_or(1.0);
-                                if let Some(v) = self.vehicles.get_mut(&parent_net_id) {
-                                    v.parts.attach_part(&v.spec, mv.item_oid, &item_cls, item_hp);
-                                }
-                                self.persist_vehicle_state(parent_net_id);
-                            }
-                        }
-                        if let WireInventoryLocation::Vehicle {
-                            parent_oid,
-                            item_oid,
-                            idx,
-                        } = &mv.dst
-                            && *parent_oid != 0
-                            && let Some((veh_net_id, veh_oid)) =
-                                self.find_vehicle_near(Some(*parent_oid), player_pos, 10.0)
-                            && {
-                                let crew_cand = if *item_oid != 0 { *item_oid } else { mv.item_oid };
-                                crew_cand == player_oid
-                                    || self.sessions.values().any(|s| s.world_object_id == Some(crew_cand))
-                            }
-                        {
-                            let crew_oid = if *item_oid != 0 { *item_oid } else { player_oid };
-                            let seat_res = self.vehicles.get_mut(&veh_net_id).and_then(|v| {
-                                v.enter_seat(crew_oid, Some((*idx).max(0) as usize))
-                                    .map(|sidx| (sidx, v.seat_world_position(sidx), v.yaw))
-                            });
-                            if let Some((sidx, spos, vyaw)) = seat_res {
-                                self.player_vehicle_seat.insert(crew_oid, (veh_net_id, sidx));
-                                if crew_oid == player_oid
-                                    && let Some(sess_mut) = self.sessions.get_mut(&session)
-                                {
-                                    sess_mut.seated_vehicle_oid = Some(veh_oid);
-                                    sess_mut.seated_seat_index = Some(sidx);
-                                }
-                                self.sync_seated_player_pose(crew_oid, spos, vyaw, now_ms);
-                                self.broadcast_vehicle_crew_sync(server, veh_net_id, Some(session));
-                            }
-                        } else if let Some(WireInventoryLocation::Vehicle {
-                            parent_oid,
-                            item_oid,
-                            ..
-                        }) = mv.src.as_ref()
-                            && *parent_oid != 0
-                        {
-                            let crew_cand = if *item_oid != 0 { *item_oid } else { mv.item_oid };
-                            if crew_cand == player_oid
-                                || self.sessions.values().any(|s| s.world_object_id == Some(crew_cand))
-                            {
-                                self.clear_player_from_vehicle(Some(server), crew_cand, false);
                             }
                         }
                         if let Some(item_net_id) = self
@@ -11520,9 +11644,39 @@ impl Stage4Coordinator {
                                 };
                                 self.throws.insert(item_net_id, (flight, player_pos[1]));
                             }
-                            let _ = self
-                                .world_runtime
-                                .move_inventory_item(item_net_id, loc, now_ms);
+                            // Use the server's old location, including for hand events
+                            // that omit a source. Change parts only after the move succeeds.
+                            let mounted = |location: Option<&CreateLocation>| match location {
+                                Some(CreateLocation::Attachment { parent_net_id, .. }) =>
+                                    self.vehicle_by_object_id.get(parent_net_id).copied(),
+                                _ => None,
+                            };
+                            let old_mount = mounted(self.world_runtime.item_location(item_net_id));
+                            let new_mount = mounted(Some(&loc));
+                            if let Ok(packet) = self.world_runtime.move_inventory_item(item_net_id, loc, now_ms) {
+                                if let Some(root) = old_mount && let Some(v) = self.vehicles.get_mut(&root) {
+                                    v.parts.detach_part(&v.spec, mv.item_oid);
+                                    if v.engine_on && v.parts.can_start_engine(
+                                        &v.spec, v.engine_health01, v.fluids.fuel_l,
+                                    ).is_err() {
+                                        v.stop_engine();
+                                        self.broadcast_vehicle_netsync(server, root, 0, Some(session));
+                                    }
+                                }
+                                if let Some(root) = new_mount && let Some(v) = self.vehicles.get_mut(&root)
+                                    && let Some(name) = item_shape_opt.as_deref()
+                                {
+                                    let hp = self.item_health.get(&item_net_id).copied().unwrap_or(100.) / 100.;
+                                    v.parts.attach_part(&v.spec, mv.item_oid, name, hp);
+                                }
+                                let next_vehicle = self.vehicle_root(mv.item_oid);
+                                if previous_vehicle.is_some() || next_vehicle.is_some() {
+                                    self.broadcast_bubble_reliable_for_net_id(server, item_net_id, Some(session), &packet);
+                                    for root in [previous_vehicle, next_vehicle].into_iter().flatten() {
+                                        self.persist_vehicle_state(root);
+                                    }
+                                }
+                            }
                             self.db_dirty = true;
                         }
                         match &mv.dst {
@@ -12443,6 +12597,141 @@ impl Stage4Coordinator {
         }
     }
 
+    fn vehicle_root(&self, oid: u64) -> Option<NetId> {
+        let obj = self.world_runtime.registry().get_by_object_id(oid)?;
+        let (root, kind, _) = self.root_entity_of(obj.net_id)?;
+        (kind == EntityKind::Vehicle).then_some(root)
+    }
+
+    fn validate_vehicle_move(
+        &self,
+        player: u64,
+        pos: [f32; 3],
+        mv: &super::action_manager::InventoryUdtMove,
+    ) -> bool {
+        use WireInventoryLocation::*;
+        let reg = self.world_runtime.registry();
+        let Some(item) = reg.get_by_object_id(mv.item_oid) else {
+            return !matches!(mv.dst, Vehicle { .. }) && !matches!(mv.src, Some(Vehicle { .. }));
+        };
+        for (src, loc) in [(true, mv.src.as_ref()), (false, Some(&mv.dst))] {
+            let Some(loc) = loc else { continue };
+            let parent = match loc {
+                Vehicle {
+                    parent_oid, idx, ..
+                } => {
+                    if !(0..=255).contains(idx)
+                        || !reg
+                            .get_by_object_id(*parent_oid)
+                            .is_some_and(|o| o.kind == EntityKind::Vehicle)
+                    {
+                        return false;
+                    }
+                    *parent_oid
+                }
+                Attachment { parent_oid, .. }
+                | Cargo { parent_oid, .. }
+                | ProxyCargo { parent_oid, .. } => *parent_oid,
+                _ => continue,
+            };
+            let Some(root) = self.vehicle_root(parent) else {
+                continue;
+            };
+            let Some(v) = reg.get(root) else { return false };
+            if !v.is_active()
+                || loc.item_oid().is_some_and(|oid| oid != mv.item_oid)
+                || (pos[0] - v.position[0])
+                    .hypot(pos[2] - v.position[2])
+                    .hypot(pos[1] - v.position[1])
+                    > 4.5
+            {
+                return false;
+            }
+            if mv.item_oid == player {
+                let Vehicle { idx, .. } = loc else {
+                    return false;
+                };
+                if src && self.player_vehicle_seat.get(&player) != Some(&(root, *idx as usize)) {
+                    return false;
+                }
+                if !src
+                    && !self.player_vehicle_seat.contains_key(&player)
+                    && self
+                        .vehicles
+                        .get(&root)
+                        .is_some_and(|v| v.speed_ms.abs() > 3.)
+                {
+                    return false;
+                }
+                if !src
+                    && (*idx as usize
+                        >= dayz_enforce::VehicleSpec::for_classname(&v.shape).seat_count
+                        || self
+                            .player_vehicle_seat
+                            .get(&player)
+                            .is_some_and(|(id, _)| *id != root)
+                        || self
+                            .vehicles
+                            .get(&root)
+                            .is_some_and(|v| v.seats[*idx as usize].is_some()))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if item.kind != EntityKind::Item {
+                return false;
+            }
+            if src && item.parent_net_id != reg.get_by_object_id(parent).map(|o| o.net_id) {
+                return false;
+            }
+            if parent == v.object_id
+                && let Attachment { slot, .. } = loc
+            {
+                if src {
+                    if !matches!(self.world_runtime.item_location(item.net_id), Some(CreateLocation::Attachment { slot_id, .. }) if slot_id == slot)
+                    {
+                        return false;
+                    }
+                } else {
+                    let spec = dayz_enforce::VehicleSpec::for_classname(&v.shape);
+                    if !dayz_enforce::VehiclePartsState::accepts(&spec, &item.shape) {
+                        return false;
+                    }
+                    let mut same_part = 0;
+                    for &id in reg.children_of(root) {
+                        if id == item.net_id {
+                            continue;
+                        }
+                        if let Some(CreateLocation::Attachment { slot_id, .. }) =
+                            self.world_runtime.item_location(id)
+                        {
+                            if slot_id == slot {
+                                return false;
+                            }
+                            if reg
+                                .get(id)
+                                .is_some_and(|o| o.shape.eq_ignore_ascii_case(&item.shape))
+                            {
+                                same_part += 1;
+                            }
+                        }
+                    }
+                    let limit = spec
+                        .default_attachments
+                        .iter()
+                        .filter(|c| c.eq_ignore_ascii_case(&item.shape))
+                        .count()
+                        .max(1);
+                    if same_part >= limit && !item.shape.eq_ignore_ascii_case("NivaWheel") {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn validate_inventory_udt_move(
         &mut self,
         requester_uid: &str,
@@ -12451,15 +12740,16 @@ impl Stage4Coordinator {
         player_pos: [f32; 3],
         mv: &super::action_manager::InventoryUdtMove,
     ) -> Result<Option<u64>, &'static str> {
+        if !self.validate_vehicle_move(player_oid, player_pos, mv) {
+            return Err("invalid vehicle location");
+        }
         let Some(player_nid) = player_net_id else {
             return Err("missing player entity");
         };
-        if matches!(mv.dst, WireInventoryLocation::Vehicle { .. })
-            || matches!(mv.src, Some(WireInventoryLocation::Vehicle { .. }))
+        if mv.item_oid == player_oid
+            && (matches!(mv.dst, WireInventoryLocation::Vehicle { .. })
+                || matches!(mv.src, Some(WireInventoryLocation::Vehicle { .. })))
         {
-            if mv.item_oid != 0 && mv.item_oid != player_oid {
-                return Err("vehicle seat transfer target mismatch");
-            }
             return Ok(None);
         }
         let item_obj = self
@@ -12530,7 +12820,7 @@ impl Stage4Coordinator {
                 }
                 return Ok(acquired_take);
             }
-            WireInventoryLocation::Vehicle { .. } => 0,
+            WireInventoryLocation::Vehicle { parent_oid, .. } => parent_oid,
             WireInventoryLocation::Unknown => {
                 if let Some(tid) = acquired_take {
                     self.gameplay_rpc.inventory_validator_mut().release_in_flight(tid);
@@ -13539,31 +13829,11 @@ impl Stage4Coordinator {
                                 .get(&veh_net_id)
                                 .map(|v| (v.seat_world_position(seat_idx), v.yaw))
                         {
-                            if seat_idx == 0 {
-                                let throttle = if last_frame.forward > 0.05 {
-                                    last_frame.forward.clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                let brake = if last_frame.forward < -0.05 {
-                                    (-last_frame.forward).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                let handbrake = last_frame.walk
-                                    || last_frame.requested_stance == Some(PlayerStance::Crouch);
-                                self.vehicle_driver_inputs.insert(
-                                    veh_net_id,
-                                    VehicleDriverInput {
-                                        throttle,
-                                        brake,
-                                        steer: last_frame.strafe.clamp(-1.0, 1.0),
-                                        handbrake,
-                                        shift_up: last_frame.sprint,
-                                        shift_down: false,
-                                        ..Default::default()
-                                    },
-                                );
+                            if seat_idx == 0 && self.can_act(session, 0)
+                                && self.vehicles[&veh_net_id].driver_oid() == world_oid
+                                && let Some(&(_, chunk)) = window.chunks.last()
+                            {
+                                self.vehicle_driver_inputs.insert(veh_net_id, vehicle_world::controls(last_frame, chunk));
                             }
                             self.sync_mission_player_pose(&uid, seat_pos, Some(veh_yaw));
                             self.movement_validator

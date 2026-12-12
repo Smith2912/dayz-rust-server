@@ -30,6 +30,10 @@ mod action_manager;
 mod field_rules;
 
 #[cfg(all(test, not(windows)))]
+#[path = "dayz_server/vehicle_world.rs"]
+mod vehicle_world;
+
+#[cfg(all(test, not(windows)))]
 #[path = "dayz_server/door_storage.rs"]
 mod door_storage;
 

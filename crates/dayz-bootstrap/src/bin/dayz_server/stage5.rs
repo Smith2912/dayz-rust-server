@@ -1370,6 +1370,9 @@ pub(super) fn slot_name_for_spawnable_attachment(
         return if ordinal % 2 == 0 { "Reflector_1_1" } else { "Reflector_2_1" };
     }
     if child.contains("wheel") {
+        if parent.starts_with("motorbike_") {
+            return if child.ends_with("_2") { "Motorbike_01_Wheel_2" } else { "Motorbike_01_Wheel_1" };
+        }
         if child.starts_with("nivawheel") || parent.contains("offroadhatchback") {
             return ["NivaWheel_1_1", "NivaWheel_1_2", "NivaWheel_2_1", "NivaWheel_2_2"][ordinal % 4];
         }
@@ -1529,7 +1532,7 @@ pub(super) fn equip_vehicle_from_spawnable_types(
     {
         return None;
     }
-    let attached = attach_spawnable_children_for_object(
+    attach_spawnable_children_for_object(
         world,
         veh_net_id,
         &obj.shape,
@@ -1538,25 +1541,15 @@ pub(super) fn equip_vehicle_from_spawnable_types(
         obj.object_id,
         now_ms,
     );
-    if attached == 0 {
-        return None;
-    }
     let yaw = obj.orientation[6].atan2(obj.orientation[8]);
     let mut v = VehicleRuntimeState::new_with_defaults(obj.object_id, obj.shape.clone(), obj.position, yaw);
-    v.parts.has_battery = false;
-    v.parts.battery_health01 = 0.0;
-    v.parts.has_ignition_plug = false;
-    v.parts.ignition_plug_health01 = 0.0;
-    v.parts.has_radiator = false;
-    v.parts.radiator_health01 = 0.0;
-    v.parts.headlight_bulbs = 0;
-    v.parts.wheel_healths.fill(0.0);
-    v.parts.attached_items.clear();
+    v.parts = dayz_enforce::vehicles::VehiclePartsState::empty(&v.spec);
 
     let children: Vec<(u64, String)> = world
         .registry()
         .children_of(veh_net_id)
         .iter()
+        .filter(|&&cid| matches!(world.item_location(cid), Some(CreateLocation::Attachment { .. })))
         .filter_map(|&cid| world.registry().get(cid).map(|c| (c.object_id, c.shape.clone())))
         .collect();
     for (coid, ccls) in children {

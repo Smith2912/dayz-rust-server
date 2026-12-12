@@ -1,6 +1,9 @@
-//! Authoritative Wave 2 vehicle simulation (`Car`, `Truck`, `Motorbike`, `Boat`):
-//! class specs matching retail DayZ `1.30`, parts & fluid validation, seating/crew management,
+//! Authoritative vehicle simulation (`Car`, `Truck`, `Motorbike`, `Boat`):
+//! class presets for DayZ `1.30`, parts & fluid validation, seating/crew management,
 //! terrain/water kinematics, crash & thermal damage, and compact `VH01` persistence payloads.
+
+mod physics;
+pub use physics::{Suspension, VehicleBody, VehicleSurface};
 
 pub const VEHICLE_PAYLOAD_TAG: [u8; 4] = *b"VH01";
 
@@ -365,6 +368,7 @@ pub struct VehiclePartsState {
     pub has_radiator: bool,
     pub radiator_health01: f32,
     pub wheel_healths: Vec<f32>,
+    pub wheel_oids: Vec<Option<u64>>,
     pub headlight_bulbs: u8,
     pub doors_open_mask: u8,
     pub attached_items: Vec<(u64, String, f32)>,
@@ -380,79 +384,98 @@ impl VehiclePartsState {
             has_radiator: spec.requires_radiator,
             radiator_health01: if spec.requires_radiator { 1.0 } else { 0.0 },
             wheel_healths: vec![1.0; spec.wheel_count],
+            wheel_oids: vec![None; spec.wheel_count],
             headlight_bulbs: if spec.kind == VehicleKind::Boat { 0 } else { 2 },
             doors_open_mask: 0,
             attached_items: Vec::new(),
         }
     }
 
+    /// A configured vehicle starts with only the parts actually rolled by CE.
+    pub fn empty(spec: &VehicleSpec) -> Self {
+        let mut parts = Self::default_for(spec);
+        parts.has_battery = false;
+        parts.battery_health01 = 0.;
+        parts.has_ignition_plug = false;
+        parts.ignition_plug_health01 = 0.;
+        parts.has_radiator = false;
+        parts.radiator_health01 = 0.;
+        parts.headlight_bulbs = 0;
+        parts.wheel_healths.fill(0.);
+        parts
+    }
+
+    pub fn accepts(spec: &VehicleSpec, name: &str) -> bool {
+        spec.default_attachments
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+            || (name.eq_ignore_ascii_case("NivaWheel")
+                && spec.default_attachments.contains(&"HatchbackWheel"))
+            || (spec.door_count > 0
+                && ["door", "hood", "trunk"]
+                    .iter()
+                    .any(|part| name.to_ascii_lowercase().contains(part)))
+    }
+
     pub fn attach_part(&mut self, spec: &VehicleSpec, oid: u64, classname: &str, health01: f32) {
+        if !Self::accepts(spec, classname) || !health01.is_finite() {
+            return;
+        }
         let h = health01.clamp(0.0, 1.0);
-        self.attached_items.retain(|(id, _, _)| *id != oid);
-        self.attached_items.push((oid, classname.to_owned(), h));
-        let low = classname.trim().to_ascii_lowercase();
+        self.detach_part(spec, oid);
+        let low = classname.to_ascii_lowercase();
         if low.contains("battery") {
             self.has_battery = true;
             self.battery_health01 = h;
-        } else if low.contains("sparkplug") || low.contains("glowplug") {
+        } else if classname.eq_ignore_ascii_case(spec.ignition_plug_kind) {
             self.has_ignition_plug = true;
             self.ignition_plug_health01 = h;
         } else if low.contains("radiator") {
             self.has_radiator = true;
             self.radiator_health01 = h;
-        } else if low.contains("headlight") {
+        } else if low.contains("headlight") && h > 0.01 {
             self.headlight_bulbs = self.headlight_bulbs.saturating_add(1).min(2);
-        } else if low.contains("wheel") && spec.wheel_count > 0 {
-            if let Some(slot) = self.wheel_healths.iter_mut().find(|w| **w <= 0.05) {
-                *slot = h.max(0.2);
-            } else if self.wheel_healths.len() < spec.wheel_count {
-                self.wheel_healths.push(h.max(0.2));
-            } else if let Some(min_w) = self
-                .wheel_healths
-                .iter_mut()
-                .min_by(|a, b| a.total_cmp(b))
-            {
-                *min_w = (*min_w).max(h);
-            }
+        } else if low.contains("wheel") {
+            let Some(i) = self.wheel_oids.iter().position(Option::is_none) else {
+                return;
+            };
+            self.wheel_oids[i] = Some(oid);
+            self.wheel_healths[i] = h;
         }
+        self.attached_items.push((oid, classname.to_owned(), h));
     }
 
     pub fn detach_part(&mut self, spec: &VehicleSpec, oid: u64) -> Option<String> {
-        let pos = self.attached_items.iter().position(|(id, _, _)| *id == oid)?;
-        let (_, cls, _) = self.attached_items.remove(pos);
-        self.clear_part_by_classname(spec, &cls);
+        let pos = self
+            .attached_items
+            .iter()
+            .position(|(id, _, _)| *id == oid)?;
+        let (_, cls, hp) = self.attached_items.remove(pos);
+        if let Some(i) = self.wheel_oids.iter().position(|id| *id == Some(oid)) {
+            self.wheel_oids[i] = None;
+            self.wheel_healths[i] = 0.;
+        } else if !cls.to_ascii_lowercase().contains("headlight") || hp > 0.01 {
+            self.clear_part_by_classname(spec, &cls);
+        }
         Some(cls)
     }
 
     pub fn clear_part_by_classname(&mut self, spec: &VehicleSpec, classname: &str) {
-        let low = classname.trim().to_ascii_lowercase();
+        let low = classname.to_ascii_lowercase();
+        let remaining = self
+            .attached_items
+            .iter()
+            .find(|(_, c, _)| c.eq_ignore_ascii_case(classname))
+            .map(|(_, _, hp)| *hp);
         if low.contains("battery") {
-            let still_has = self
-                .attached_items
-                .iter()
-                .any(|(_, c, h)| *h > 0.01 && c.to_ascii_lowercase().contains("battery"));
-            if !still_has {
-                self.has_battery = false;
-                self.battery_health01 = 0.0;
-            }
-        } else if low.contains("sparkplug") || low.contains("glowplug") {
-            let still_has = self.attached_items.iter().any(|(_, c, h)| {
-                let lc = c.to_ascii_lowercase();
-                *h > 0.01 && (lc.contains("sparkplug") || lc.contains("glowplug"))
-            });
-            if !still_has {
-                self.has_ignition_plug = false;
-                self.ignition_plug_health01 = 0.0;
-            }
+            self.has_battery = remaining.is_some();
+            self.battery_health01 = remaining.unwrap_or_default();
+        } else if classname.eq_ignore_ascii_case(spec.ignition_plug_kind) {
+            self.has_ignition_plug = remaining.is_some();
+            self.ignition_plug_health01 = remaining.unwrap_or_default();
         } else if low.contains("radiator") {
-            let still_has = self
-                .attached_items
-                .iter()
-                .any(|(_, c, h)| *h > 0.01 && c.to_ascii_lowercase().contains("radiator"));
-            if !still_has {
-                self.has_radiator = false;
-                self.radiator_health01 = 0.0;
-            }
+            self.has_radiator = remaining.is_some();
+            self.radiator_health01 = remaining.unwrap_or_default();
         } else if low.contains("headlight") {
             self.headlight_bulbs = self.headlight_bulbs.saturating_sub(1);
         } else if low.contains("wheel") && spec.wheel_count > 0 {
@@ -517,7 +540,9 @@ pub struct VehicleFluidsState {
 impl VehicleFluidsState {
     pub fn default_for(spec: &VehicleSpec) -> Self {
         Self {
-            fuel_l: (spec.fuel_capacity_l * 0.45).max(10.0).min(spec.fuel_capacity_l),
+            fuel_l: (spec.fuel_capacity_l * 0.45)
+                .max(10.0)
+                .min(spec.fuel_capacity_l),
             coolant_l: spec.coolant_capacity_l,
             oil_l: spec.oil_capacity_l,
             engine_temp_c: 20.0,
@@ -603,6 +628,7 @@ pub struct VehicleRuntimeState {
     pub roll: f32,
     pub velocity: [f32; 3],
     pub speed_ms: f32,
+    pub suspension: Suspension,
     pub rpm: f32,
     /// `0` = Reverse, `1` = Neutral, `2..=6` = Forward gears 1..5.
     pub gear: i8,
@@ -645,6 +671,7 @@ impl VehicleRuntimeState {
             roll: 0.0,
             velocity: [0.0; 3],
             speed_ms: 0.0,
+            suspension: Suspension::default(),
             rpm: 0.0,
             gear: 1,
             engine_on: false,
@@ -663,18 +690,14 @@ impl VehicleRuntimeState {
         }
     }
 
-    pub fn enter_seat(
-        &mut self,
-        player_oid: u64,
-        preferred_seat: Option<usize>,
-    ) -> Option<usize> {
+    pub fn enter_seat(&mut self, player_oid: u64, preferred_seat: Option<usize>) -> Option<usize> {
         if let Some(existing) = self.seat_of(player_oid) {
             return Some(existing);
         }
-        if let Some(idx) = preferred_seat
-            && idx < self.seats.len()
-            && self.seats[idx].is_none()
-        {
+        if let Some(idx) = preferred_seat {
+            if idx >= self.seats.len() || self.seats[idx].is_some() {
+                return None;
+            }
             self.seats[idx] = Some(player_oid);
             return Some(idx);
         }
@@ -703,9 +726,7 @@ impl VehicleRuntimeState {
         }?;
         self.seats[cur] = None;
         self.seats[next] = Some(player_oid);
-        if cur == 0 && next != 0 && self.engine_on && self.speed_ms.abs() < 0.2 {
-            // Keep engine idling; driverless vehicle coasts unless stopped.
-        }
+
         Some(next)
     }
 
@@ -745,14 +766,10 @@ impl VehicleRuntimeState {
             .get(seat_idx)
             .copied()
             .unwrap_or([0.0, 0.7, 0.0]);
-        let (sy, cy) = self.yaw.sin_cos();
-        let wx = local[0] * cy + local[2] * sy;
-        let wz = -local[0] * sy + local[2] * cy;
-        [
-            self.position[0] + wx,
-            self.position[1] + local[1],
-            self.position[2] + wz,
-        ]
+        let m = self.orientation_matrix();
+        std::array::from_fn(|i| {
+            self.position[i] + local[0] * m[i] + local[1] * m[i + 3] + local[2] * m[i + 6]
+        })
     }
 
     pub fn exit_world_position(&self, seat_idx: usize) -> [f32; 3] {
@@ -769,6 +786,9 @@ impl VehicleRuntimeState {
     }
 
     pub fn try_start_engine(&mut self) -> Result<(), &'static str> {
+        if self.chassis_health01 <= 0.01 {
+            return Err("chassis_ruined");
+        }
         match self
             .parts
             .can_start_engine(&self.spec, self.engine_health01, self.fluids.fuel_l)
@@ -802,7 +822,10 @@ impl VehicleRuntimeState {
     pub fn toggle_headlights(&mut self) -> bool {
         if !self.headlights_on && self.spec.requires_battery && !self.parts.has_battery {
             self.headlights_on = false;
-        } else if !self.headlights_on && self.parts.headlight_bulbs == 0 && self.kind != VehicleKind::Boat {
+        } else if !self.headlights_on
+            && self.parts.headlight_bulbs == 0
+            && self.kind != VehicleKind::Boat
+        {
             self.headlights_on = false;
         } else {
             self.headlights_on = !self.headlights_on;
@@ -839,12 +862,24 @@ impl VehicleRuntimeState {
         &mut self,
         dir_xz: [f32; 2],
         dt: f32,
-        terrain_fn: impl Fn(f32, f32) -> (f32, [f32; 3], bool),
+        mut terrain_fn: impl FnMut(f32, f32) -> (f32, [f32; 3], bool),
     ) -> [f32; 9] {
         let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1]).sqrt();
-        let nx = if len > 1e-4 { dir_xz[0] / len } else { self.yaw.sin() };
-        let nz = if len > 1e-4 { dir_xz[1] / len } else { self.yaw.cos() };
-        let step_dist = (if self.kind == VehicleKind::Boat { 1.4 } else { 0.85 }) * dt.clamp(0.05, 1.0);
+        let nx = if len > 1e-4 {
+            dir_xz[0] / len
+        } else {
+            self.yaw.sin()
+        };
+        let nz = if len > 1e-4 {
+            dir_xz[1] / len
+        } else {
+            self.yaw.cos()
+        };
+        let step_dist = (if self.kind == VehicleKind::Boat {
+            1.4
+        } else {
+            0.85
+        }) * dt.clamp(0.05, 1.0);
         self.position[0] += nx * step_dist;
         self.position[2] += nz * step_dist;
         let (h, normal, is_water) = terrain_fn(self.position[0], self.position[2]);
@@ -890,74 +925,26 @@ impl VehicleRuntimeState {
         let nx = normal[0];
         let ny = normal[1].max(0.2);
         let nz = normal[2];
-        let pitch_target = (-(nx * sy + nz * cy)).atan2(ny).clamp(-0.65, 0.65);
-        let roll_target = (nx * cy - nz * sy).atan2(ny).clamp(-0.55, 0.55);
+        let pitch_target = (nx * sy + nz * cy).atan2(ny).clamp(-0.65, 0.65);
+        let roll_target = (nz * sy - nx * cy).atan2(ny).clamp(-0.55, 0.55);
         self.pitch = pitch_target;
         self.roll = roll_target;
         self.orientation_matrix()
     }
 
-    /// Step authoritative physics, fuel/thermal state, water interaction, and crash detection.
-    pub fn step(
+    fn step_engine(
         &mut self,
         dt: f32,
-        input: VehicleDriverInput,
-        terrain_fn: impl Fn(f32, f32) -> (f32, [f32; 3], bool),
-    ) -> VehicleStepOutcome {
-        let dt = dt.clamp(0.005, 0.25);
-        let mut outcome = VehicleStepOutcome {
-            moved: false,
-            orientation: self.orientation_matrix(),
-            engine_stalled_no_fuel: false,
-            engine_overheated: false,
-            crash_severity: 0,
-            occupant_damage: 0.0,
-            occupant_shock: 0.0,
-            netsync_dirty: false,
-            crew_dirty: false,
-            lights_dirty: false,
-        };
-
-        let prev_brakes = self.brakes_pressed;
-        let prev_sound_state = self.last_engine_sound_state;
-        let prev_horn = self.horn_mode;
-        if input.horn_long {
-            self.horn_mode = 2;
-        } else if input.horn_short {
-            self.horn_mode = 1;
-        } else {
-            self.horn_mode = 0;
-        }
-
-        // Handle explicit gear shifts first.
-        if input.shift_up && self.gear < self.spec.forward_gears + 1 {
-            self.gear += 1;
-        }
-        if input.shift_down && self.gear > 0 {
-            self.gear -= 1;
-        }
-
-        let has_driver = self.driver_oid().is_some();
-        let throttle = if has_driver && self.engine_on {
-            input.throttle.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let reverse_want = if has_driver && self.engine_on {
-            input.brake.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let braking = if has_driver {
-            input.handbrake || (self.speed_ms > 0.6 && input.brake > 0.1) || (self.speed_ms < -0.6 && input.throttle > 0.1)
-        } else {
-            self.speed_ms.abs() > 0.05
-        };
-        self.brakes_pressed = braking && has_driver && self.kind != VehicleKind::Boat;
-
+        throttle: f32,
+        reverse_want: f32,
+        outcome: &mut VehicleStepOutcome,
+    ) {
         // Fuel consumption & automatic engine stall when empty or missing critical parts.
         if self.engine_on {
-            if let Err(_reason) = self.parts.can_start_engine(&self.spec, self.engine_health01, self.fluids.fuel_l) {
+            if let Err(_reason) =
+                self.parts
+                    .can_start_engine(&self.spec, self.engine_health01, self.fluids.fuel_l)
+            {
                 self.engine_on = false;
                 self.rpm = 0.0;
                 if self.fluids.fuel_l <= 0.05 {
@@ -988,94 +975,6 @@ impl VehicleRuntimeState {
             }
         }
 
-        // Auto-gear convenience when driver holds throttle/reverse from near rest.
-        if self.engine_on && has_driver {
-            if throttle > 0.05 && self.speed_ms >= -0.4 && self.gear <= 1 {
-                self.gear = 2;
-            } else if reverse_want > 0.05 && self.speed_ms <= 0.4 {
-                self.gear = 0;
-            }
-        }
-
-        let traction = self.parts.wheel_traction_factor(&self.spec);
-        let (_, cur_normal, cur_water) = terrain_fn(self.position[0], self.position[2]);
-        let (sy, cy) = self.yaw.sin_cos();
-        let slope_grade = (cur_normal[0] * sy + cur_normal[2] * cy).clamp(-0.85, 0.85);
-
-        let mut accel = 0.0f32;
-        if self.kind == VehicleKind::Boat {
-            let water_factor = if cur_water { 1.0 } else { 0.15 };
-            if self.engine_on && has_driver {
-                if throttle > 0.05 {
-                    accel += throttle * self.spec.engine_accel_ms2 * water_factor;
-                } else if reverse_want > 0.05 && self.speed_ms <= 0.5 {
-                    accel -= reverse_want * (self.spec.engine_accel_ms2 * 0.55) * water_factor;
-                }
-            }
-            if braking && has_driver {
-                accel -= self.speed_ms.signum() * self.spec.brake_decel_ms2;
-            }
-            // Hydrodynamic drag (high when grounded on shore).
-            let drag = if cur_water { 0.42 } else { 3.5 };
-            accel -= self.speed_ms * drag;
-        } else {
-            if self.engine_on && has_driver && traction > 0.01 {
-                if self.gear == 0 && reverse_want > 0.05 {
-                    accel -= reverse_want * self.spec.engine_accel_ms2 * 0.75 * traction;
-                } else if self.gear >= 2 && throttle > 0.05 {
-                    let speed_ratio = (self.speed_ms.max(0.0) / self.spec.max_speed_ms).clamp(0.0, 1.0);
-                    let torque = (1.0 - speed_ratio * 0.65).max(0.25);
-                    accel += throttle * self.spec.engine_accel_ms2 * traction * torque;
-                }
-            }
-            if input.handbrake {
-                accel -= self.speed_ms.signum() * (self.spec.brake_decel_ms2 * 1.25);
-            } else if braking {
-                accel -= self.speed_ms.signum() * self.spec.brake_decel_ms2;
-            }
-            // Gravity slope & rolling resistance.
-            accel -= slope_grade * 6.0;
-            let rolling = if has_driver { 0.14 } else { 0.85 };
-            accel -= self.speed_ms * rolling;
-        }
-
-        let prev_speed = self.speed_ms;
-        self.speed_ms = (self.speed_ms + accel * dt).clamp(-self.spec.max_reverse_ms, self.spec.max_speed_ms);
-        if self.speed_ms.abs() < 0.05 && throttle < 0.05 && reverse_want < 0.05 {
-            self.speed_ms = 0.0;
-        }
-
-        // Steering yaw rate proportional to velocity (with slight steer-on-spot allowance for boats).
-        if has_driver && input.steer.abs() > 0.02 {
-            let speed_for_steer = if self.kind == VehicleKind::Boat {
-                self.speed_ms.abs().max(1.5)
-            } else {
-                self.speed_ms.abs()
-            };
-            if speed_for_steer > 0.15 {
-                let steer_scale = (speed_for_steer / 5.0).min(1.0);
-                let dir_sign = if self.speed_ms < -0.1 { -1.0 } else { 1.0 };
-                self.yaw = (self.yaw + input.steer.clamp(-1.0, 1.0) * self.spec.turn_rate_rad_s * steer_scale * dir_sign * dt)
-                    .rem_euclid(std::f32::consts::TAU);
-            }
-        }
-
-        // Auto-select forward gear based on speed.
-        if self.engine_on && self.gear >= 2 && self.spec.forward_gears > 1 {
-            let frac = (self.speed_ms.max(0.0) / self.spec.max_speed_ms).clamp(0.0, 0.999);
-            self.gear = 2 + (frac * f32::from(self.spec.forward_gears)) as i8;
-        }
-
-        // Update RPM estimate.
-        self.rpm = if !self.engine_on {
-            0.0
-        } else {
-            let idle = (self.spec.max_rpm * 0.13).max(750.0);
-            let load_rpm = (self.speed_ms.abs() / self.spec.max_speed_ms.max(1.0)) * (self.spec.redline_rpm - idle)
-                + throttle * 950.0;
-            (idle + load_rpm).clamp(idle, self.spec.max_rpm)
-        };
-
         // Coolant thermal & overheating model (for water-cooled cars).
         if self.engine_on && self.spec.requires_radiator {
             let coolant_ok = self.parts.has_radiator
@@ -1097,83 +996,6 @@ impl VehicleRuntimeState {
         } else {
             self.fluids.engine_temp_c += (22.0 - self.fluids.engine_temp_c) * (dt * 0.08);
         }
-
-        // Advance position & check terrain/water collision.
-        let (nsy, ncy) = self.yaw.sin_cos();
-        self.velocity = [nsy * self.speed_ms, 0.0, ncy * self.speed_ms];
-        if self.speed_ms.abs() > 0.01 {
-            let next_x = self.position[0] + self.velocity[0] * dt;
-            let next_z = self.position[2] + self.velocity[2] * dt;
-            let (next_h, next_normal, next_water) = terrain_fn(next_x, next_z);
-            let next_y = if self.kind == VehicleKind::Boat && next_water {
-                next_h.max(0.0)
-            } else {
-                next_h
-            };
-
-            // Deep water stalls land vehicles when depth > 1.1m.
-            if self.kind != VehicleKind::Boat && next_water && next_h < -1.1 {
-                self.stop_engine();
-                self.engine_health01 = (self.engine_health01 - 0.25).max(0.0);
-                self.speed_ms *= 0.25;
-            }
-
-            // Cliff / wall / sudden impact detection.
-            let slope_cos = next_normal[1].clamp(-1.0, 1.0);
-            let slope_deg = slope_cos.acos().to_degrees();
-            if self.kind != VehicleKind::Boat && slope_deg > 48.0 && self.speed_ms.abs() > 6.5 {
-                let impact_speed = prev_speed.abs().max(self.speed_ms.abs());
-                self.speed_ms = 0.0;
-                self.velocity = [0.0; 3];
-                if impact_speed >= 15.0 {
-                    outcome.crash_severity = 2;
-                    self.chassis_health01 = (self.chassis_health01 - 0.28).max(0.0);
-                    self.engine_health01 = (self.engine_health01 - 0.22).max(0.0);
-                    if self.parts.has_radiator {
-                        self.parts.radiator_health01 = (self.parts.radiator_health01 - 0.35).max(0.0);
-                    }
-                    outcome.occupant_damage = 28.0;
-                    outcome.occupant_shock = 45.0;
-                } else {
-                    outcome.crash_severity = 1;
-                    self.chassis_health01 = (self.chassis_health01 - 0.12).max(0.0);
-                    outcome.occupant_damage = 10.0;
-                    outcome.occupant_shock = 18.0;
-                }
-            } else if self.kind == VehicleKind::Boat && !next_water && next_h > 0.45 && self.speed_ms.abs() > 4.0 {
-                // Beached boat hits shore gently/firmly.
-                self.position = [next_x, next_y, next_z];
-                self.speed_ms *= 0.2;
-                outcome.crash_severity = 1;
-                outcome.moved = true;
-            } else {
-                self.position = [next_x, next_y, next_z];
-                outcome.moved = true;
-            }
-            outcome.orientation = self.align_to_normal(next_normal);
-        } else {
-            let (h, normal, is_water) = terrain_fn(self.position[0], self.position[2]);
-            let target_y = if self.kind == VehicleKind::Boat && is_water {
-                h.max(0.0)
-            } else {
-                h
-            };
-            if (self.position[1] - target_y).abs() > 0.02 {
-                self.position[1] = target_y;
-                outcome.moved = true;
-            }
-            outcome.orientation = self.align_to_normal(normal);
-        }
-
-        if prev_brakes != self.brakes_pressed
-            || prev_sound_state != self.last_engine_sound_state
-            || prev_horn != self.horn_mode
-            || outcome.crash_severity > 0
-            || outcome.engine_stalled_no_fuel
-        {
-            outcome.netsync_dirty = true;
-        }
-        outcome
     }
 }
 
@@ -1392,7 +1214,8 @@ mod tests {
             [50.0, 0.0, 100.0],
             std::f32::consts::FRAC_PI_2,
         );
-        boat.try_start_engine().expect("boat starts without battery");
+        boat.try_start_engine()
+            .expect("boat starts without battery");
         assert_eq!(boat.enter_seat(0x1002, None), Some(0));
         let drive = VehicleDriverInput {
             throttle: 1.0,
