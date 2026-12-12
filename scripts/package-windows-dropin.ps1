@@ -1,14 +1,32 @@
-param(
+﻿param(
     [string]$OutputDir = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'local\dropin-bundle'),
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
+    [string]$TargetDir = '',
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 
-$rustExe = Join-Path $RepoRoot 'target\release\dayz-server.exe'
+$binDir = if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+    Join-Path $RepoRoot 'target\release'
+} else {
+    $TargetDir
+}
+$rustExe = Join-Path $binDir 'dayz-server.exe'
+$probeExe = Join-Path $binDir 'dayz-query-probe.exe'
 if (-not (Test-Path -LiteralPath $rustExe -PathType Leaf)) {
-    throw "Release binary missing: $rustExe (build with: cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server)"
+    throw "Release binary missing: $rustExe (build with: cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe)"
+}
+if (-not (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
+    throw "Release binary missing: $probeExe (build with: cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe)"
+}
+$licenseMit = Join-Path $RepoRoot 'LICENSE-MIT'
+$licenseApache = Join-Path $RepoRoot 'LICENSE-APACHE'
+if (-not (Test-Path -LiteralPath $licenseMit -PathType Leaf)) {
+    throw "License file missing: $licenseMit"
+}
+if (-not (Test-Path -LiteralPath $licenseApache -PathType Leaf)) {
+    throw "License file missing: $licenseApache"
 }
 
 $outPath = [IO.Path]::GetFullPath($OutputDir)
@@ -23,9 +41,13 @@ if (Test-Path -LiteralPath $outPath) {
 
 $utf8NoBom = [Text.UTF8Encoding]::new($false)
 
-# 1. Copy release dayz-server.exe binary
+# 1. Copy release binaries and licenses
 $destExe = Join-Path $outPath 'dayz-server.exe'
 Copy-Item -LiteralPath $rustExe -Destination $destExe -Force
+$destProbe = Join-Path $outPath 'dayz-query-probe.exe'
+Copy-Item -LiteralPath $probeExe -Destination $destProbe -Force
+Copy-Item -LiteralPath $licenseMit -Destination (Join-Path $outPath 'LICENSE-MIT') -Force
+Copy-Item -LiteralPath $licenseApache -Destination (Join-Path $outPath 'LICENSE-APACHE') -Force
 
 # 2. Stage watchdog launcher (start-rust-dayz-server.ps1)
 $watchdogScript = @'
@@ -274,22 +296,24 @@ $destBeCfg = Join-Path $outPath 'BEServer_x64.sample.cfg'
 $readmeDropin = @'
 # Rust DayZ Server — Windows Drop-In Bundle
 
-Standalone drop-in deployment package for `dayz-server.exe` (`1.30.164423` compatible).
+Standalone drop-in deployment package for `dayz-server.exe` targeting retail **DayZ `1.30.164446`**.
 
 ## Contents
 
 - `dayz-server.exe` — Release dedicated server binary (`check`, `observe`, `run`, `export-json`, `import-json`)
+- `dayz-query-probe.exe` — UDP `A2S_INFO` / `A2S_RULES` / `A2S_PLAYER` query probe utility
 - `start-rust-dayz-server.ps1` — Crash-restart watchdog launcher (2s..30s exponential backoff, clean `Ctrl+C` flush)
 - `install-windows-service.ps1` — Task Scheduler / NSSM registration helper (dry-run unless `-Apply` is passed)
 - `serverDZ.sample.cfg` — Sample server config (`verifySignatures = 2`, `metricsPort = 29480`, `persistenceBackups = 5`)
 - `BEServer_x64.sample.cfg` — Sample BattlEye RCON v2 config (replace `RConPassword` before enabling RCON)
+- `LICENSE-MIT` / `LICENSE-APACHE` — Dual open-source license files
 - `SHA256SUMS.txt` — SHA-256 verification manifest for all staged bundle files
 
 ## Quick Start
 
 1. Copy `serverDZ.sample.cfg` to `serverDZ.cfg` (and if enabling RCON, copy `BEServer_x64.sample.cfg` to `profiles\BattlEye\BEServer_x64.cfg` with a strong password).
-2. Ensure Steam client or Steamworks runtime (`steam_appid.txt` = `221100`) and retail `DayZServer` assets (`C:\Program Files (x86)\Steam\steamapps\common\DayZServer`) are present.
-3. Run offline check:
+2. Ensure your legal Steam **DayZ Server** installation (`C:\Program Files (x86)\Steam\steamapps\common\DayZServer`) is present for game assets (`dta/`, `addons/`, `mpmissions/`, `steamclient64.dll`).
+3. Run offline validation:
    ```powershell
    .\dayz-server.exe check "C:\Program Files (x86)\Steam\steamapps\common\DayZServer"
    ```
@@ -299,6 +323,11 @@ Standalone drop-in deployment package for `dayz-server.exe` (`1.30.164423` compa
      -ConfigPath .\serverDZ.cfg -MetricsPort 29480 -PersistenceBackups 5
    ```
    Optional mods: `-Mod "@CF;@VPPAdminTools"` and `-ServerMod "@MyServerMod"`.
+5. Verify query discovery:
+   ```powershell
+   .\dayz-query-probe.exe 127.0.0.1:27016
+   ```
+6. Connect via **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with **BattlEye disabled** (BattlEye anti-cheat driver integration is not enabled).
 
 ## Live HTTP Metrics & Persistence Backups
 
@@ -317,11 +346,14 @@ $destReadme = Join-Path $outPath 'README_DROPIN.md'
 # 6. Write SHA256SUMS.txt covering all staged files
 $stagedNames = @(
     'dayz-server.exe'
+    'dayz-query-probe.exe'
     'start-rust-dayz-server.ps1'
     'install-windows-service.ps1'
     'serverDZ.sample.cfg'
     'BEServer_x64.sample.cfg'
     'README_DROPIN.md'
+    'LICENSE-MIT'
+    'LICENSE-APACHE'
 )
 $sumLines = foreach ($name in $stagedNames) {
     $filePath = Join-Path $outPath $name

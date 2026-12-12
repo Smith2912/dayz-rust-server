@@ -29,6 +29,8 @@ Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_
 
 ## Quick Start (Windows LAN / Direct Connect)
 
+> **Download Prebuilt Binaries:** Early test builds (`dayz-server.exe` + `dayz-query-probe.exe`) are published on the [GitHub Releases](https://github.com/Smith2912/dayz-rust-server/releases) page.
+
 ### Prerequisites
 - Rust toolchain supporting Rust `2024` edition
 - A legal local installation of Steam **DayZ Server** (`1.30.164446`, e.g. `C:\Program Files (x86)\Steam\steamapps\common\DayZServer`) for retail map/PBO/XML/navmesh assets and `steam_api64.dll` / `steamclient64.dll`
@@ -174,7 +176,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ⏳ **TODO** — Multi-map support (Livonia / Enoch, Sakhalin, and custom Workshop terrains — removing remaining Chernarus `15360x15360` world-bounds assumptions)
 - ⏳ **TODO** — Linux dedicated server port (replacing Windows-only socket, `steam_api64.dll`, and console APIs)
 - 🟡 **PARTIAL / PLAYTEST** — Real multi-player (non-synthetic), multi-hour soak testing and performance profiling under load
-- ⏳ **TODO** — Turnkey drop-in release packaging
+- ✅ **DONE** — Windows x86_64 drop-in release packaging & GitHub Release workflow (`scripts/package-windows-dropin.ps1`, `.github/workflows/release.yml`)
 
 ---
 

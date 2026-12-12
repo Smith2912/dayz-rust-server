@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g., v0.1.0-alpha.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Publish Release (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "Release tag cannot be empty" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked -- --quiet
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
+
+      - name: Package Windows x86_64 bundle
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $bundleName = "dayz-rust-server-$tag-windows-x86_64"
+          $bundleDir = "dist\$bundleName"
+          New-Item -Path "dist" -ItemType Directory -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows-dropin.ps1 `
+            -OutputDir $bundleDir `
+            -Force
+          $zipPath = "dist\$bundleName.zip"
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash *$bundleName.zip" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $bundleName = "dayz-rust-server-$tag-windows-x86_64"
+          $zipPath = "dist\$bundleName.zip"
+          gh release view $tag --repo ${{ github.repository }} *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; skipping duplicate creation."
+            exit 0
+          }
+          $preArgs = @()
+          if ($tag -match '-') { $preArgs += '--prerelease' }
+          gh release create $tag $zipPath "dist\SHA256SUMS.txt" `
+            --repo ${{ github.repository }} `
+            --title "$tag — DayZ 1.30.164446 Rust Dedicated Server (Windows x86_64)" `
+            --generate-notes `
+            @preArgs
