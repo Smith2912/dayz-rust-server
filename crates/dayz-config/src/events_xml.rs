@@ -131,6 +131,18 @@ pub struct EventsConfig {
 impl EventsConfig {
     /// Parse `db/events.xml` into an [`EventsConfig`].
     pub fn parse(xml: &str) -> Result<Self, EventsXmlError> {
+        Self::parse_with_base(xml, None)
+    }
+
+    /// Missing fields inherit from the named event. Explicit children replace the list,
+    /// with attributes inherited by child type. Validate before mutating the database.
+    pub fn merge_partial_xml(&mut self, xml: &str) -> Result<usize, EventsXmlError> {
+        let overlay = Self::parse_with_base(xml, Some(self))?;
+        overlay.validate()?;
+        Ok(self.merge_overrides(&overlay))
+    }
+
+    fn parse_with_base(xml: &str, base: Option<&Self>) -> Result<Self, EventsXmlError> {
         if xml.len() > MAX_XML_BYTES {
             return Err(EventsXmlError::Xml(XmlError::InputTooLarge));
         }
@@ -179,8 +191,12 @@ impl EventsConfig {
                             let _ = cursor.read_cdata_slice()?;
                         }
                         _ => {
-                            let event =
-                                parse_event_stream(&mut cursor, &mut seen_attrs, &mut text_buf)?;
+                            let event = parse_event_stream(
+                                &mut cursor,
+                                &mut seen_attrs,
+                                &mut text_buf,
+                                base,
+                            )?;
                             let idx = events.len();
                             index.entry(event.name.clone()).or_insert(idx);
                             events.push(event);
@@ -319,6 +335,7 @@ fn parse_event_stream<'a>(
     cursor: &mut Cursor<'a>,
     seen_attrs: &mut Vec<&'a str>,
     text_buf: &mut String,
+    base: Option<&EventsConfig>,
 ) -> Result<EventDef, EventsXmlError> {
     let mut raw_name: Option<&'a str> = None;
     let (tag_name, self_closing) = cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
@@ -347,7 +364,11 @@ fn parse_event_stream<'a>(
         }
     };
 
+    let base = base.and_then(|cfg| cfg.get(&name));
     if self_closing {
+        if let Some(event) = base {
+            return Ok(event.clone());
+        }
         return Err(EventsXmlError::MissingField {
             event_name: name,
             field: "nominal",
@@ -368,6 +389,7 @@ fn parse_event_stream<'a>(
     let mut limit: Option<String> = None;
     let mut active: Option<bool> = None;
     let mut children = Vec::new();
+    let mut has_children = false;
 
     loop {
         cursor.skip_ws();
@@ -502,25 +524,36 @@ fn parse_event_stream<'a>(
                                     deletable: parse_flag_raw(
                                         &name,
                                         "deletable",
-                                        flag_attrs[0],
+                                        flag_attrs[0].or_else(|| {
+                                            base.map(|e| if e.flags.deletable { "1" } else { "0" })
+                                        }),
                                         text_buf,
                                     )?,
                                     init_random: parse_flag_raw(
                                         &name,
                                         "init_random",
-                                        flag_attrs[1],
+                                        flag_attrs[1].or_else(|| {
+                                            base.map(
+                                                |e| if e.flags.init_random { "1" } else { "0" },
+                                            )
+                                        }),
                                         text_buf,
                                     )?,
                                     remove_damaged: parse_flag_raw(
                                         &name,
                                         "remove_damaged",
-                                        flag_attrs[2],
+                                        flag_attrs[2].or_else(|| {
+                                            base.map(
+                                                |e| if e.flags.remove_damaged { "1" } else { "0" },
+                                            )
+                                        }),
                                         text_buf,
                                     )?,
                                 });
                             }
                         }
                         "children" => {
+                            has_children = true;
                             if !child_self_closing {
                                 parse_children_stream(
                                     cursor,
@@ -528,6 +561,7 @@ fn parse_event_stream<'a>(
                                     seen_attrs,
                                     text_buf,
                                     &mut children,
+                                    base,
                                 )?;
                             }
                         }
@@ -552,20 +586,50 @@ fn parse_event_stream<'a>(
     };
 
     Ok(EventDef {
-        nominal: nominal.ok_or_else(|| missing("nominal"))?,
-        min: min.ok_or_else(|| missing("min"))?,
-        max: max.ok_or_else(|| missing("max"))?,
-        lifetime: lifetime.ok_or_else(|| missing("lifetime"))?,
-        restock: restock.ok_or_else(|| missing("restock"))?,
-        safe_radius: safe_radius.ok_or_else(|| missing("saferadius"))?,
-        distance_radius: distance_radius.ok_or_else(|| missing("distanceradius"))?,
-        cleanup_radius: cleanup_radius.ok_or_else(|| missing("cleanupradius"))?,
-        secondary,
-        flags: flags.ok_or_else(|| missing("flags"))?,
-        position: position.ok_or_else(|| missing("position"))?,
-        limit: limit.ok_or_else(|| missing("limit"))?,
-        active: active.ok_or_else(|| missing("active"))?,
-        children,
+        nominal: nominal
+            .or_else(|| base.map(|e| e.nominal))
+            .ok_or_else(|| missing("nominal"))?,
+        min: min
+            .or_else(|| base.map(|e| e.min))
+            .ok_or_else(|| missing("min"))?,
+        max: max
+            .or_else(|| base.map(|e| e.max))
+            .ok_or_else(|| missing("max"))?,
+        lifetime: lifetime
+            .or_else(|| base.map(|e| e.lifetime))
+            .ok_or_else(|| missing("lifetime"))?,
+        restock: restock
+            .or_else(|| base.map(|e| e.restock))
+            .ok_or_else(|| missing("restock"))?,
+        safe_radius: safe_radius
+            .or_else(|| base.map(|e| e.safe_radius))
+            .ok_or_else(|| missing("saferadius"))?,
+        distance_radius: distance_radius
+            .or_else(|| base.map(|e| e.distance_radius))
+            .ok_or_else(|| missing("distanceradius"))?,
+        cleanup_radius: cleanup_radius
+            .or_else(|| base.map(|e| e.cleanup_radius))
+            .ok_or_else(|| missing("cleanupradius"))?,
+        secondary: secondary
+            .or_else(|| base.and_then(|e| e.secondary.clone()))
+            .filter(|v| !v.is_empty()),
+        flags: flags
+            .or_else(|| base.map(|e| e.flags))
+            .ok_or_else(|| missing("flags"))?,
+        position: position
+            .or_else(|| base.map(|e| e.position.clone()))
+            .ok_or_else(|| missing("position"))?,
+        limit: limit
+            .or_else(|| base.map(|e| e.limit.clone()))
+            .ok_or_else(|| missing("limit"))?,
+        active: active
+            .or_else(|| base.map(|e| e.active))
+            .ok_or_else(|| missing("active"))?,
+        children: if has_children {
+            children
+        } else {
+            base.map(|e| e.children.clone()).unwrap_or_default()
+        },
         name,
     })
 }
@@ -576,6 +640,7 @@ fn parse_children_stream<'a>(
     seen_attrs: &mut Vec<&'a str>,
     text_buf: &mut String,
     out: &mut Vec<EventChildDef>,
+    base: Option<&EventDef>,
 ) -> Result<(), EventsXmlError> {
     loop {
         cursor.skip_ws();
@@ -618,16 +683,26 @@ fn parse_children_stream<'a>(
                     if !self_closing {
                         cursor.skip_element_body("child", 3)?;
                     }
-                    let loot_max = parse_child_u32(event_name, "lootmax", attrs[0], text_buf)?;
-                    let loot_min = parse_child_u32(event_name, "lootmin", attrs[1], text_buf)?;
-                    let max = parse_child_u32(event_name, "max", attrs[2], text_buf)?;
-                    let min = parse_child_u32(event_name, "min", attrs[3], text_buf)?;
                     let raw_type = attrs[4].ok_or_else(|| EventsXmlError::MissingAttribute {
                         event_name: event_name.to_owned(),
                         element: "child",
                         attr: "type",
                     })?;
                     let type_name = unescape_entities(raw_type)?;
+                    let old =
+                        base.and_then(|e| e.children.iter().find(|c| c.type_name == type_name));
+                    let mut field = |key, raw: Option<&str>, inherited: Option<u32>| {
+                        if raw.is_none()
+                            && let Some(v) = inherited
+                        {
+                            return Ok(v);
+                        }
+                        parse_child_u32(event_name, key, raw, text_buf)
+                    };
+                    let loot_max = field("lootmax", attrs[0], old.map(|c| c.loot_max))?;
+                    let loot_min = field("lootmin", attrs[1], old.map(|c| c.loot_min))?;
+                    let max = field("max", attrs[2], old.map(|c| c.max))?;
+                    let min = field("min", attrs[3], old.map(|c| c.min))?;
                     out.push(EventChildDef {
                         loot_max,
                         loot_min,

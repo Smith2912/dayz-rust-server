@@ -11,6 +11,4 @@ path = "src/lib.rs"
 [dependencies]
 dayz-pbo = { path = "../dayz-pbo" }
 sha2.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true

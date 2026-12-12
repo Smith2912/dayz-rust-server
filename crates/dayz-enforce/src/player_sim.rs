@@ -29,6 +29,7 @@ const BLOB_MED2_MAGIC: [u8; 4] = *b"MED2";
 const BLOB_MED2_VERSION: u8 = 1;
 const BLOB_INV3_MAGIC: [u8; 4] = *b"INV3";
 const BLOB_INV3_VERSION: u8 = 1;
+const BLOB_INV3_WETNESS_VERSION: u8 = 2;
 
 /// Ground elevation and slope sampled from terrain heightfield at `(x, z)`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -360,6 +361,8 @@ pub struct PersistedInventoryItem {
     pub classname: String,
     pub location: PersistedItemLocation,
     pub health01: f32,
+    #[serde(default)]
+    pub wetness01: f32,
     pub quantity: Option<f32>,
     pub ammo_count: Option<u16>,
     pub chambered: bool,
@@ -1202,7 +1205,13 @@ impl PlayerEntityState {
                 });
             }
             payload.extend_from_slice(&BLOB_INV3_MAGIC);
-            payload.push(BLOB_INV3_VERSION);
+            // Preserve the original record layout for dry inventories.
+            let wet = self.persisted_inventory.iter().any(|i| i.wetness01 != 0.0);
+            payload.push(if wet {
+                BLOB_INV3_WETNESS_VERSION
+            } else {
+                BLOB_INV3_VERSION
+            });
             payload.extend_from_slice(&(self.persisted_inventory.len() as u16).to_le_bytes());
             for item in &self.persisted_inventory {
                 payload.extend_from_slice(&item.local_id.to_le_bytes());
@@ -1248,6 +1257,14 @@ impl PlayerEntityState {
                 payload.push(u8::from(item.is_jammed));
                 payload.push(u8::from(item.switched_on));
                 payload.extend_from_slice(&item.energy_remaining.unwrap_or(-1.0).to_le_bytes());
+                if wet {
+                    if !(0.0..=1.0).contains(&item.wetness01) {
+                        return Err(PlayerSimError::InvalidBlobPayload(
+                            "invalid inventory wetness",
+                        ));
+                    }
+                    payload.extend_from_slice(&item.wetness01.to_le_bytes());
+                }
             }
         }
         Ok(CharacterBlobV2::new(script_version, payload)?)
@@ -1370,7 +1387,7 @@ impl PlayerEntityState {
                 }
                 pos += 4;
                 let inv3_ver = read_u8(buf, &mut pos)?;
-                if inv3_ver != BLOB_INV3_VERSION {
+                if !matches!(inv3_ver, BLOB_INV3_VERSION | BLOB_INV3_WETNESS_VERSION) {
                     return Err(PlayerSimError::InvalidBlobPayload("unsupported INV3 version"));
                 }
                 let inv3_count = usize::from(read_u16(buf, &mut pos)?);
@@ -1417,7 +1434,19 @@ impl PlayerEntityState {
                     let switched_on = read_u8(buf, &mut pos)? != 0;
                     let energy_raw = read_f32(buf, &mut pos)?;
                     let energy_remaining = (energy_raw >= 0.0).then_some(energy_raw);
+                    let wetness01 = if inv3_ver == BLOB_INV3_WETNESS_VERSION {
+                        let wet = read_f32(buf, &mut pos)?;
+                        if !(0.0..=1.0).contains(&wet) {
+                            return Err(PlayerSimError::InvalidBlobPayload(
+                                "invalid inventory wetness",
+                            ));
+                        }
+                        wet
+                    } else {
+                        0.0
+                    };
                     persisted_inventory.push(PersistedInventoryItem {
+                        wetness01,
                         local_id,
                         parent_local_id,
                         classname,
@@ -2410,6 +2439,7 @@ mod tests {
         let mut sim = make_test_player();
         sim.persisted_inventory = vec![
             PersistedInventoryItem {
+                wetness01: 0.0,
                 local_id: 1,
                 parent_local_id: None,
                 classname: "TacticalShirt_Black".to_owned(),
@@ -2423,6 +2453,7 @@ mod tests {
                 energy_remaining: None,
             },
             PersistedInventoryItem {
+                wetness01: 0.0,
                 local_id: 2,
                 parent_local_id: Some(1),
                 classname: "M4A1".to_owned(),
@@ -2441,6 +2472,7 @@ mod tests {
                 energy_remaining: None,
             },
             PersistedInventoryItem {
+                wetness01: 0.0,
                 local_id: 3,
                 parent_local_id: Some(2),
                 classname: "Mag_STANAG_30Rnd".to_owned(),
@@ -2454,6 +2486,7 @@ mod tests {
                 energy_remaining: None,
             },
             PersistedInventoryItem {
+                wetness01: 0.0,
                 local_id: 4,
                 parent_local_id: None,
                 classname: "Roadflare".to_owned(),
@@ -2478,6 +2511,13 @@ mod tests {
         let decoded = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &blob)
             .expect("decode MED2+INV3 blob");
         assert_eq!(decoded.persisted_inventory, sim.persisted_inventory);
+
+        assert_eq!(blob.payload[inv3_pos + 4], BLOB_INV3_VERSION);
+        sim.persisted_inventory[0].wetness01 = 0.625;
+        let wet_blob = sim.to_blob_v2(0x6A).unwrap();
+        assert_eq!(wet_blob.payload[inv3_pos + 4], BLOB_INV3_WETNESS_VERSION);
+        let wet = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &wet_blob).unwrap();
+        assert_eq!(wet.persisted_inventory, sim.persisted_inventory);
 
         // Slicing off INV3 yields a valid legacy MED2-only blob with empty persisted_inventory.
         let med2_only = CharacterBlobV2::new(0x6A, blob.payload[..inv3_pos].to_vec())
