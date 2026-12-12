@@ -18,200 +18,149 @@ use crate::wire_codec::{
 };
 use std::collections::HashSet;
 
-pub const MSG_MESSAGES_BATCH: u32 = 3;
-pub const MSG_ASK_FOR_HIVE_UPDATE: u32 = 7;
-pub const MSG_ASK_FOR_HIVE_UPDATE_RESPONSE: u32 = 8;
-pub const MSG_UPDATE_NETWORK_INPUT_ACTIONS: u32 = 9;
-pub const MSG_MISSION_HEADER: u32 = 20;
-pub const MSG_SELECT_PLAYER: u32 = 21;
-pub const MSG_IMPACT_EFFECTS_SOURCES: u32 = 26;
-pub const MSG_IMPACT_EFFECTS_27: u32 = 27;
-pub const MSG_IMPACT_EFFECTS_28: u32 = 28;
-pub const MSG_FIRE_WEAPON: u32 = 29;
-pub const MSG_SYNC_JUNCTURE: u32 = 30;
-pub const MSG_NETWORK_MOVEMENT: u32 = 31;
-pub const MSG_DELETE_OBJECT: u32 = 32;
-pub const MSG_CREATE_VEHICLE: u32 = 35;
-pub const MSG_UPDATE_VEHICLE: u32 = 36;
-pub const MSG_UPDATE_POSITION_VEHICLE: u32 = 37;
-pub const MSG_BACKTRACKING_STATE_VEHICLE: u32 = 38;
-pub const MSG_CREATE_SHOT: u32 = 39;
-pub const MSG_UPDATE_SHOT: u32 = 40;
-pub const MSG_CREATE_OBJECT_DESTRUCTED: u32 = 42;
-pub const MSG_CREATE_WEAPON: u32 = 43;
-pub const MSG_CREATE_ENTITY_AI: u32 = 44;
-pub const MSG_UPDATE_ENTITY_AI: u32 = 45;
-pub const MSG_UPDATE_ENTITY_AI_INCREMENTAL: u32 = 46;
-pub const MSG_CREATE_PAWN: u32 = 48;
-pub const MSG_UPDATE_POSITION_PAWN_INCREMENTAL: u32 = 49;
-pub const MSG_UPDATE_PERSON: u32 = 51;
-pub const MSG_CREATE_DAYZ_PLAYER: u32 = 52;
-pub const MSG_UPDATE_DAYZ_PLAYER: u32 = 53;
-pub const MSG_BACKTRACKING_STATE_DAYZ_PLAYER: u32 = 54;
-pub const MSG_CREATE_DAYZ_CREATURE: u32 = 55;
-pub const MSG_UPDATE_DAYZ_CREATURE: u32 = 56;
-pub const MSG_UPDATE_DAYZ_CREATURE_INCREMENTAL: u32 = 57;
-pub const MSG_UPDATE_DAYZ_CREATURE_AI_INCREMENTAL: u32 = 58;
-pub const MSG_CREATE_TRANSPORT: u32 = 59;
-pub const MSG_UPDATE_TRANSPORT: u32 = 60;
-pub const MSG_UPDATE_POSITION_TRANSPORT_INCREMENTAL: u32 = 61;
-pub const MSG_CREATE_CAR: u32 = 62;
-pub const MSG_UPDATE_CAR: u32 = 63;
-pub const MSG_CREATE_BOAT: u32 = 64;
-pub const MSG_MISSION_PARAMS: u32 = 68;
-pub const MSG_VOICE_ON: u32 = 70;
-pub const MSG_SERVER_TIME: u32 = 85;
-pub const MSG_UPDATE_INVENTORY_ITEM: u32 = 97;
-pub const MSG_CREATE_BUILDING: u32 = 98;
-pub const MSG_UPDATE_BUILDING: u32 = 99;
-pub const MSG_INTERACT_BUILDING: u32 = 100;
-pub const MSG_SCRIPT_RPC: u32 = 101;
-pub const MSG_PAS_BROADCASTER_STATE: u32 = 105;
-pub const MSG_PAS_RECEIVER_STATE: u32 = 106;
-pub const MSG_TRANSMITTER_STATE: u32 = 107;
-pub const MSG_SHOT_EVENT: u32 = 110;
-pub const MSG_SHOT_EVENT_BATCH: u32 = 111;
-pub const MSG_FIREARM_DAMAGE: u32 = 113;
-pub const MSG_INVENTORY_COMMAND: u32 = 122;
-pub const MSG_WEATHER_INIT: u32 = 123;
-pub const MSG_WEATHER_UPDATE: u32 = 124;
-pub const MSG_WEATHER_WIND: u32 = 125;
-pub const MSG_WEATHER_STORM: u32 = 126;
-pub const MSG_WEATHER_PROPERTY: u32 = 127;
-pub const MSG_WEATHER_PROPERTY_INIT: u32 = 128;
-pub const MSG_REQUEST_RESPAWN: u32 = 131;
-pub const MSG_LOGOUT_REQUEST: u32 = 132;
-pub const MSG_LOGOUT_RESPONSE: u32 = 133;
-pub const MSG_VOICE_LEVEL: u32 = 139;
-/// Retail RTTI `NetworkMessageMuteAllRequest` (`144`).
-pub const MSG_VON_MUTE: u32 = 144;
-pub const MSG_MUTE_ALL_REQUEST: u32 = MSG_VON_MUTE;
-/// Retail RTTI `NetworkMessageAskForCrashServer` (`145`).
-pub const MSG_VON_DPID: u32 = 145;
-pub const MSG_ASK_FOR_CRASH_SERVER: u32 = MSG_VON_DPID;
-pub const MSG_BLOCK_PLAYERS_REQUEST: u32 = 146;
-pub const MSG_RESET_BLOCK_LIST_REQUEST: u32 = 147;
-pub const MSG_MUTE_PLAYERS_PLATFORM_REQUEST: u32 = 148;
-pub const MSG_RESET_MUTE_LIST_PLATFORM_REQUEST: u32 = 149;
+// Keep numeric constants and diagnostic names in the same table. A known
+// ID does not confer authority to send that message to the server.
+macro_rules! wire_ids {
+    ($lookup:ident, $ty:ty, $($name:ident = $value:literal,)+) => {
+        $(pub const $name: $ty = $value;)+
+        pub const fn $lookup(id: $ty) -> Option<&'static str> {
+            match id {
+                $($name => Some(stringify!($name)),)+
+                _ => None,
+            }
+        }
+    };
+}
 
-/// Verified retail `ERPCs` IDs (`3_Game\Enums\ERPCs.c` in `dta\scripts.pbo`).
-pub const ERPC_PB_START: i32 = -1;
-pub const ERPC_PB_END: i32 = -2;
-pub const ERPC_PB_SINGLEUSE_START: i32 = -3;
-pub const ERPC_PB_SINGLEUSE_END: i32 = -4;
-pub const ERPC_SYNC_ITEM_VAR: i32 = 0;
-pub const ERPC_SYNC_STAT: i32 = 1;
-pub const ERPC_WRITE_NOTE: i32 = 2;
-pub const ERPC_WRITE_NOTE_CLIENT: i32 = 3;
-pub const ERPC_SYNC_DISPLAY_STATUS: i32 = 4;
-pub const ERPC_ON_SET_CAPTIVE: i32 = 5;
-pub const ERPC_SYNC_SCENE_OBJECT: i32 = 6;
-pub const ERPC_USER_ACTION_PROMPT_SYNCH: i32 = 7;
-pub const ERPC_USER_ACTION_MESSAGE: i32 = 8;
-pub const ERPC_ITEM_DIAG: i32 = 9;
-pub const ERPC_ITEM_REPAIR: i32 = 10;
-pub const ERPC_ITEM_DIAG_CLOSE: i32 = 11;
-pub const ERPC_SET_OBJECT_POSITION: i32 = 12;
-pub const ERPC_PLAYER_SYMPTOM_ON: i32 = 13;
-pub const ERPC_PLAYER_SYMPTOM_OFF: i32 = 14;
-pub const ERPC_SYMPTOM_PARAM_SYNC: i32 = 15;
-pub const ERPC_STAMINA: i32 = 16;
-pub const ERPC_DAMAGE_VALUE_SYNC: i32 = 17;
-pub const ERPC_DEBUG_MONITOR_FLT: i32 = 18;
-pub const ERPC_DEBUG_MONITOR_STR: i32 = 19;
-pub const ERPC_USER_ACTION_PROMPT_PROGRESS: i32 = 20;
-pub const ERPC_USER_ACTION_PROMPT_CLEAN: i32 = 21;
-pub const ERPC_BS_SKINNED_STATE: i32 = 22;
-pub const ERPC_TRAP_VICTIM: i32 = 23;
-pub const ERPC_TRAP_DISARM: i32 = 24;
-pub const ERPC_EXPLODE_EVENT: i32 = 25;
-pub const ERPC_TOGGLE_PERSONAL_LIGHT: i32 = 26;
-pub const ERPC_CHECK_PULSE: i32 = 27;
-pub const ERPC_DEV_RPC_SPAWN_ITEM_ON_GROUND: i32 = 28;
-pub const ERPC_DEV_RPC_SPAWN_ITEM_ON_GROUND_PATTERN_GRID: i32 = 29;
-pub const ERPC_DEV_RPC_SPAWN_ITEM_ON_CURSOR: i32 = 30;
-pub const ERPC_DEV_RPC_SPAWN_ITEM_IN_INVENTORY: i32 = 31;
-pub const ERPC_DEV_RPC_SPAWN_ITEM_AS_ATTACHMENT: i32 = 32;
-pub const ERPC_DEV_RPC_CLEAR_INV: i32 = 33;
-pub const ERPC_DEV_RPC_TELEPORT: i32 = 34;
-pub const ERPC_DEV_RPC_SET_PLAYER_DIRECTION: i32 = 35;
-pub const ERPC_DEV_RPC_SEND_SERVER_LOG: i32 = 36;
-pub const ERPC_DEV_RPC_STATS_DATA: i32 = 37;
-pub const ERPC_DEV_RPC_LEVELS_DATA: i32 = 38;
-pub const ERPC_DEV_RPC_MODS_DATA: i32 = 39;
-pub const ERPC_DEV_RPC_MODS_DATA_DETAILED: i32 = 40;
-pub const ERPC_DEV_RPC_MODS_ACTIVATE: i32 = 41;
-pub const ERPC_DEV_RPC_MODS_DETAILED: i32 = 42;
-pub const ERPC_DEV_RPC_MODS_DEACTIVATE: i32 = 43;
-pub const ERPC_DEV_RPC_MODS_LOCK: i32 = 44;
-pub const ERPC_DEV_RPC_AGENTS_DATA: i32 = 45;
-pub const ERPC_DEV_RPC_STOMACH_DATA: i32 = 46;
-pub const ERPC_DEV_RPC_CREATE_SCENE_OBJECT: i32 = 47;
-pub const ERPC_DEV_RPC_SCENE_LOAD: i32 = 48;
-pub const ERPC_DEV_RPC_HEALTH_DATA: i32 = 49;
-pub const ERPC_DEV_STATS_UPDATE: i32 = 50;
-pub const ERPC_DEV_LEVELS_UPDATE: i32 = 51;
-pub const ERPC_DEV_STOMACH_UPDATE: i32 = 52;
-pub const ERPC_DEV_MODS_UPDATE: i32 = 53;
-pub const ERPC_DEV_AGENTS_UPDATE: i32 = 54;
-pub const ERPC_DEV_HEALTH_UPDATE: i32 = 55;
-pub const ERPC_DEV_RPC_PLUGIN_DZCREATURE_DEBUG: i32 = 56;
-pub const ERPC_SOFT_SKILLS_SPECIALTY_SYNC: i32 = 57;
-pub const ERPC_SOFT_SKILLS_STATS_SYNC: i32 = 58;
-pub const ERPC_SOFT_SKILLS_PRINT_DEBUG: i32 = 59;
-pub const ERPC_CRAFTING_INVENTORY_INSTANT: i32 = 60;
-pub const ERPC_INIT_SET_QUICKBAR: i32 = 61;
-pub const ERPC_READ_NOTE: i32 = 62;
-pub const ERPC_SYNC_EVENT: i32 = 63;
-pub const ERPC_DEV_AGENT_GROW: i32 = 64;
-pub const ERPC_SYNC_THERMOMETER: i32 = 65;
-pub const ERPC_SEND_NOTIFICATION: i32 = 66;
-pub const ERPC_SEND_NOTIFICATION_EXTENDED: i32 = 67;
-pub const ERPC_SEND_MAP_MARKERS: i32 = 68;
-pub const ERPC_SEND_LIGHTING_SETUP: i32 = 69;
-pub const ERPC_USER_SYNC_PERMISSIONS: i32 = 70;
-pub const ERPC_WARNING_ITEMDROP: i32 = 71;
-pub const ERPC_WARNING_TELEPORT: i32 = 72;
-pub const ERPC_DEBUG_INSTABUILD: i32 = 73;
-pub const ERPC_SHOCK: i32 = 74;
-pub const ERPC_SERVER_RESPAWN_MODE: i32 = 75;
-pub const ERPC_SOUND_LOCK_ATTACH: i32 = 76;
-pub const ERPC_SOUND_HELICRASH: i32 = 77;
-pub const ERPC_SOUND_ARTILLERY: i32 = 78;
-pub const ERPC_DEV_RPC_MODS_RESET: i32 = 79;
-pub const ERPC_DEV_RPC_STATS_RESET: i32 = 80;
-pub const ERPC_DEV_RPC_AGENT_RESET: i32 = 81;
-pub const ERPC_DEV_RPC_STAT_SET: i32 = 82;
-pub const ERPC_DEV_RPC_HEALTH_SET: i32 = 83;
-pub const ERPC_DEV_RPC_HORTICULTURE_UPDATE: i32 = 84;
-pub const ERPC_DEV_RPC_HORTICULTURE_SPEED: i32 = 85;
-pub const ERPC_DEV_RPC_SERVER_SCRIPT: i32 = 86;
-pub const ERPC_DEV_RPC_SERVER_SCRIPT_RESULT: i32 = 87;
-pub const ERPC_SOUND_CONTAMINATION: i32 = 88;
-pub const ERPC_SOUND_ARTILLERY_SINGLE: i32 = 89;
-pub const ERPC_CFG_GAMEPLAY_SYNC: i32 = 90;
-pub const ERPC_UNDERGROUND_SYNC: i32 = 91;
-pub const ERPC_PLAYERRESTRICTEDAREAS_SYNC: i32 = 92;
-pub const ERPC_DEV_RPC_SPAWN_PRESET: i32 = 93;
-pub const ERPC_DEV_RPC_SET_TIME: i32 = 94;
-pub const ERPC_DEV_TEMP_UPDATE: i32 = 95;
-pub const ERPC_DEV_SET_DEV_ITEM: i32 = 96;
-pub const ERPC_DEV_REQUEST_UTS_DEBUG: i32 = 97;
-pub const ERPC_DEV_UTS_DEBUG_DATA: i32 = 98;
-pub const ERPC_DEV_SET_WEATHER: i32 = 99;
-pub const ERPC_DEV_SET_SANDSTORM: i32 = 100;
-pub const ERPC_DEV_STOP_SANDSTORM: i32 = 101;
-pub const ERPC_DEV_SET_SANDSTORM_WEATHER: i32 = 102;
-pub const ERPC_DEV_STOP_SANDSTORM_WEATHER: i32 = 103;
-pub const ERPC_SET_BILLBOARDS: i32 = 104;
-pub const ERPC_PLAYER_STAT: i32 = 105;
-pub const ERPC_ITEM_SOUND_PLAY: i32 = 106;
-pub const ERPC_ITEM_SOUND_STOP: i32 = 107;
-pub const ERPC_CODE_LOCK_REQUEST: i32 = 108;
-pub const ERPC_CODE_LOCK_RESPONSE: i32 = 109;
-pub const ERPC_CODE_LOCK_UI_ACTION: i32 = 110;
-pub const ERPC_BUNKERBROADCAST_CONFIG_SYNC: i32 = 111;
-pub const ERPC_END: i32 = 112;
+mod catalog;
+pub use catalog::*;
+mod aircraft;
+pub use aircraft::*;
+
+pub const MSG_VON_MUTE: u32 = MSG_MUTE_ALL_REQUEST;
+/// Compatibility name only. ID 145 cannot assign a VoN peer ID.
+pub const MSG_VON_DPID: u32 = MSG_ASK_FOR_CRASH_SERVER;
+
+// ERPC_END is a sentinel, not a callable RPC.
+wire_ids!(erpc_name, i32,
+    ERPC_PB_START = -1,
+    ERPC_PB_END = -2,
+    ERPC_PB_SINGLEUSE_START = -3,
+    ERPC_PB_SINGLEUSE_END = -4,
+    ERPC_SYNC_ITEM_VAR = 0,
+    ERPC_SYNC_STAT = 1,
+    ERPC_WRITE_NOTE = 2,
+    ERPC_WRITE_NOTE_CLIENT = 3,
+    ERPC_SYNC_DISPLAY_STATUS = 4,
+    ERPC_ON_SET_CAPTIVE = 5,
+    ERPC_SYNC_SCENE_OBJECT = 6,
+    ERPC_USER_ACTION_PROMPT_SYNCH = 7,
+    ERPC_USER_ACTION_MESSAGE = 8,
+    ERPC_ITEM_DIAG = 9,
+    ERPC_ITEM_REPAIR = 10,
+    ERPC_ITEM_DIAG_CLOSE = 11,
+    ERPC_SET_OBJECT_POSITION = 12,
+    ERPC_PLAYER_SYMPTOM_ON = 13,
+    ERPC_PLAYER_SYMPTOM_OFF = 14,
+    ERPC_SYMPTOM_PARAM_SYNC = 15,
+    ERPC_STAMINA = 16,
+    ERPC_DAMAGE_VALUE_SYNC = 17,
+    ERPC_DEBUG_MONITOR_FLT = 18,
+    ERPC_DEBUG_MONITOR_STR = 19,
+    ERPC_USER_ACTION_PROMPT_PROGRESS = 20,
+    ERPC_USER_ACTION_PROMPT_CLEAN = 21,
+    ERPC_BS_SKINNED_STATE = 22,
+    ERPC_TRAP_VICTIM = 23,
+    ERPC_TRAP_DISARM = 24,
+    ERPC_EXPLODE_EVENT = 25,
+    ERPC_TOGGLE_PERSONAL_LIGHT = 26,
+    ERPC_CHECK_PULSE = 27,
+    ERPC_DEV_RPC_SPAWN_ITEM_ON_GROUND = 28,
+    ERPC_DEV_RPC_SPAWN_ITEM_ON_GROUND_PATTERN_GRID = 29,
+    ERPC_DEV_RPC_SPAWN_ITEM_ON_CURSOR = 30,
+    ERPC_DEV_RPC_SPAWN_ITEM_IN_INVENTORY = 31,
+    ERPC_DEV_RPC_SPAWN_ITEM_AS_ATTACHMENT = 32,
+    ERPC_DEV_RPC_CLEAR_INV = 33,
+    ERPC_DEV_RPC_TELEPORT = 34,
+    ERPC_DEV_RPC_SET_PLAYER_DIRECTION = 35,
+    ERPC_DEV_RPC_SEND_SERVER_LOG = 36,
+    ERPC_DEV_RPC_STATS_DATA = 37,
+    ERPC_DEV_RPC_LEVELS_DATA = 38,
+    ERPC_DEV_RPC_MODS_DATA = 39,
+    ERPC_DEV_RPC_MODS_DATA_DETAILED = 40,
+    ERPC_DEV_RPC_MODS_ACTIVATE = 41,
+    ERPC_DEV_RPC_MODS_DETAILED = 42,
+    ERPC_DEV_RPC_MODS_DEACTIVATE = 43,
+    ERPC_DEV_RPC_MODS_LOCK = 44,
+    ERPC_DEV_RPC_AGENTS_DATA = 45,
+    ERPC_DEV_RPC_STOMACH_DATA = 46,
+    ERPC_DEV_RPC_CREATE_SCENE_OBJECT = 47,
+    ERPC_DEV_RPC_SCENE_LOAD = 48,
+    ERPC_DEV_RPC_HEALTH_DATA = 49,
+    ERPC_DEV_STATS_UPDATE = 50,
+    ERPC_DEV_LEVELS_UPDATE = 51,
+    ERPC_DEV_STOMACH_UPDATE = 52,
+    ERPC_DEV_MODS_UPDATE = 53,
+    ERPC_DEV_AGENTS_UPDATE = 54,
+    ERPC_DEV_HEALTH_UPDATE = 55,
+    ERPC_DEV_RPC_PLUGIN_DZCREATURE_DEBUG = 56,
+    ERPC_SOFT_SKILLS_SPECIALTY_SYNC = 57,
+    ERPC_SOFT_SKILLS_STATS_SYNC = 58,
+    ERPC_SOFT_SKILLS_PRINT_DEBUG = 59,
+    ERPC_CRAFTING_INVENTORY_INSTANT = 60,
+    ERPC_INIT_SET_QUICKBAR = 61,
+    ERPC_READ_NOTE = 62,
+    ERPC_SYNC_EVENT = 63,
+    ERPC_DEV_AGENT_GROW = 64,
+    ERPC_SYNC_THERMOMETER = 65,
+    ERPC_SEND_NOTIFICATION = 66,
+    ERPC_SEND_NOTIFICATION_EXTENDED = 67,
+    ERPC_SEND_MAP_MARKERS = 68,
+    ERPC_SEND_LIGHTING_SETUP = 69,
+    ERPC_USER_SYNC_PERMISSIONS = 70,
+    ERPC_WARNING_ITEMDROP = 71,
+    ERPC_WARNING_TELEPORT = 72,
+    ERPC_DEBUG_INSTABUILD = 73,
+    ERPC_SHOCK = 74,
+    ERPC_SERVER_RESPAWN_MODE = 75,
+    ERPC_SOUND_LOCK_ATTACH = 76,
+    ERPC_SOUND_HELICRASH = 77,
+    ERPC_SOUND_ARTILLERY = 78,
+    ERPC_DEV_RPC_MODS_RESET = 79,
+    ERPC_DEV_RPC_STATS_RESET = 80,
+    ERPC_DEV_RPC_AGENT_RESET = 81,
+    ERPC_DEV_RPC_STAT_SET = 82,
+    ERPC_DEV_RPC_HEALTH_SET = 83,
+    ERPC_DEV_RPC_HORTICULTURE_UPDATE = 84,
+    ERPC_DEV_RPC_HORTICULTURE_SPEED = 85,
+    ERPC_DEV_RPC_SERVER_SCRIPT = 86,
+    ERPC_DEV_RPC_SERVER_SCRIPT_RESULT = 87,
+    ERPC_SOUND_CONTAMINATION = 88,
+    ERPC_SOUND_ARTILLERY_SINGLE = 89,
+    ERPC_CFG_GAMEPLAY_SYNC = 90,
+    ERPC_UNDERGROUND_SYNC = 91,
+    ERPC_PLAYERRESTRICTEDAREAS_SYNC = 92,
+    ERPC_DEV_RPC_SPAWN_PRESET = 93,
+    ERPC_DEV_RPC_SET_TIME = 94,
+    ERPC_DEV_TEMP_UPDATE = 95,
+    ERPC_DEV_SET_DEV_ITEM = 96,
+    ERPC_DEV_REQUEST_UTS_DEBUG = 97,
+    ERPC_DEV_UTS_DEBUG_DATA = 98,
+    ERPC_DEV_SET_WEATHER = 99,
+    ERPC_DEV_SET_SANDSTORM = 100,
+    ERPC_DEV_STOP_SANDSTORM = 101,
+    ERPC_DEV_SET_SANDSTORM_WEATHER = 102,
+    ERPC_DEV_STOP_SANDSTORM_WEATHER = 103,
+    ERPC_SET_BILLBOARDS = 104,
+    ERPC_PLAYER_STAT = 105,
+    ERPC_ITEM_SOUND_PLAY = 106,
+    ERPC_ITEM_SOUND_STOP = 107,
+    ERPC_CODE_LOCK_REQUEST = 108,
+    ERPC_CODE_LOCK_RESPONSE = 109,
+    ERPC_CODE_LOCK_UI_ACTION = 110,
+    ERPC_BUNKERBROADCAST_CONFIG_SYNC = 111,
+    ERPC_END = 112,
+);
 pub const DAMAGE_VALUE_TYPE_HEALTH: i32 = 1;
 pub const DAMAGE_VALUE_TYPE_BLOOD: i32 = 2;
 pub const SYNC_EVENT_ENTITY_KILL: i32 = 1;
@@ -219,54 +168,59 @@ pub const SYNC_EVENT_ENTITY_KILL: i32 = 1;
 /// `InteractBuilding(100)` / `Building::doorStates` (`SRV!0x1406BDBF0`) door open/close bytes.
 pub const DOOR_STATE_OPEN: u8 = 1;
 pub const DOOR_STATE_CLOSED: u8 = 2;
-/// `SyncJuncture(30)` juncture IDs (`DayZPlayerSyncJunctures` in `scripts.pbo`).
-pub const SJ_DAMAGE_HIT: u32 = 0;
-pub const SJ_INJURY: u32 = 1;
-pub const SJ_ACTION_INTERRUPT: u32 = 2;
-pub const SJ_PLAYER_STATES: u32 = 3;
-pub const SJ_QUICKBAR_SET_SHORTCUT: u32 = 4;
-pub const SJ_INVENTORY: u32 = 5;
-pub const SJ_ACTION_ACK_ACCEPT: u32 = 6;
-pub const SJ_ACTION_ACK_REJECT: u32 = 7;
-pub const SJ_WEAPON_ACTION_ACK_ACCEPT: u32 = 8;
-pub const SJ_WEAPON_ACTION_ACK_REJECT: u32 = 9;
-pub const SJ_WEAPON_SET_JAMMING_CHANCE: u32 = 10;
-pub const SJ_UNCONSCIOUSNESS: u32 = 11;
-pub const SJ_DEATH: u32 = 12;
-pub const SJ_PLAYER_FB_MODIFIER: u32 = 13;
-pub const SJ_PLAYER_ADD_MODIFIER: u32 = 14;
-pub const SJ_KURU_REQUEST: u32 = 15;
-pub const SJ_GESTURE_REQUEST: u32 = 16;
-pub const SJ_INVENTORY_REPAIR: u32 = 17;
-pub const SJ_WEAPON_LIFT: u32 = 18;
-pub const SJ_WEAPON_RAISE_COMPLETED: u32 = 19;
-pub const SJ_DELETE_ITEM: u32 = 20;
-pub const SJ_BROKEN_LEGS: u32 = 21;
-pub const SJ_SHOCK: u32 = 22;
-pub const SJ_STAMINA: u32 = 23;
-pub const SJ_STAMINA_MISC: u32 = 24;
-pub const SJ_ADS_RESET: u32 = 25;
-pub const SJ_INVENTORY_FAILURE: u32 = 26;
-/// `ScriptInputUserData` leading `INPUT_UDT_*` tags (`3_Game/tools/Component/_constants.c`).
-pub const INPUT_UDT_STANDARD_ACTION_START: i32 = 1;
-pub const INPUT_UDT_STANDARD_ACTION_END_REQUEST: i32 = 2;
-pub const INPUT_UDT_STANDARD_ACTION_INPUT_END: i32 = 3;
-pub const INPUT_UDT_QUICKABARSHORTCUT: i32 = 4;
-pub const INPUT_UDT_MELEE_TARGET: i32 = 5;
-pub const INPUT_UDT_WEAPON_ACTION: i32 = 6;
-pub const INPUT_UDT_ITEM_MANIPULATION: i32 = 7;
-pub const INPUT_UDT_INVENTORY: i32 = 8;
-pub const INPUT_UDT_ADVANCED_PLACEMENT: i32 = 9;
-pub const INPUT_UDT_WEAPON_REMOTE_EVENT: i32 = 10;
-pub const INPUT_UDT_USER_MUTE_XBOX: i32 = 11;
+// `SyncJuncture(30)` juncture IDs (`DayZPlayerSyncJunctures` in `scripts.pbo`).
+wire_ids!(sync_juncture_name, u32,
+    SJ_DAMAGE_HIT = 0,
+    SJ_INJURY = 1,
+    SJ_ACTION_INTERRUPT = 2,
+    SJ_PLAYER_STATES = 3,
+    SJ_QUICKBAR_SET_SHORTCUT = 4,
+    SJ_INVENTORY = 5,
+    SJ_ACTION_ACK_ACCEPT = 6,
+    SJ_ACTION_ACK_REJECT = 7,
+    SJ_WEAPON_ACTION_ACK_ACCEPT = 8,
+    SJ_WEAPON_ACTION_ACK_REJECT = 9,
+    SJ_WEAPON_SET_JAMMING_CHANCE = 10,
+    SJ_UNCONSCIOUSNESS = 11,
+    SJ_DEATH = 12,
+    SJ_PLAYER_FB_MODIFIER = 13,
+    SJ_PLAYER_ADD_MODIFIER = 14,
+    SJ_KURU_REQUEST = 15,
+    SJ_GESTURE_REQUEST = 16,
+    SJ_INVENTORY_REPAIR = 17,
+    SJ_WEAPON_LIFT = 18,
+    SJ_WEAPON_RAISE_COMPLETED = 19,
+    SJ_DELETE_ITEM = 20,
+    SJ_BROKEN_LEGS = 21,
+    SJ_SHOCK = 22,
+    SJ_STAMINA = 23,
+    SJ_STAMINA_MISC = 24,
+    SJ_ADS_RESET = 25,
+    SJ_INVENTORY_FAILURE = 26,
+);
+
+// `ScriptInputUserData` leading `INPUT_UDT_*` tags (`3_Game/tools/Component/_constants.c`).
+wire_ids!(input_udt_name, i32,
+    INPUT_UDT_STANDARD_ACTION_START = 1,
+    INPUT_UDT_STANDARD_ACTION_END_REQUEST = 2,
+    INPUT_UDT_STANDARD_ACTION_INPUT_END = 3,
+    INPUT_UDT_QUICKABARSHORTCUT = 4,
+    INPUT_UDT_MELEE_TARGET = 5,
+    INPUT_UDT_WEAPON_ACTION = 6,
+    INPUT_UDT_ITEM_MANIPULATION = 7,
+    INPUT_UDT_INVENTORY = 8,
+    INPUT_UDT_ADVANCED_PLACEMENT = 9,
+    INPUT_UDT_WEAPON_REMOTE_EVENT = 10,
+    INPUT_UDT_USER_MUTE_XBOX = 11,
+    INPUT_UDT_HAND_REMOTE_EVENT = 12,
+    INPUT_UDT_WEAPON_LIFT_EVENT = 13,
+    INPUT_UDT_RESET_ADS = 14,
+    INPUT_UDT_GESTURE = 15,
+    INPUT_UDT_INVENTORY_CHECK = 16,
+    INPUT_UDT_UNDERGROUND_SYNC = 17,
+);
 #[deprecated(note = "Renamed in retail 1.30 to INPUT_UDT_USER_MUTE_XBOX")]
 pub const INPUT_UDT_WEAPON_REMOTE_SYNC: i32 = INPUT_UDT_USER_MUTE_XBOX;
-pub const INPUT_UDT_HAND_REMOTE_EVENT: i32 = 12;
-pub const INPUT_UDT_WEAPON_LIFT_EVENT: i32 = 13;
-pub const INPUT_UDT_RESET_ADS: i32 = 14;
-pub const INPUT_UDT_GESTURE: i32 = 15;
-pub const INPUT_UDT_INVENTORY_CHECK: i32 = 16;
-pub const INPUT_UDT_UNDERGROUND_SYNC: i32 = 17;
 /// `WeaponManager` action IDs (`4_World/Classes/UserActionsComponent/_constants.c`).
 pub const AT_WPN_ATTACH_MAGAZINE: i32 = 1501;
 pub const AT_WPN_SWAP_MAGAZINE: i32 = 1502;
@@ -315,85 +269,6 @@ pub enum StreamRoute {
 impl StreamRoute {
     pub const fn is_guaranteed(self) -> bool {
         matches!(self, Self::ControlGuaranteed | Self::ObjectGuaranteed)
-    }
-}
-
-/// Lookup `.423` stream route (`0x1417ACDF0`) for Stage 5–6 message enum IDs.
-pub fn stream_route_for_enum(msg_type: u32) -> Option<StreamRoute> {
-    match msg_type {
-        MSG_MESSAGES_BATCH
-        | MSG_MISSION_HEADER
-        | MSG_SELECT_PLAYER
-        | MSG_IMPACT_EFFECTS_SOURCES
-        | MSG_IMPACT_EFFECTS_27
-        | MSG_IMPACT_EFFECTS_28
-        | MSG_FIRE_WEAPON
-        | MSG_SYNC_JUNCTURE
-        | MSG_NETWORK_MOVEMENT
-        | MSG_DELETE_OBJECT
-        | MSG_CREATE_VEHICLE
-        | MSG_CREATE_SHOT
-        | MSG_CREATE_OBJECT_DESTRUCTED
-        | MSG_CREATE_WEAPON
-        | MSG_CREATE_ENTITY_AI
-        | MSG_CREATE_PAWN
-        | MSG_CREATE_DAYZ_PLAYER
-        | MSG_CREATE_DAYZ_CREATURE
-        | MSG_CREATE_TRANSPORT
-        | MSG_CREATE_CAR
-        | MSG_CREATE_BOAT
-        | MSG_CREATE_BUILDING
-        | MSG_SHOT_EVENT
-        | MSG_SHOT_EVENT_BATCH
-        | MSG_FIREARM_DAMAGE
-        | MSG_REQUEST_RESPAWN
-        | MSG_LOGOUT_REQUEST
-        | MSG_LOGOUT_RESPONSE => Some(StreamRoute::ObjectGuaranteed),
-        MSG_UPDATE_NETWORK_INPUT_ACTIONS
-        | MSG_UPDATE_ENTITY_AI
-        | MSG_UPDATE_SHOT
-        | MSG_UPDATE_PERSON
-        | MSG_UPDATE_VEHICLE
-        | MSG_UPDATE_DAYZ_CREATURE
-        | MSG_UPDATE_TRANSPORT
-        | MSG_UPDATE_CAR
-        | MSG_UPDATE_INVENTORY_ITEM
-        | MSG_UPDATE_BUILDING
-        | MSG_INTERACT_BUILDING
-        | MSG_PAS_BROADCASTER_STATE
-        | MSG_PAS_RECEIVER_STATE
-        | MSG_TRANSMITTER_STATE => Some(StreamRoute::Update0),
-        MSG_UPDATE_POSITION_VEHICLE => Some(StreamRoute::UpdatePosition1),
-        MSG_UPDATE_ENTITY_AI_INCREMENTAL
-        | MSG_UPDATE_DAYZ_CREATURE_INCREMENTAL
-        | MSG_UPDATE_DAYZ_CREATURE_AI_INCREMENTAL => Some(StreamRoute::SecondaryUpdate2),
-        MSG_UPDATE_POSITION_PAWN_INCREMENTAL
-        | MSG_UPDATE_DAYZ_PLAYER
-        | MSG_UPDATE_POSITION_TRANSPORT_INCREMENTAL => Some(StreamRoute::Volatile3),
-        MSG_BACKTRACKING_STATE_VEHICLE | MSG_BACKTRACKING_STATE_DAYZ_PLAYER => {
-            Some(StreamRoute::Backtracking5)
-        }
-        MSG_ASK_FOR_HIVE_UPDATE
-        | MSG_ASK_FOR_HIVE_UPDATE_RESPONSE
-        | MSG_MISSION_PARAMS
-        | MSG_VOICE_ON
-        | MSG_SERVER_TIME
-        | MSG_SCRIPT_RPC
-        | MSG_INVENTORY_COMMAND
-        | MSG_WEATHER_INIT
-        | MSG_WEATHER_UPDATE
-        | MSG_WEATHER_WIND
-        | MSG_WEATHER_STORM
-        | MSG_WEATHER_PROPERTY
-        | MSG_WEATHER_PROPERTY_INIT
-        | MSG_VOICE_LEVEL
-        | MSG_VON_MUTE
-        | MSG_VON_DPID
-        | MSG_BLOCK_PLAYERS_REQUEST
-        | MSG_RESET_BLOCK_LIST_REQUEST
-        | MSG_MUTE_PLAYERS_PLATFORM_REQUEST
-        | MSG_RESET_MUTE_LIST_PLATFORM_REQUEST => Some(StreamRoute::ControlGuaranteed),
-        _ => None,
     }
 }
 
@@ -1138,6 +1013,10 @@ impl CreateTransportMsg {
 
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         write_presence_mask_u64(buf, self.opt_mask(), 18);
+        self.encode_fields_after_mask(buf)
+    }
+
+    fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         self.vehicle.encode_fields_after_mask(buf)?;
         if let Some(ref v) = self.script_synchronization {
             write_byte_array(buf, v);
@@ -1150,6 +1029,10 @@ impl CreateTransportMsg {
 
     fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let mask = read_presence_mask_u64(rd, 18)?;
+        Self::decode_fields_with_mask(mask, rd)
+    }
+
+    fn decode_fields_with_mask(mask: u64, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let vehicle = CreateVehicleMsg::decode_fields_with_mask(mask & 0xFFFF, rd)?;
         Ok(Self {
             vehicle,
@@ -1241,6 +1124,10 @@ impl UpdateTransportMsg {
 
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         write_presence_mask_u64(buf, self.opt_mask(), 18);
+        self.encode_fields_after_mask(buf)
+    }
+
+    fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         self.vehicle.encode_fields_after_mask(buf)?;
         encode_entity_ai_update_fields(&self.ai_fields(), buf)?;
         if let Some(ref crew) = self.crew {
@@ -1251,6 +1138,10 @@ impl UpdateTransportMsg {
 
     fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let mask = read_presence_mask_u64(rd, 18)?;
+        Self::decode_fields_with_mask(mask, rd)
+    }
+
+    fn decode_fields_with_mask(mask: u64, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let vehicle = UpdateVehicleMsg::decode_fields_with_mask(mask & 0x1FF, rd)?;
         let ai = decode_entity_ai_update_fields(mask, rd)?;
         Ok(Self {
@@ -2599,12 +2490,19 @@ pub struct UpdatePositionVehicleMsg {
 }
 
 impl UpdatePositionVehicleMsg {
-    fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        let mask = u64::from(self.delta_t.is_some())
+    fn opt_mask(&self) -> u64 {
+        u64::from(self.delta_t.is_some())
             | (u64::from(self.position.is_some()) << 1)
             | (u64::from(self.orientation.is_some()) << 2)
-            | (u64::from(self.pos_flags.is_some()) << 3);
-        write_presence_mask_u64(buf, mask, 4);
+            | (u64::from(self.pos_flags.is_some()) << 3)
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        write_presence_mask_u64(buf, self.opt_mask(), 4);
+        self.encode_fields_after_mask(buf)
+    }
+
+    fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         write_uleb128_u64(buf, self.object_id);
         if let Some(v) = self.delta_t {
             write_float(buf, v, 4)?;
@@ -2623,6 +2521,10 @@ impl UpdatePositionVehicleMsg {
 
     fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let mask = read_presence_mask_u64(rd, 4)?;
+        Self::decode_fields_with_mask(mask, rd)
+    }
+
+    fn decode_fields_with_mask(mask: u64, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let object_id = rd.read_uleb128_u64()?;
         Ok(Self {
             object_id,
@@ -2823,6 +2725,52 @@ pub struct SyncJunctureMsg {
 }
 
 impl SyncJunctureMsg {
+    /// Validate the registered Params layout before accepting an echo.
+    /// Inventory location and hand-event tails have separate, command-specific
+    /// codecs. A valid prefix never authorizes an inventory mutation.
+    pub fn validate_params(&self) -> Result<(), WireError> {
+        use ParamKind::*;
+        enum ParamKind { Int, Float, Bool, Object }
+        let layout: &[ParamKind] = match self.juncture_id {
+            SJ_DAMAGE_HIT => &[Int, Float, Float, Bool, Bool],
+            SJ_INJURY => &[Bool, Int],
+            SJ_ACTION_INTERRUPT | SJ_INVENTORY_REPAIR | SJ_WEAPON_RAISE_COMPLETED | SJ_ADS_RESET => &[],
+            SJ_PLAYER_STATES => &[Int, Int, Int, Float],
+            SJ_QUICKBAR_SET_SHORTCUT => &[Object, Int, Bool],
+            SJ_INVENTORY | SJ_INVENTORY_FAILURE | SJ_PLAYER_ADD_MODIFIER => &[Int, Int],
+            SJ_ACTION_ACK_ACCEPT | SJ_ACTION_ACK_REJECT | SJ_WEAPON_ACTION_ACK_ACCEPT
+            | SJ_WEAPON_ACTION_ACK_REJECT | SJ_PLAYER_FB_MODIFIER | SJ_BROKEN_LEGS => &[Int],
+            SJ_WEAPON_SET_JAMMING_CHANCE | SJ_KURU_REQUEST | SJ_SHOCK => &[Float],
+            SJ_UNCONSCIOUSNESS | SJ_WEAPON_LIFT => &[Bool],
+            SJ_DEATH => &[Int, Float],
+            SJ_GESTURE_REQUEST => &[Int, Int, Int, Bool],
+            SJ_DELETE_ITEM => &[Object],
+            SJ_STAMINA => &[Float, Float, Float],
+            SJ_STAMINA_MISC => &[Float, Float],
+            other => return Err(WireError::InvalidMessageType(other)),
+        };
+        let mut rd = ParamsReader::new(&self.params);
+        for field in layout {
+            match field {
+                Int => { rd.read_int()?; }
+                Float => {
+                    if !rd.read_float()?.is_finite() {
+                        return Err(WireError::NonFiniteFloat);
+                    }
+                }
+                Bool => { rd.read_bool()?; }
+                Object => { rd.read_network_id()?; }
+            }
+        }
+        if self.juncture_id == SJ_INVENTORY_FAILURE && rd.is_empty() {
+            return Err(WireError::Truncated);
+        }
+        if !rd.is_empty() && !matches!(self.juncture_id, SJ_INVENTORY | SJ_INVENTORY_FAILURE) {
+            return Err(WireError::InvalidCount(rd.remaining()));
+        }
+        Ok(())
+    }
+
     /// Build `SJ_DELETE_ITEM(20)` (`DayZPlayerSyncJunctures.c:356-362`) deleting an item from
     /// a player's hands/inventory on the client.
     pub fn delete_item(item_oid: u64) -> Self {
@@ -2973,6 +2921,9 @@ impl ImpactEffectsMsg {
     }
 
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        if !self.has_pos() {
+            return Err(WireError::InvalidMessageType(self.msg_type));
+        }
         if self.has_sources() {
             write_uleb128_u64(buf, self.sources.len() as u64);
             for &s in &self.sources {
@@ -4082,6 +4033,7 @@ impl NetworkInputChunk {
     fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let chunk_id = rd.read_uleb128_u32()?;
         let mask = rd.read_uleb128_u32()?;
+        if mask & !0x7fff != 0 { return Err(WireError::InvalidPresenceMask); }
         let mut chunk = Self {
             chunk_id,
             ..Default::default()
@@ -4168,8 +4120,13 @@ pub struct NetworkInputData {
     pub chunks: Vec<NetworkInputChunk>,
 }
 
+const MAX_INPUT_CHUNKS: usize = 256;
+
 impl NetworkInputData {
     pub fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        if self.chunks.len() > MAX_INPUT_CHUNKS {
+            return Err(WireError::InvalidCount(self.chunks.len()));
+        }
         write_uleb128_u32(buf, self.frame_or_timestamp);
         write_uleb128_u64(buf, self.chunks.len() as u64);
         for chunk in &self.chunks {
@@ -4181,6 +4138,7 @@ impl NetworkInputData {
     pub fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let frame_or_timestamp = rd.read_uleb128_u32()?;
         let count = rd.read_uleb128_usize()?;
+        if count > MAX_INPUT_CHUNKS { return Err(WireError::InvalidCount(count)); }
         rd.checked_array_len(count, 2)?;
         let mut chunks = Vec::with_capacity(count);
         for _ in 0..count {
@@ -4251,6 +4209,8 @@ pub enum ReplicationMessage {
     PasBroadcasterState(PasBroadcasterStateMsg),
     PasReceiverState(PasReceiverStateMsg),
     TransmitterState(TransmitterStateMsg),
+    ShotEvent(ShotEventMsg),
+    FirearmDamage(FirearmDamageMsg),
     ShotEventBatch(ShotEventBatchMsg),
     InventoryCommand(InventoryCommandMsg),
     WeatherInit(Box<WeatherInitMsg>),
@@ -4259,6 +4219,14 @@ pub enum ReplicationMessage {
     WeatherStorm(WeatherStormMsg),
     WeatherProperty(WeatherPropertyMsg),
     WeatherPropertyInit(WeatherPropertyInitMsg),
+    BunkerCodeStart,
+    UpdatePositionMuzzle,
+    AskForStaticInventoryDebugDump,
+    AttachObject(AttachObjectMsg),
+    DetachObject(DetachObjectMsg),
+    CreateHelicopter(CreateHelicopterMsg),
+    UpdateHelicopter(UpdateHelicopterMsg),
+    UpdatePositionHelicopter(UpdatePositionHelicopterMsg),
     RequestRespawn,
     LogoutRequest(LogoutRequestMsg),
     LogoutResponse(LogoutResponseMsg),
@@ -4323,6 +4291,8 @@ impl ReplicationMessage {
             Self::PasBroadcasterState(_) => MSG_PAS_BROADCASTER_STATE,
             Self::PasReceiverState(_) => MSG_PAS_RECEIVER_STATE,
             Self::TransmitterState(_) => MSG_TRANSMITTER_STATE,
+            Self::ShotEvent(_) => MSG_SHOT_EVENT,
+            Self::FirearmDamage(_) => MSG_FIREARM_DAMAGE,
             Self::ShotEventBatch(_) => MSG_SHOT_EVENT_BATCH,
             Self::InventoryCommand(_) => MSG_INVENTORY_COMMAND,
             Self::WeatherInit(_) => MSG_WEATHER_INIT,
@@ -4331,6 +4301,14 @@ impl ReplicationMessage {
             Self::WeatherStorm(_) => MSG_WEATHER_STORM,
             Self::WeatherProperty(_) => MSG_WEATHER_PROPERTY,
             Self::WeatherPropertyInit(_) => MSG_WEATHER_PROPERTY_INIT,
+            Self::BunkerCodeStart => MSG_BUNKER_CODE_START,
+            Self::UpdatePositionMuzzle => MSG_UPDATE_POSITION_MUZZLE,
+            Self::AskForStaticInventoryDebugDump => MSG_ASK_FOR_STATIC_INVENTORY_DEBUG_DUMP,
+            Self::AttachObject(_) => MSG_ATTACH_OBJECT,
+            Self::DetachObject(_) => MSG_DETACH_OBJECT,
+            Self::CreateHelicopter(_) => MSG_CREATE_HELICOPTER,
+            Self::UpdateHelicopter(_) => MSG_UPDATE_HELICOPTER,
+            Self::UpdatePositionHelicopter(_) => MSG_UPDATE_POSITION_HELICOPTER,
             Self::RequestRespawn => MSG_REQUEST_RESPAWN,
             Self::LogoutRequest(_) => MSG_LOGOUT_REQUEST,
             Self::LogoutResponse(_) => MSG_LOGOUT_RESPONSE,
@@ -4345,75 +4323,11 @@ impl ReplicationMessage {
     }
 
     pub const fn stream_route(&self) -> StreamRoute {
-        match self {
-            Self::MessagesBatch(_)
-            | Self::MissionHeader(_)
-            | Self::SelectPlayer(_)
-            | Self::ImpactEffects(_)
-            | Self::FireWeapon(_)
-            | Self::SyncJuncture(_)
-            | Self::NetworkMovement(_)
-            | Self::DeleteObject(_)
-            | Self::CreateVehicle(_)
-            | Self::CreateShot(_)
-            | Self::CreateObjectDestructed(_)
-            | Self::CreateWeapon(_)
-            | Self::CreateEntityAi(_)
-            | Self::CreatePawn(_)
-            | Self::CreateDayZPlayer(_)
-            | Self::CreateDayZCreature(_)
-            | Self::CreateTransport(_)
-            | Self::CreateCar(_)
-            | Self::CreateBoat(_)
-            | Self::CreateBuilding(_)
-            | Self::ShotEventBatch(_)
-            | Self::RequestRespawn
-            | Self::LogoutRequest(_)
-            | Self::LogoutResponse(_) => StreamRoute::ObjectGuaranteed,
-            Self::UpdateNetworkInputActions(_)
-            | Self::UpdateEntityAi(_)
-            | Self::UpdateShot(_)
-            | Self::UpdatePerson(_)
-            | Self::UpdateVehicle(_)
-            | Self::UpdateDayZCreature(_)
-            | Self::UpdateTransport(_)
-            | Self::UpdateCar(_)
-            | Self::UpdateInventoryItem(_)
-            | Self::UpdateBuilding(_)
-            | Self::InteractBuilding(_)
-            | Self::PasBroadcasterState(_)
-            | Self::PasReceiverState(_)
-            | Self::TransmitterState(_) => StreamRoute::Update0,
-            Self::UpdatePositionVehicle(_) => StreamRoute::UpdatePosition1,
-            Self::UpdateEntityAiIncremental(_)
-            | Self::UpdateDayZCreatureIncremental(_)
-            | Self::UpdateDayZCreatureAIIncremental(_) => StreamRoute::SecondaryUpdate2,
-            Self::UpdatePositionPawnIncremental(_)
-            | Self::UpdateDayZPlayer(_)
-            | Self::UpdatePositionTransportIncremental(_) => StreamRoute::Volatile3,
-            Self::BacktrackingStateVehicle(_) | Self::BacktrackingStateDayZPlayer(_) => {
-                StreamRoute::Backtracking5
-            }
-            Self::AskForHiveUpdate(_)
-            | Self::AskForHiveUpdateResponse(_)
-            | Self::MissionParams(_)
-            | Self::VoiceOn(_)
-            | Self::ServerTime(_)
-            | Self::ScriptRPC(_)
-            | Self::InventoryCommand(_)
-            | Self::WeatherInit(_)
-            | Self::WeatherUpdate(_)
-            | Self::WeatherWind(_)
-            | Self::WeatherStorm(_)
-            | Self::WeatherProperty(_)
-            | Self::WeatherPropertyInit(_)
-            | Self::VoiceLevel(_)
-            | Self::VonMute(_)
-            | Self::VonDpid(_)
-            | Self::BlockPlayersRequest(_)
-            | Self::ResetBlockListRequest(_)
-            | Self::MutePlayersPlatformRequest(_)
-            | Self::ResetMuteListPlatformRequest(_) => StreamRoute::ControlGuaranteed,
+        // ImpactEffects carries the numeric subtype supplied by the caller.
+        // Its field encoder rejects unsupported subtypes.
+        match stream_route_for_enum(self.msg_type()) {
+            Some(route) => route,
+            None => StreamRoute::ObjectGuaranteed,
         }
     }
 
@@ -4421,7 +4335,7 @@ impl ReplicationMessage {
     pub fn encode_fields(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         match self {
             Self::MessagesBatch(items) => {
-                write_uleb128_u64(buf, items.len() as u64);
+                write_batch_count(buf, items.len())?;
                 for sub in items {
                     if matches!(sub, Self::MessagesBatch(_)) {
                         return Err(WireError::UnsupportedFormat(MSG_MESSAGES_BATCH as u8));
@@ -4525,6 +4439,8 @@ impl ReplicationMessage {
             Self::PasBroadcasterState(m) => m.encode(buf),
             Self::PasReceiverState(m) => m.encode(buf),
             Self::TransmitterState(m) => m.encode(buf),
+            Self::ShotEvent(m) => m.encode(buf),
+            Self::FirearmDamage(m) => m.encode(buf),
             Self::ShotEventBatch(m) => m.encode(buf),
             Self::InventoryCommand(m) => {
                 write_network_id(buf, m.object, 0)?;
@@ -4565,6 +4481,14 @@ impl ReplicationMessage {
                 Ok(())
             }
             Self::WeatherPropertyInit(m) => m.encode(buf),
+            Self::BunkerCodeStart => Ok(()),
+            Self::UpdatePositionMuzzle => Ok(()),
+            Self::AskForStaticInventoryDebugDump => Ok(()),
+            Self::AttachObject(m) => m.encode(buf),
+            Self::DetachObject(m) => m.encode(buf),
+            Self::CreateHelicopter(m) => m.encode(buf),
+            Self::UpdateHelicopter(m) => m.encode(buf),
+            Self::UpdatePositionHelicopter(m) => m.encode(buf),
             Self::RequestRespawn => Ok(()),
             Self::LogoutRequest(m) => write_int(buf, m.logout_type, 0),
             Self::LogoutResponse(m) => write_int(buf, m.time, 0),
@@ -4630,19 +4554,7 @@ impl ReplicationMessage {
     /// Decode message fields given an already-parsed `msg_type`.
     pub fn decode_fields(msg_type: u32, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         match msg_type {
-            MSG_MESSAGES_BATCH => {
-                let count = rd.read_uleb128_usize()?;
-                rd.checked_array_len(count, 1)?;
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let sub_type = rd.read_uleb128_u32()?;
-                    if sub_type == MSG_MESSAGES_BATCH {
-                        return Err(WireError::UnsupportedFormat(MSG_MESSAGES_BATCH as u8));
-                    }
-                    items.push(Self::decode_fields(sub_type, rd)?);
-                }
-                Ok(Self::MessagesBatch(items))
-            }
+            MSG_MESSAGES_BATCH => MessageRegistry::Client.read_fields(msg_type, rd),
             MSG_ASK_FOR_HIVE_UPDATE => Ok(Self::AskForHiveUpdate(AskForHiveUpdateMsg {
                 update_type: rd.read_int(0)?,
             })),
@@ -4769,6 +4681,8 @@ impl ReplicationMessage {
                 Ok(Self::PasReceiverState(PasReceiverStateMsg::decode(rd)?))
             }
             MSG_TRANSMITTER_STATE => Ok(Self::TransmitterState(TransmitterStateMsg::decode(rd)?)),
+            MSG_SHOT_EVENT => Ok(Self::ShotEvent(ShotEventMsg::decode(rd)?)),
+            MSG_FIREARM_DAMAGE => Ok(Self::FirearmDamage(FirearmDamageMsg::decode(rd)?)),
             MSG_SHOT_EVENT_BATCH => Ok(Self::ShotEventBatch(ShotEventBatchMsg::decode(rd)?)),
             MSG_INVENTORY_COMMAND => Ok(Self::InventoryCommand(InventoryCommandMsg {
                 object: rd.read_network_id(0)?,
@@ -4806,6 +4720,14 @@ impl ReplicationMessage {
             MSG_WEATHER_PROPERTY_INIT => {
                 Ok(Self::WeatherPropertyInit(WeatherPropertyInitMsg::decode(rd)?))
             }
+            MSG_BUNKER_CODE_START => Ok(Self::BunkerCodeStart),
+            MSG_UPDATE_POSITION_MUZZLE => Ok(Self::UpdatePositionMuzzle),
+            MSG_ASK_FOR_STATIC_INVENTORY_DEBUG_DUMP => Ok(Self::AskForStaticInventoryDebugDump),
+            MSG_ATTACH_OBJECT => Ok(Self::AttachObject(AttachObjectMsg::decode(rd)?)),
+            MSG_DETACH_OBJECT => Ok(Self::DetachObject(DetachObjectMsg::decode(rd)?)),
+            MSG_CREATE_HELICOPTER => Ok(Self::CreateHelicopter(CreateHelicopterMsg::decode(rd)?)),
+            MSG_UPDATE_HELICOPTER => Ok(Self::UpdateHelicopter(UpdateHelicopterMsg::decode(rd)?)),
+            MSG_UPDATE_POSITION_HELICOPTER => Ok(Self::UpdatePositionHelicopter(UpdatePositionHelicopterMsg::decode(rd)?)),
             MSG_REQUEST_RESPAWN => Ok(Self::RequestRespawn),
             MSG_LOGOUT_REQUEST => Ok(Self::LogoutRequest(LogoutRequestMsg {
                 logout_type: rd.read_int(0)?,
@@ -4844,13 +4766,7 @@ impl ReplicationMessage {
 
     /// Decode a single framed message (`ULEB128(msg_type)` + fields), rejecting trailing bytes.
     pub fn decode_framed(bytes: &[u8]) -> Result<Self, WireError> {
-        let mut rd = WireReader::new(bytes);
-        let msg_type = rd.read_uleb128_u32()?;
-        let msg = Self::decode_fields(msg_type, &mut rd)?;
-        if !rd.is_empty() {
-            return Err(WireError::InvalidCount(rd.remaining()));
-        }
-        Ok(msg)
+        MessageRegistry::Client.decode(bytes)
     }
 }
 
@@ -4865,7 +4781,7 @@ pub fn encode_message_packet_into(
     let est: usize = messages.iter().map(|m| m.estimated_wire_bytes()).sum();
     buf.reserve(4 + est);
     write_uleb128_u32(buf, MSG_MESSAGES_BATCH);
-    write_uleb128_u64(buf, messages.len() as u64);
+    write_batch_count(buf, messages.len())?;
     for msg in messages {
         if matches!(msg, ReplicationMessage::MessagesBatch(_)) {
             return Err(WireError::UnsupportedFormat(MSG_MESSAGES_BATCH as u8));
@@ -4887,6 +4803,17 @@ pub fn encode_message_packet(messages: &[ReplicationMessage]) -> Result<Vec<u8>,
     let mut buf = Vec::with_capacity(4 + est);
     encode_message_packet_into(messages, &mut buf)?;
     Ok(buf)
+}
+
+/// Same ceiling as the session ingress visitor.
+const MAX_BATCH_ITEMS: usize = 256;
+
+fn write_batch_count(buf: &mut Vec<u8>, count: usize) -> Result<(), WireError> {
+    if count > MAX_BATCH_ITEMS {
+        return Err(WireError::InvalidCount(count));
+    }
+    write_uleb128_u64(buf, count as u64);
+    Ok(())
 }
 
 /// Default safe MTU budget for coalescing `MessagesBatch(3)` packets under 1512B UDP MTU.
@@ -4915,6 +4842,13 @@ fn append_or_flush_chunk(
     item: &[u8],
     max_packet_bytes: usize,
 ) {
+    // An already-framed batch must stay at the top level.
+    if item.first() == Some(&(MSG_MESSAGES_BATCH as u8)) {
+        flush_coalesced_chunk(out, cur_chunk, *cur_count);
+        *cur_count = 0;
+        out.push(item.to_vec());
+        return;
+    }
     if *cur_count == 0 {
         cur_chunk.extend_from_slice(item);
         *cur_count = 1;
@@ -4922,7 +4856,7 @@ fn append_or_flush_chunk(
     }
     let next_count = *cur_count + 1;
     let batch_len = 1 + uleb128_len(next_count as u64) + cur_chunk.len() + item.len();
-    if batch_len <= max_packet_bytes {
+    if next_count <= MAX_BATCH_ITEMS && batch_len <= max_packet_bytes {
         cur_chunk.extend_from_slice(item);
         *cur_count = next_count;
     } else {
@@ -4999,29 +4933,9 @@ pub fn coalesce_framed_packets_into_mtu_batches(
 
 /// Decode either a single framed message or an `enum=3 Messages` batch packet.
 pub fn decode_message_packet(bytes: &[u8]) -> Result<Vec<ReplicationMessage>, WireError> {
-    let mut rd = WireReader::new(bytes);
-    let msg_type = rd.read_uleb128_u32()?;
-    if msg_type == MSG_MESSAGES_BATCH {
-        let count = rd.read_uleb128_usize()?;
-        rd.checked_array_len(count, 1)?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let sub_type = rd.read_uleb128_u32()?;
-            if sub_type == MSG_MESSAGES_BATCH {
-                return Err(WireError::UnsupportedFormat(MSG_MESSAGES_BATCH as u8));
-            }
-            out.push(ReplicationMessage::decode_fields(sub_type, &mut rd)?);
-        }
-        if !rd.is_empty() {
-            return Err(WireError::InvalidCount(rd.remaining()));
-        }
-        Ok(out)
-    } else {
-        let msg = ReplicationMessage::decode_fields(msg_type, &mut rd)?;
-        if !rd.is_empty() {
-            return Err(WireError::InvalidCount(rd.remaining()));
-        }
-        Ok(vec![msg])
+    match ReplicationMessage::decode_framed(bytes)? {
+        ReplicationMessage::MessagesBatch(items) => Ok(items),
+        single => Ok(vec![single]),
     }
 }
 

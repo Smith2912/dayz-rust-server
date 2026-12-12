@@ -336,11 +336,11 @@ impl ScriptRpcAllowlist {
     pub fn vanilla_defaults() -> Self {
         let mut list = Self::empty();
         // Representative vanilla gameplay/UI sync RPC IDs (extendable by mission config)
-        list.allow(0, "RPC_USER_ACTION_MESSAGE", 512);
-        list.allow(1, "RPC_DAYZ_PLAYER_SYNC", 1024);
-        list.allow(2, "RPC_INVENTORY_REQUEST", 1024);
-        list.allow(10, "RPC_CHARACTER_EQUIP_SYNC", 1024);
-        list.allow(101, "RPC_MISSION_CUSTOM_SAFE", DEFAULT_MAX_SCRIPT_RPC_BYTES);
+        list.allow(0, "ERPC_SYNC_ITEM_VAR", 512);
+        list.allow(1, "ERPC_SYNC_STAT", 1024);
+        list.allow(2, "ERPC_WRITE_NOTE", 1024);
+        list.allow(10, "ERPC_ITEM_REPAIR", 1024);
+        // 101 is the ScriptRPC envelope ID. ERPC 101 is a developer command.
         list
     }
 

@@ -6,7 +6,7 @@ use dayz_transport::{
     handshake_record::{HandlerOutput, PendingSelector, RecordMetadata},
     state_two::StateTwoBackend,
 };
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 /// Opaque policy-owned token, separate from session, peer and native identity.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub enum MissDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetainedAdmission {
-    pub source: SocketAddrV4,
+    pub source: SocketAddr,
     pub session: SessionId,
     pub pending: PendingSelector,
     pub metadata: RecordMetadata,
@@ -45,7 +45,7 @@ pub enum MissPanicPhase {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MissPoison {
     pub phase: MissPanicPhase,
-    pub source: SocketAddrV4,
+    pub source: SocketAddr,
     pub outstanding: Option<MissReservation>,
 }
 
@@ -59,7 +59,7 @@ pub struct MissPoison {
 pub trait MissAdmissionPolicy {
     fn reserve(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         input: &[u8],
     ) -> Result<MissDecision, MissPolicyError>;
     fn commit(
@@ -114,7 +114,7 @@ impl<K> HandshakeOwner<K> {
 
     fn poison_miss<E>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         phase: MissPanicPhase,
         outstanding: Option<MissReservation>,
     ) -> MissFailure<E> {
@@ -129,7 +129,7 @@ impl<K> HandshakeOwner<K> {
     fn release_miss<E>(
         &mut self,
         policy: &mut dyn MissAdmissionPolicy,
-        source: SocketAddrV4,
+        source: SocketAddr,
         reservation: MissReservation,
     ) -> Result<Option<(MissPolicyError, MissReservation)>, MissFailure<E>> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -145,7 +145,7 @@ impl<K> HandshakeOwner<K> {
     pub(super) fn start_at_miss<B: StateTwoBackend<Key = K>>(
         &mut self,
         policy: &mut dyn MissAdmissionPolicy,
-        source: SocketAddrV4,
+        source: SocketAddr,
         backend: &mut B,
         input: &[u8],
         output: &mut [u8],
@@ -204,7 +204,7 @@ impl<K> HandshakeOwner<K> {
             }
         };
         if let Some(id) = started.session {
-            let valid = self.sessions.peer(id) == Some(std::net::SocketAddr::V4(source))
+            let valid = self.sessions.peer(id) == Some(source)
                 && self.pending_for_source(source) == Some((reservation.pending, id));
             let retained = self.record(id).map(|record| RetainedAdmission {
                 source,
@@ -288,8 +288,8 @@ mod tests {
         route: [1; 8],
         auxiliary: [2; 8],
     };
-    fn source(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), port)
+    fn source(port: u16) -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), port)
     }
     struct Policy {
         decision: Option<Result<MissDecision, MissPolicyError>>,
@@ -299,7 +299,7 @@ mod tests {
         fail_release: bool,
     }
     impl MissAdmissionPolicy for Policy {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             self.decision.take().expect("one miss per fixture")
         }
         fn commit(
@@ -645,7 +645,7 @@ mod tests {
         retained: Option<RetainedAdmission>,
     }
     impl MissAdmissionPolicy for BoundaryPolicy {
-        fn reserve(&mut self, _: SocketAddrV4, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
+        fn reserve(&mut self, _: SocketAddr, _: &[u8]) -> Result<MissDecision, MissPolicyError> {
             if self.panic_at == Some(MissPanicPhase::Reserve) {
                 panic!("reserve fixture");
             }
@@ -729,7 +729,7 @@ mod tests {
         assert_ne!(retained.metadata.auxiliary, META.auxiliary);
         assert_eq!(
             retained.metadata.auxiliary,
-            dayz_transport::handshake_record::HandshakePeer::from_ipv4(source(1)).0
+            dayz_transport::handshake_record::HandshakePeer::from(source(1)).auxiliary()
         );
     }
     #[test]

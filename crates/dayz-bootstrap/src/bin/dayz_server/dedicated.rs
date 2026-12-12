@@ -60,6 +60,7 @@ use dayz_bootstrap::{
 };
 use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
 use dayz_enforce::{
+    players_db::migration::VanillaStorageMigrator,
     storage_file::{AsyncFilePlayersDb, FilePlayersDb},
     world_storage::{AsyncWorldObjectStore, WorldObjectStore},
 };
@@ -87,7 +88,7 @@ use std::{
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -202,23 +203,11 @@ pub(super) fn world_name_from_mission_template(template: &str) -> String {
     }
 }
 
-pub(super) fn build_a2s_info_bytes(
+pub(super) fn listing_tags(
     cfg: &DedicatedServerConfig,
-    query_port: u16,
-    players: u8,
-    steam_id: Option<u64>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    build_a2s_info_bytes_with_clock(cfg, query_port, players, steam_id, (12, 0))
-}
-
-pub(super) fn build_a2s_info_bytes_with_clock(
-    cfg: &DedicatedServerConfig,
-    query_port: u16,
-    players: u8,
-    steam_id: Option<u64>,
     clock_hhmm: (i32, i32),
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let _ = query_port;
+    battleye: bool,
+) -> String {
     let etm = cfg.server_time_acceleration().clamp(0.1, 64.0);
     let entm = cfg.server_night_time_acceleration().clamp(0.1, 64.0);
     let shard_raw = cfg
@@ -234,7 +223,9 @@ pub(super) fn build_a2s_info_bytes_with_clock(
     };
     let (hh, mm) = (clock_hhmm.0.clamp(0, 23), clock_hhmm.1.clamp(0, 59));
     let mut tags: Vec<String> = Vec::with_capacity(10);
-    // BattlEye anti-cheat (`BEServer_x64.dll`) is not active; handshake sends `battlEye = false`.
+    if battleye {
+        tags.push("battleye".to_owned());
+    }
     if cfg.server_cfg().third_person_view == 0 {
         tags.push("no3rd".to_owned());
     }
@@ -251,6 +242,16 @@ pub(super) fn build_a2s_info_bytes_with_clock(
     tags.push(format!("etm{etm:.6}"));
     tags.push(format!("entm{entm:.6}"));
     tags.push(format!("{hh:02}:{mm:02}"));
+    tags.join(",")
+}
+
+pub(super) fn build_a2s_info_bytes(
+    cfg: &DedicatedServerConfig,
+    players: u8,
+    steam_id: Option<u64>,
+    steam_secure: bool,
+    tags: String,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let info = dayz_query::Info {
         protocol: 17,
         name: cfg.hostname().to_owned(),
@@ -264,13 +265,13 @@ pub(super) fn build_a2s_info_bytes_with_clock(
         server_type: b'd',
         environment: b'w',
         password_protected: cfg.passworded(),
-        secure: cfg.steam_auth(),
+        secure: steam_secure,
         version: "1.30.164446".to_owned(),
         extra: Some(dayz_query::Extra {
             game_port: Some(cfg.game_port()),
             steam_id,
             spectator: None,
-            keywords: Some(tags.join(",")),
+            keywords: Some(tags),
             game_id: Some(221_100),
         }),
     };
@@ -303,31 +304,6 @@ fn push_short_string(out: &mut Vec<u8>, s: &str) {
     let bytes = truncate_utf8_bytes(s, usize::from(u8::MAX));
     out.push(bytes.len() as u8);
     out.extend_from_slice(bytes);
-}
-
-pub(super) fn a2s_challenge_for(source: SocketAddr, salt: u32) -> [u8; 4] {
-    let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(salt);
-    match source.ip() {
-        IpAddr::V4(ip) => {
-            h ^= u64::from(u32::from(ip));
-        }
-        IpAddr::V6(ip) => {
-            for chunk in ip.octets().chunks_exact(4) {
-                h ^= u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                h = h.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            }
-        }
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    let mut bytes = (h as u32).to_le_bytes();
-    if bytes == [0xFF, 0xFF, 0xFF, 0xFF] || bytes == [0, 0, 0, 0] {
-        bytes[0] ^= 0x01;
-    }
-    bytes
 }
 
 pub(super) fn build_a2s_rules_bytes(
@@ -492,6 +468,25 @@ fn send_query_reply(query: &UdpSocket, source: SocketAddr, bytes: &[u8]) -> io::
     }
 }
 
+fn drain_steam_packets(
+    gs: &mut SteamGameServerAuth,
+    socket: &UdpSocket,
+    buf: &mut [u8; 2048],
+) -> io::Result<u64> {
+    let mut sent = 0;
+    for _ in 0..64 {
+        let Some((dest, len)) = gs.next_shared_packet(buf) else {
+            break;
+        };
+        match socket.send_to(&buf[..len], dest) {
+            Ok(_) => sent += 1,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || is_udp_conn_reset(&e) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(sent)
+}
+
 fn resolve_server_root(args: &RunCliArgs) -> Option<PathBuf> {
     if let Some(root) = &args.server_root {
         return Some(root.clone());
@@ -546,6 +541,9 @@ pub(super) fn open_controlled_mission(
 }
 
 pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
+    if args.steam_auth {
+        ensure_steam_app_id_env();
+    }
     let _ctrl_guard = CtrlHandlerGuard::install();
     let start = Instant::now();
     let server_root = resolve_server_root(&args);
@@ -561,7 +559,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         server_mods: args.server_mods.clone(),
         limit_fps: args.limit_fps,
         no_file_patching: args.no_file_patching,
-        bind_ip: Some(IpAddr::V4(args.bind_ip)),
+        bind_ip: Some(args.bind_ip),
         steam_auth: args.steam_auth,
         verify_signatures: args.verify_signatures.map(u32::from),
         max_players: args.max_players.map(u32::from),
@@ -574,11 +572,19 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         return Err("dedicated run mode requires --server-root=<path> or -config=<serverRoot/serverDZ.cfg>".into());
     };
 
-    let IpAddr::V4(bind_ip) = cfg.bind_ip() else {
-        return Err("dedicated run mode currently requires an IPv4 --bind-ip".into());
-    };
+    let bind_ip = cfg.bind_ip();
     let game_port = cfg.game_port();
     let query_port = args.query_port.unwrap_or_else(|| cfg.query_port());
+    if (args.steam_public || args.battleye_adapter.is_some())
+        && (cfg.verify_signatures() != 2 || !cfg.anti_cheat().enabled)
+    {
+        return Err(
+            "public listing and BattlEye require verifySignatures=2 and server anti-cheat".into(),
+        );
+    }
+    if query_port == game_port || query_port == 0 {
+        return Err("use a distinct, nonzero UDP query port".into());
+    }
     let max_peers = cfg.max_players().clamp(1, 120) as usize;
     let tick_ms = cfg
         .limit_fps()
@@ -620,23 +626,23 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     let journal = Rc::new(RefCell::new(events));
 
     let mut steam_auth = if cfg.steam_auth() {
-        ensure_steam_app_id_env();
         let dll_path = server_root
-            .as_deref()
-            .map(|r| r.join("steam_api64.dll"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("steam_api64.dll"));
+            .as_ref()
+            .ok_or("missing server root")?
+            .join("steam_api64.dll");
         let world_map = world_name_from_mission_template(cfg.mission_template());
         let gs = SteamGameServerAuth::init_with_options(
             &dll_path,
             &SteamServerInitOptions {
                 game_port,
-                // Map to QUERY_PORT_NONE (0xFFFF) so steamclient64.dll does not bind UDP query_port before Rust's A2S socket.
-                query_port: 0,
+                // Rust owns the real query socket and pumps Steamworks shared-port traffic.
+                query_port: u16::MAX,
                 map_name: &world_map,
                 server_name: cfg.hostname(),
                 max_players: cfg.max_players().clamp(1, 120) as i32,
-                advertise: !bind_ip.is_loopback(),
+                advertise: args.steam_public,
+                password_protected: cfg.passworded(),
+                tags: "",
                 version: "1.30.164446",
             },
         )?;
@@ -674,6 +680,10 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         OwnedControlEvent::new(false, false).map_err(|e| format!("control event: {e:?}"))?,
     );
     manager.set_steam_auth_enabled(cfg.steam_auth());
+    manager.set_login_queue_limits(
+        cfg.server_cfg().login_queue_concurrent_players,
+        cfg.server_cfg().login_queue_max_players,
+    );
 
     let services = DiagnosticServices::with_config(
         journal.clone(),
@@ -686,8 +696,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     )
     .map_err(|e| format!("packet storage: {e:?}"))?;
 
-    let query_addr = SocketAddrV4::new(bind_ip, query_port);
-    let game_addr = SocketAddrV4::new(bind_ip, game_port);
+    let query_addr = SocketAddr::new(bind_ip, query_port);
+    let game_addr = SocketAddr::new(bind_ip, game_port);
     let query = UdpSocket::bind(query_addr)?;
     query.set_nonblocking(true)?;
     let game = UdpSocket::bind(game_addr)?;
@@ -721,6 +731,31 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             return Err("controlled mission attachment refused".into());
         }
     };
+    let mut stage4 = Stage4Coordinator::from_dedicated_config_live(
+        &cfg,
+        server_root.as_deref(),
+        players_db,
+        world_store,
+        args.synthetic_peers > 0,
+    );
+    stage4.set_synthetic_peers(usize::from(args.synthetic_peers));
+    if cfg.verify_signatures() > 0
+        && stage4.pbo_engine.as_ref().is_none_or(|engine| {
+            engine.catalog().is_empty() || engine.policy().allowed_bikeys.is_empty()
+        })
+    {
+        return Err(
+            "signature verification requires a complete PBO/mod scan and trusted .bikey files"
+                .into(),
+        );
+    }
+    if let Some(path) = args.battleye_adapter.as_deref() {
+        // SAFETY: the operator explicitly selects a trusted implementation of
+        // docs/dayz_be_adapter.h. This thread owns it through shutdown.
+        stage4.battleye =
+            Some(unsafe { dayz_session::battleye::Adapter::load(path, game_port, query_port)? });
+    }
+    let battleye = stage4.battleye.is_some();
     let shard_id = cfg
         .server_cfg()
         .shard_id
@@ -731,19 +766,11 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         shard_id,
         von_disabled: cfg.disable_von(),
         von_codec_quality: i32::try_from(cfg.von_codec_quality().max(1)).unwrap_or(20),
-        battl_eye: false,
+        battl_eye: battleye,
         sig_ver_required: cfg.verify_signatures(),
         populate_player_name: true,
     });
 
-    let mut stage4 = Stage4Coordinator::from_dedicated_config_live(
-        &cfg,
-        server_root.as_deref(),
-        players_db,
-        world_store,
-        args.synthetic_peers > 0,
-    );
-    stage4.set_synthetic_peers(usize::from(args.synthetic_peers));
     let rcon_password = args
         .rcon_password
         .clone()
@@ -799,23 +826,14 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             server_ready: true,
         };
         Some(MetricsHttpServer::start(
-            SocketAddr::V4(SocketAddrV4::new(metrics_bind_ip, mport)),
+            SocketAddr::new(metrics_bind_ip.into(), mport),
             initial_snapshot,
         )?)
     } else {
         None
     };
-    let mut last_players_advertised = u8::MAX;
-    let mut last_steam_id = None;
-    let mut last_clock_hhmm = (-1i32, -1i32);
-    let dt0 = stage4.environment.date_time();
-    let mut cached_info = build_a2s_info_bytes_with_clock(
-        &cfg,
-        query_port,
-        0,
-        None,
-        (i32::from(dt0.hour), i32::from(dt0.minute)),
-    )?;
+    let mut last_info = None;
+    let mut cached_info = Vec::new();
     let mut trusted_sigs: Vec<String> = stage4
         .pbo_engine
         .as_ref()
@@ -832,10 +850,9 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     trusted_sigs.dedup();
     let cached_rules =
         build_a2s_rules_bytes_with_meta(&cfg, &stage4.client_mods_meta, &trusted_sigs)?;
-    let query_salt: u32 = ((start.elapsed().as_nanos() as u32)
-        ^ (u32::from(game_port) << 16)
-        ^ u32::from(query_port))
-        | 1;
+    let challenges = dayz_query::responder::Challenges::default();
+    let mut sdk_packets_sent = 0u64;
+    let mut listing_activations = 0u64;
 
     let deadline = cfg
         .duration_seconds()
@@ -856,6 +873,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         "verify_signatures": cfg.verify_signatures(),
         "mods_loaded": stage4.mods_loaded,
         "steam_auth": cfg.steam_auth(),
+        "steam_public_requested": args.steam_public,
+        "battleye_adapter_active": battleye,
         "synthetic_peers": args.synthetic_peers,
         "disable_von": cfg.disable_von(),
         "von_codec_quality": cfg.von_codec_quality(),
@@ -890,33 +909,44 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         let mut query_bytes = [0u8; 2048];
         let mut retire_buf = Vec::with_capacity(8);
         let mut auth_sessions_buf: Vec<SessionId> = Vec::with_capacity(16);
+        let mut login_retry = false;
         while deadline.is_none_or(|d| Instant::now() < d) {
             if ctrl_c_requested() {
                 graceful_shutdown_reason = Some("ctrl_c".to_owned());
                 break;
             }
             let tick_start = Instant::now();
+            stage4.pump_protection(server.input_mut(), &journal)?;
             let current_players = stage4.active_player_count();
             let current_steam_id = steam_auth
                 .as_ref()
+                .filter(|gs| gs.is_logged_on())
                 .map(SteamGameServerAuth::steam_id)
                 .filter(|&id| id != 0);
             let cur_dt = stage4.environment.date_time();
             let cur_hhmm = (i32::from(cur_dt.hour), i32::from(cur_dt.minute));
-            if current_players != last_players_advertised
-                || current_steam_id != last_steam_id
-                || cur_hhmm != last_clock_hhmm
+            let secure = current_steam_id.is_some()
+                && steam_auth
+                    .as_ref()
+                    .is_some_and(SteamGameServerAuth::is_secure);
+            let info_state = (current_players, current_steam_id, secure, cur_hhmm);
+            if last_info != Some(info_state) {
+                let tags = listing_tags(&cfg, cur_hhmm, battleye);
+                if let Some(gs) = steam_auth.as_mut() {
+                    gs.set_listing_tags(&tags)?;
+                }
+                cached_info =
+                    build_a2s_info_bytes(&cfg, current_players, current_steam_id, secure, tags)?;
+                last_info = Some(info_state);
+            }
+            if let Some(gs) = steam_auth.as_mut()
+                && let Some(active) = gs.sync_listing()
             {
-                cached_info = build_a2s_info_bytes_with_clock(
-                    &cfg,
-                    query_port,
-                    current_players,
-                    current_steam_id,
-                    cur_hhmm,
-                )?;
-                last_players_advertised = current_players;
-                last_steam_id = current_steam_id;
-                last_clock_hhmm = cur_hhmm;
+                listing_activations += u64::from(active);
+                let msg =
+                    format!("[steam] advertising={active} game={game_addr} query={query_addr}");
+                file_logs.log_console(&msg);
+                eprintln!("{msg}");
             }
 
             for _ in 0..MAX_QUERY_PER_TICK {
@@ -927,42 +957,48 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                             continue;
                         }
                         let pkt = &query_bytes[..length];
-                        if dayz_query::decode_info_request(pkt).is_ok() {
-                            send_query_reply(&query, source, &cached_info)?;
-                        } else if length == 9 && pkt[..5] == [0xFF, 0xFF, 0xFF, 0xFF, 0x56] {
-                            let challenge = a2s_challenge_for(source, query_salt);
-                            if pkt[5..9] == challenge {
-                                send_query_reply(&query, source, &cached_rules)?;
-                            } else {
-                                let ch_pkt = dayz_query::encode_reply(
-                                    &dayz_query::Reply::Challenge(challenge),
-                                )?;
-                                send_query_reply(&query, source, &ch_pkt)?;
-                            }
-                        } else if length == 9 && pkt[..5] == [0xFF, 0xFF, 0xFF, 0xFF, 0x55] {
-                            let challenge = a2s_challenge_for(source, query_salt);
-                            if pkt[5..9] == challenge {
+                        use dayz_query::responder::Request;
+                        match challenges.classify(
+                            source.ip(),
+                            start.elapsed().as_secs(),
+                            args.steam_public,
+                            pkt,
+                        ) {
+                            Request::Info => send_query_reply(&query, source, &cached_info)?,
+                            Request::Rules => send_query_reply(&query, source, &cached_rules)?,
+                            Request::Player => {
                                 let now_ms = stage4.elapsed_ms();
-                                let mut active: Vec<(&str, f32)> = stage4
+                                let mut active: Vec<_> = stage4
                                     .sessions
                                     .values()
+                                    .filter(|s| s.client_state >= 6)
                                     .map(|s| {
-                                        let dur_secs =
-                                            (now_ms.saturating_sub(s.joined_at_ms) as f32) / 1000.0;
-                                        (s.name.as_str(), dur_secs)
+                                        (
+                                            s.name.as_str(),
+                                            now_ms.saturating_sub(s.joined_at_ms) as f32 / 1000.0,
+                                        )
                                     })
                                     .collect();
                                 active.sort_by(|a, b| a.0.cmp(b.0));
-                                let player_pkt = build_a2s_player_bytes(&active);
-                                send_query_reply(&query, source, &player_pkt)?;
-                            } else {
-                                let ch_pkt = dayz_query::encode_reply(
-                                    &dayz_query::Reply::Challenge(challenge),
-                                )?;
-                                send_query_reply(&query, source, &ch_pkt)?;
+                                send_query_reply(&query, source, &build_a2s_player_bytes(&active))?;
                             }
+                            Request::Challenge(value) => {
+                                let reply =
+                                    dayz_query::encode_reply(&dayz_query::Reply::Challenge(value))?;
+                                send_query_reply(&query, source, &reply)?;
+                            }
+                            Request::Steam => {
+                                if let (Some(gs), SocketAddr::V4(peer)) =
+                                    (steam_auth.as_mut(), source)
+                                {
+                                    gs.handle_shared_packet(peer, pkt);
+                                }
+                            }
+                            Request::Ignore => {}
                         }
                     }
+                    // Winsock drops the remainder of oversized UDP messages.
+                    Err(err) if err.raw_os_error() == Some(10040) => continue,
                     Err(err)
                         if err.kind() == io::ErrorKind::WouldBlock || is_udp_conn_reset(&err) =>
                     {
@@ -970,6 +1006,10 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     }
                     Err(err) => return Err(err.into()),
                 }
+            }
+
+            if let Some(gs) = steam_auth.as_mut() {
+                sdk_packets_sent += drain_steam_packets(gs, &query, &mut query_bytes)?;
             }
 
             let _ = expire_diagnostic_transports(&mut server, Instant::now());
@@ -1015,7 +1055,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            if auth_progressed {
+            if auth_progressed || login_retry {
+                login_retry = false;
                 if let Some(gs) = steam_auth.as_mut() {
                     pump_steam_auth(
                         gs,
@@ -1032,11 +1073,11 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     .input_mut()
                     .active_auth_sessions_into(&mut auth_sessions_buf);
                 for &session in &auth_sessions_buf {
-                    let _ = server.send_pending_player_login_for_session(
+                    login_retry |= server.send_pending_player_login_for_session(
                         session,
                         gs_steam_id,
                         gs_secure,
-                    );
+                    ).is_err();
                 }
             }
 
@@ -1181,6 +1222,11 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         Ok(())
     })();
 
+    if let Some(gs) = steam_auth.as_mut() {
+        gs.stop_advertising();
+        // Best effort final SDK traffic before releasing the query socket.
+        sdk_packets_sent += drain_steam_packets(gs, &query, &mut [0; 2048]).unwrap_or(0);
+    }
     stage4.flush_persistence_on_shutdown();
     let mut stopped = server.shutdown();
     let committed_sessions: Vec<_> = stopped
@@ -1211,6 +1257,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         http.stop();
     }
     drop(rcon);
+    drop(stage4.battleye.take());
     drop(steam_auth);
     drop(stopped.input);
     drop(query);
@@ -1222,6 +1269,8 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
 
     let mut stopped_value = serde_json::json!({
         "mode": "dedicated_stopped",
+        "steam_listing_activations": listing_activations,
+        "steam_shared_packets_sent": sdk_packets_sent,
         "mission": stopped.mission,
         "persistence_dir": cfg.persistence_dir(),
         "events_count": journal.borrow().len(),
@@ -1400,6 +1449,52 @@ pub(super) fn run_import_json(
         "in_json": in_json_path,
         "players_imported": players_imported,
         "world_objects_imported": world_objects_imported,
+    }))?)?;
+    Ok(())
+}
+
+pub(super) fn run_import_vanilla(
+    vanilla_storage_dir: &Path,
+    rust_storage_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report =
+        VanillaStorageMigrator::import_vanilla_storage(vanilla_storage_dir, rust_storage_dir)?;
+    emit(&diagnostic_record(&serde_json::json!({
+        "mode": "import_vanilla",
+        "vanilla_storage_dir": vanilla_storage_dir,
+        "rust_storage_dir": rust_storage_dir,
+        "players_migrated": report.players_migrated,
+        "legacy_uids_normalized": report.legacy_uids_normalized,
+        "type_entries_migrated": report.type_entries_migrated,
+        "world_items_migrated": report.world_items_migrated,
+        "containers_migrated": report.containers_migrated,
+        "vehicles_migrated": report.vehicles_migrated,
+        "players_db_present": report.players_db_present,
+        "types_bin_present": report.types_bin_present,
+        "vehicles_bin_present": report.vehicles_bin_present,
+    }))?)?;
+    Ok(())
+}
+
+pub(super) fn run_export_vanilla(
+    rust_storage_dir: &Path,
+    vanilla_storage_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report =
+        VanillaStorageMigrator::export_vanilla_storage(rust_storage_dir, vanilla_storage_dir)?;
+    emit(&diagnostic_record(&serde_json::json!({
+        "mode": "export_vanilla",
+        "rust_storage_dir": rust_storage_dir,
+        "vanilla_storage_dir": vanilla_storage_dir,
+        "players_migrated": report.players_migrated,
+        "legacy_uids_normalized": report.legacy_uids_normalized,
+        "type_entries_migrated": report.type_entries_migrated,
+        "world_items_migrated": report.world_items_migrated,
+        "containers_migrated": report.containers_migrated,
+        "vehicles_migrated": report.vehicles_migrated,
+        "players_db_present": report.players_db_present,
+        "types_bin_present": report.types_bin_present,
+        "vehicles_bin_present": report.vehicles_bin_present,
     }))?)?;
     Ok(())
 }

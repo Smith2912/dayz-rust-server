@@ -731,7 +731,7 @@ pub struct CombatAntiCheatTelemetry {
 #[derive(Debug, Clone, Default)]
 pub struct CombatValidator {
     policy: CombatValidationPolicy,
-    last_shot_ms_by_attacker: HashMap<u64, u64>,
+    last_shot_by_attacker: HashMap<u64, (u64, Option<u64>)>,
     last_melee_ms_by_attacker: HashMap<u64, u64>,
     telemetry: CombatAntiCheatTelemetry,
 }
@@ -740,7 +740,7 @@ impl CombatValidator {
     pub fn new(policy: CombatValidationPolicy) -> Self {
         Self {
             policy,
-            last_shot_ms_by_attacker: HashMap::new(),
+            last_shot_by_attacker: HashMap::new(),
             last_melee_ms_by_attacker: HashMap::new(),
             telemetry: CombatAntiCheatTelemetry::default(),
         }
@@ -759,14 +759,14 @@ impl CombatValidator {
     }
 
     pub fn tracked_attackers_len(&self) -> usize {
-        self.last_shot_ms_by_attacker
+        self.last_shot_by_attacker
             .len()
             .max(self.last_melee_ms_by_attacker.len())
     }
 
     /// Removes per-attacker cooldown entries on client disconnect so memory stays bounded.
     pub fn remove_attacker(&mut self, attacker_id: u64) {
-        self.last_shot_ms_by_attacker.remove(&attacker_id);
+        self.last_shot_by_attacker.remove(&attacker_id);
         self.last_melee_ms_by_attacker.remove(&attacker_id);
     }
 
@@ -789,6 +789,7 @@ impl CombatValidator {
             true,
             now_ms,
             false,
+            None,
         )
     }
 
@@ -813,6 +814,31 @@ impl CombatValidator {
             los_clear,
             now_ms,
             true,
+            None,
+        )
+    }
+
+    /// Validate a hit already charged against a server-recorded shot. All hits
+    /// from that shot share a cooldown, but each needs its own geometry checks.
+    pub fn validate_shot_hit(
+        &mut self,
+        attacker_id: u64,
+        attacker_alive: bool,
+        target_id: u64,
+        target_pos: [f32; 3],
+        los_clear: bool,
+        shot: &crate::combat::RecentFirearmShot,
+    ) -> CombatValidationDecision {
+        self.validate_hit_common(
+            attacker_id,
+            attacker_alive,
+            shot.origin,
+            target_id,
+            target_pos,
+            los_clear,
+            shot.fired_at_ms,
+            true,
+            Some(shot.weapon_oid),
         )
     }
 
@@ -827,6 +853,7 @@ impl CombatValidator {
         los_clear: bool,
         now_ms: u64,
         is_firearm: bool,
+        weapon_oid: Option<u64>,
     ) -> CombatValidationDecision {
         self.telemetry.total_checks += 1;
 
@@ -873,14 +900,18 @@ impl CombatValidator {
         } else {
             self.policy.min_melee_interval_ms
         };
-        let table = if is_firearm {
-            &mut self.last_shot_ms_by_attacker
+        let previous = if is_firearm {
+            self.last_shot_by_attacker.get(&attacker_id).copied()
         } else {
-            &mut self.last_melee_ms_by_attacker
+            self.last_melee_ms_by_attacker
+                .get(&attacker_id)
+                .map(|&ms| (ms, None))
         };
-        if min_interval_ms > 0
-            && let Some(&prev_ms) = table.get(&attacker_id)
-            && (now_ms < prev_ms || now_ms - prev_ms < min_interval_ms)
+        let same_shot = weapon_oid.is_some() && previous == Some((now_ms, weapon_oid));
+        if !same_shot
+            && min_interval_ms > 0
+            && let Some((prev_ms, _)) = previous
+            && now_ms.saturating_sub(prev_ms) < min_interval_ms
         {
             return self.deny(CombatViolationKind::FireRateExceeded);
         }
@@ -889,10 +920,11 @@ impl CombatValidator {
             return self.deny(CombatViolationKind::LineOfSightBlocked);
         }
 
-        if let Some(slot) = table.get_mut(&attacker_id) {
-            *slot = now_ms;
+        if is_firearm {
+            self.last_shot_by_attacker
+                .insert(attacker_id, (now_ms, weapon_oid));
         } else {
-            table.insert(attacker_id, now_ms);
+            self.last_melee_ms_by_attacker.insert(attacker_id, now_ms);
         }
 
         self.telemetry.allowed_hits += 1;
@@ -1055,6 +1087,45 @@ mod tests {
             Err(InventoryValidationError::InventoryFull { .. })
         ));
         assert_eq!(inv.telemetry().inventory_denials, 7);
+    }
+
+    #[test]
+    fn combat_cooldown_counts_shots_and_checks_every_target() {
+        use crate::combat::{FirearmSpec, RecentFirearmShot};
+        use CombatValidationDecision::{Allow, Deny};
+        let mut validator = CombatValidator::default();
+        let mut shot = RecentFirearmShot {
+            weapon_oid: 123,
+            spec: FirearmSpec::from_classname("Saiga"),
+            origin: [0.0; 3],
+            max_range_m: 100.0,
+            fired_at_ms: 100,
+            remaining_hits: 3,
+        };
+        let pos = [0.0, 0.0, 10.0];
+        assert_eq!(
+            validator.validate_shot_hit(1, true, 2, pos, true, &shot),
+            Allow
+        );
+        assert_eq!(
+            validator.validate_shot_hit(1, true, 3, pos, true, &shot),
+            Allow
+        );
+        assert_eq!(
+            validator.validate_shot_hit(1, true, 4, pos, false, &shot),
+            Deny(CombatViolationKind::LineOfSightBlocked)
+        );
+        shot.weapon_oid += 1;
+        assert_eq!(
+            validator.validate_shot_hit(1, true, 2, pos, true, &shot),
+            Deny(CombatViolationKind::FireRateExceeded)
+        );
+        shot.weapon_oid -= 1;
+        shot.fired_at_ms += 1;
+        assert_eq!(
+            validator.validate_shot_hit(1, true, 2, pos, true, &shot),
+            Deny(CombatViolationKind::FireRateExceeded)
+        );
     }
 
     #[test]

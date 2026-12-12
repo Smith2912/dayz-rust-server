@@ -2,6 +2,7 @@
 use super::*;
 pub mod fixture_wrapper;
 mod init_reader;
+pub(crate) use init_reader::read_literal_init;
 use serde::Serialize;
 use std::{
     cell::{Cell, Ref, RefCell},

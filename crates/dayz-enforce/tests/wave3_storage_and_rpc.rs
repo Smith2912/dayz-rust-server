@@ -470,3 +470,13 @@ fn respawn_and_logout_countdown_cancel_and_disk_flush_roundtrip() {
     assert_eq!(lookup_status, 1);
     assert_eq!(record.position, pos2);
 }
+
+#[test]
+fn vanilla_rpc_allowlist_does_not_confuse_message_and_rpc_numbers() {
+    let list = dayz_enforce::gameplay_rpc::ScriptRpcAllowlist::vanilla_defaults();
+    assert_eq!(list.get(0).unwrap().name, "ERPC_SYNC_ITEM_VAR");
+    assert_eq!(list.get(1).unwrap().name, "ERPC_SYNC_STAT");
+    for id in (28..=56).chain(79..=87).chain(93..=103).chain([64, 112, -1]) {
+        assert!(list.get(id).is_none(), "unexpected default ERPC {id}");
+    }
+}

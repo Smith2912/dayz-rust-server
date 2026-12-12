@@ -29,14 +29,14 @@ pub enum OwnerReceiveError<E> {
 impl<K> HandshakeOwner<K> {
     /// Select the established record and exclusively use its actual owned key.
     ///
-    /// `source` and `input` must be from the same fresh positive IPv4 receive.
+    /// `source` and `input` must be from the same fresh positive UDP receive.
     /// This does not poll a socket or turn WouldBlock into an empty packet.
     /// Pending-only entries do not select a key. Broken established bindings
     /// fail explicitly, without the missing-record plaintext fallback. No maps
     /// or handshake states are changed, and no packet-sized allocation occurs.
     pub fn receive_local_with<E, F>(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         input: &[u8],
         output: &mut [u8],
         count: &mut u64,
@@ -45,7 +45,7 @@ impl<K> HandshakeOwner<K> {
     where
         F: FnOnce(&mut K, &mut [u8], &mut u64, u64) -> Result<u32, E>,
     {
-        let peer = HandshakePeer::from_ipv4(source);
+        let peer = HandshakePeer::from(source);
         let row = self
             .bindings
             .established
@@ -70,7 +70,7 @@ impl<K> HandshakeOwner<K> {
         };
         // Validate the registry identity as well as the independently owned
         // index and record metadata. An unavailable row is not an ordinary miss.
-        if self.sessions.peer(row.id) != Some(SocketAddr::V4(source)) {
+        if self.sessions.peer(row.id) != Some(source) {
             return Err(OwnerReceiveError::BindingUnavailable);
         }
         let entry = self
@@ -124,8 +124,8 @@ mod tests {
     use super::*;
     use dayz_transport::{handshake_record::RecordMetadata, local_receive::LocalReceivePath};
 
-    fn source(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), port)
+    fn source(port: u16) -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), port)
     }
 
     fn establish(owner: &mut HandshakeOwner<u32>, port: u16, state: u32) -> SessionId {
@@ -147,7 +147,7 @@ mod tests {
             .unwrap();
         let selection = Selection {
             id,
-            peer: HandshakePeer::from_ipv4(source(port)),
+            peer: HandshakePeer::from(source(port)),
             pending: PendingSelector(port + 10),
         };
         owner
@@ -282,7 +282,7 @@ mod tests {
                 }
                 1 => owner.bindings.established[0].id = foreign_id,
                 2 => owner.bindings.established[0].selector = EstablishedAssociation(999),
-                3 => owner.sessions.get_mut(id).unwrap().peer = HandshakePeer::from_ipv4(source(9)),
+                3 => owner.sessions.get_mut(id).unwrap().peer = HandshakePeer::from(source(9)),
                 4 => owner.bindings.established[0].id = second,
                 5 => owner.sessions.get_mut(id).unwrap().record.key = None,
                 _ => unreachable!(),
@@ -435,7 +435,7 @@ mod tests {
         // Simulate a retained stale binding to the reused slot: fail closed.
         owner.bindings.established[0] = Binding {
             id: old,
-            peer: HandshakePeer::from_ipv4(source(1)),
+            peer: HandshakePeer::from(source(1)),
             selector: EstablishedAssociation(101),
         };
         count = 8;

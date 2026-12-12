@@ -155,7 +155,7 @@ mod tests {
     use super::*;
 
     fn peer(id: u8, padding: u8) -> HandshakePeer {
-        HandshakePeer([id, 2, 3, 4, 5, 6, padding, padding])
+        HandshakePeer::V4([id, 2, 3, 4, 5, 6, padding, padding])
     }
 
     #[test]
@@ -177,7 +177,7 @@ mod tests {
         store.register(peer(1, 7), 0xabcd_0002).unwrap();
         let row = store.indexed(2).unwrap();
         assert_eq!(row.metadata, 0xabcd_0002);
-        assert_eq!(row.peer.0, peer(1, 7).0);
+        assert_eq!(row.peer.auxiliary(), peer(1, 7).auxiliary());
         assert_eq!(row.present, 1);
         assert_eq!(store.by_peer(peer(1, 9)), Some(0xabcd_0002));
         assert_eq!(store.len(), 1);
@@ -196,14 +196,14 @@ mod tests {
             store.register(peer(2, 8), 0x10001),
             Err(OuterRegistrationError::SlotInUse)
         );
-        assert_eq!(store.indexed(1).unwrap().peer.0, peer(1, 7).0);
+        assert_eq!(store.indexed(1).unwrap().peer.auxiliary(), peer(1, 7).auxiliary());
         assert_eq!(
             store.register(peer(1, 9), 0x10001),
             Err(OuterRegistrationError::AfterSlot(
                 OuterInsertCause::PeerInUse
             ))
         );
-        assert_eq!(store.indexed(1).unwrap().peer.0, peer(1, 9).0);
+        assert_eq!(store.indexed(1).unwrap().peer.auxiliary(), peer(1, 9).auxiliary());
         assert_eq!(store.by_peer(peer(1, 0)), Some(0x10001));
     }
 

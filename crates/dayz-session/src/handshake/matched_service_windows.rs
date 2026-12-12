@@ -6,7 +6,7 @@ use dayz_transport::{
     packet_materialization::{MaterializeError, PacketBuffer, PacketClock, PacketCreateError},
 };
 use std::{
-    net::SocketAddrV4,
+    net::SocketAddr,
     sync::{Mutex, MutexGuard, TryLockError},
 };
 
@@ -154,7 +154,7 @@ impl<C: PacketClock> ServiceOwner for MatchedOwner<C> {
     type Error = MatchedOwnerError<C::Error>;
     fn consume(
         &self,
-        _source: &mut SocketAddrV4,
+        _source: &mut SocketAddr,
         bytes: &mut [u8],
         _context: ServiceContext,
     ) -> Result<(), Self::Error> {

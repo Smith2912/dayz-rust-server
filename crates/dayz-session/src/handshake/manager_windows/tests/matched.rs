@@ -38,7 +38,7 @@ fn drive<O: ServiceOwner>(
     field: u32,
     flags: u16,
     envelope: EnvelopeProbe,
-    received_source: SocketAddrV4,
+    received_source: SocketAddr,
 ) -> Attempt<O::Error> {
     let rsa = rsa();
     let public = RsaBindingProvider::new(1).unwrap();
@@ -321,7 +321,7 @@ impl<C: PacketClock> ServiceOwner for Delegate<C> {
     type Error = DelegatedError<C::Error>;
     fn consume(
         &self,
-        source: &mut SocketAddrV4,
+        source: &mut SocketAddr,
         bytes: &mut [u8],
         context: ServiceContext,
     ) -> Result<(), Self::Error> {

@@ -21,10 +21,10 @@ impl<K> HandshakeOwner<K> {
     /// miss models native1; no key/state predicate or key mutation is added.
     pub fn set_established_control(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         value: u64,
     ) -> Result<ControlUpdate, ControlUpdateError> {
-        let peer = HandshakePeer::from_ipv4(source);
+        let peer = HandshakePeer::from(source);
         let Some(row) = self
             .bindings
             .established
@@ -34,7 +34,7 @@ impl<K> HandshakeOwner<K> {
         else {
             return Ok(ControlUpdate::Missing);
         };
-        if self.sessions.peer(row.id) != Some(SocketAddr::V4(source)) {
+        if self.sessions.peer(row.id) != Some(source) {
             return Err(ControlUpdateError::BindingUnavailable);
         }
         let entry = self
@@ -56,8 +56,8 @@ impl<K> HandshakeOwner<K> {
 mod tests {
     use super::*;
     use dayz_transport::handshake_record::RecordMetadata;
-    fn source() -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), 7)
+    fn source() -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), 7)
     }
     #[test]
     fn actual_control_updates_without_a_crypto_key_or_state_gate() {
@@ -87,7 +87,7 @@ mod tests {
             .associate(
                 Selection {
                     id,
-                    peer: HandshakePeer::from_ipv4(source()),
+                    peer: HandshakePeer::from(source()),
                     pending: PendingSelector(5),
                 },
                 EstablishedAssociation(101),

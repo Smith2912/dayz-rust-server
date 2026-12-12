@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 pub const HEALTH_LEVEL_PRISTINE: i32 = 0;
 pub const HEALTH_LEVEL_WORN: i32 = 1;
@@ -448,6 +449,8 @@ pub struct HitDamageRequest {
     pub effective_range_m: f32,
     pub min_falloff_fraction: f32,
     pub bleed_probability: f32,
+    #[serde(default)]
+    pub armor_penetration: f32,
     pub deterministic_seed: u64,
 }
 
@@ -472,6 +475,7 @@ impl HitDamageRequest {
             effective_range_m: profile.effective_range_m,
             min_falloff_fraction: profile.min_falloff_fraction,
             bleed_probability: profile.bleed_probability,
+            armor_penetration: 0.0,
             deterministic_seed,
         }
     }
@@ -496,6 +500,7 @@ impl HitDamageRequest {
             effective_range_m: 0.0,
             min_falloff_fraction: 1.0,
             bleed_probability: profile.bleed_probability,
+            armor_penetration: 0.0,
             deterministic_seed,
         }
     }
@@ -520,6 +525,7 @@ impl HitDamageRequest {
             effective_range_m: blast_radius_m,
             min_falloff_fraction: 0.05,
             bleed_probability: 0.65,
+            armor_penetration: 0.0,
             deterministic_seed,
         }
     }
@@ -612,9 +618,12 @@ pub fn resolve_hit_against_player(
             let (hm, sm) = armor.effective_mitigation(req.hit_zone);
             (hm * 0.5, sm * 0.5)
         }
-        DamageType::Ballistic | DamageType::Melee | DamageType::InfectedAttack => {
-            armor.effective_mitigation(req.hit_zone)
+        DamageType::Ballistic => {
+            let (hm, sm) = armor.effective_mitigation(req.hit_zone);
+            let ap = sanitize_unit_clamp(req.armor_penetration, 0.95);
+            (hm * (1.0 - ap), sm * (1.0 - ap * 0.75))
         }
+        DamageType::Melee | DamageType::InfectedAttack => armor.effective_mitigation(req.hit_zone),
     };
 
     let zone_mult = req.hit_zone.multiplier();
@@ -847,6 +856,13 @@ pub fn hit_zone_from_index(
             }
         }
     }
+}
+
+/// Explicit melee targets must be in the attacker's forward half-plane.
+pub fn melee_target_in_front(attacker: [f32; 3], yaw: f32, target: [f32; 3]) -> bool {
+    let (sin, cos) = yaw.sin_cos();
+    let forward = (target[0] - attacker[0]) * sin + (target[2] - attacker[2]) * cos;
+    forward.is_finite() && forward >= -f32::EPSILON * DEFAULT_MELEE_HIT_REACH_M
 }
 
 /// Validates reach from synchronized `attacker_pos` to `target_pos` and `hit_pos`
@@ -1577,6 +1593,27 @@ impl WeaponRuntimeState {
         p
     }
 
+    pub fn has_live_round(&self) -> bool {
+        self.chambered && !self.chamber_fired_out
+    }
+
+    // A round can belong to only one counter, including after an empty start.
+    fn refill_chamber(&mut self, mag: Option<&mut u16>) {
+        self.chamber_fired_out = false;
+        self.chambered = if let Some(count) = mag.filter(|n| **n > 0) {
+            *count -= 1;
+            true
+        } else if self.internal_ammo_count > 0 {
+            self.internal_ammo_count -= 1;
+            true
+        } else {
+            false
+        };
+        self.chamber_ammo = self
+            .chambered
+            .then(|| format!("Ammo_{}", self.spec().caliber_name));
+    }
+
     /// Process a live trigger pull (`FireWeapon(29)`): enforces fire-rate cooldown,
     /// consumes chambered/mag round, applies weapon wear, rolls jam check, and updates recoil.
     pub fn try_fire(
@@ -1599,7 +1636,7 @@ impl WeaponRuntimeState {
             };
         }
         let min_dt = spec.min_shot_interval_ms();
-        if self.last_shot_ms != 0 && now_ms.saturating_sub(self.last_shot_ms) < min_dt {
+        if self.shots_fired_burst > 0 && now_ms.saturating_sub(self.last_shot_ms) < min_dt {
             return FirearmFireResult {
                 fired: false,
                 jammed: false,
@@ -1611,11 +1648,10 @@ impl WeaponRuntimeState {
             };
         }
 
-        // Determine if a live round is available (chamber, attached mag, or internal mag).
-        let has_live_chamber = self.chambered && !self.chamber_fired_out;
-        let can_pull_from_mag = mag_ammo_count.as_deref().is_some_and(|&c| c > 0);
-        let can_pull_internal = self.internal_ammo_count > 0;
-        if !has_live_chamber && !can_pull_from_mag && !can_pull_internal {
+        if !self.chambered {
+            self.refill_chamber(mag_ammo_count.as_deref_mut());
+        }
+        if !self.has_live_round() {
             return FirearmFireResult {
                 fired: false,
                 jammed: false,
@@ -1627,46 +1663,11 @@ impl WeaponRuntimeState {
             };
         }
 
-        // Consume shot and advance weapon cycle.
-        let mut ammo_consumed = false;
-        if has_live_chamber {
-            ammo_consumed = true;
-            if spec.auto_cycles_action {
-                if let Some(ref mut mag_cnt) = mag_ammo_count {
-                    if **mag_cnt > 0 {
-                        **mag_cnt -= 1;
-                        self.chambered = true;
-                        self.chamber_fired_out = false;
-                    } else {
-                        self.chambered = false;
-                        self.chamber_fired_out = false;
-                        self.chamber_ammo = None;
-                    }
-                } else if self.internal_ammo_count > 0 {
-                    self.internal_ammo_count -= 1;
-                    self.chambered = true;
-                    self.chamber_fired_out = false;
-                } else {
-                    self.chambered = false;
-                    self.chamber_fired_out = false;
-                    self.chamber_ammo = None;
-                }
-            } else {
-                // Bolt-action / pump: spent casing stays until mechanism cycle.
-                self.chamber_fired_out = true;
-            }
-        } else if let Some(ref mut mag_cnt) = mag_ammo_count
-            && **mag_cnt > 0
-        {
-            **mag_cnt -= 1;
-            ammo_consumed = true;
-            self.chambered = spec.auto_cycles_action && **mag_cnt > 0;
-            self.chamber_fired_out = false;
-        } else if self.internal_ammo_count > 0 {
-            self.internal_ammo_count -= 1;
-            ammo_consumed = true;
-            self.chambered = spec.auto_cycles_action && self.internal_ammo_count > 0;
-            self.chamber_fired_out = false;
+        if spec.auto_cycles_action {
+            self.refill_chamber(mag_ammo_count);
+        } else {
+            self.chamber_fired_out = true;
+            self.chamber_ammo = None;
         }
 
         let prev_ms = self.last_shot_ms;
@@ -1689,7 +1690,7 @@ impl WeaponRuntimeState {
         FirearmFireResult {
             fired: true,
             jammed: self.is_jammed,
-            ammo_consumed,
+            ammo_consumed: true,
             new_jam_chance: new_jam,
             profile: spec.ballistic,
             suppressed,
@@ -1720,45 +1721,22 @@ impl WeaponRuntimeState {
         }
         let spec = self.spec();
         let accepted = match action_id {
-            AT_WPN_ATTACH_MAGAZINE => {
-                if let Some(m) = mag_oid.filter(|&o| o != 0) {
+            AT_WPN_ATTACH_MAGAZINE | AT_WPN_SWAP_MAGAZINE => {
+                let swapping = action_id == AT_WPN_SWAP_MAGAZINE;
+                if let Some(m) = mag_oid.filter(|&o| o != 0)
+                    && self.attached_mag_oid.is_some() == swapping
+                    && self.attached_mag_oid != Some(m)
+                {
                     self.attached_mag_oid = Some(m);
                     if !self.chambered && !self.is_jammed {
-                        if let Some(ref mut cnt) = mag_ammo
-                            && **cnt > 0
-                        {
-                            **cnt -= 1;
-                            self.chambered = true;
-                            self.chamber_fired_out = false;
-                            self.chamber_ammo = Some(format!("Ammo_{}", spec.caliber_name));
-                        }
+                        self.refill_chamber(mag_ammo);
                     }
                     true
                 } else {
                     false
                 }
             }
-            AT_WPN_SWAP_MAGAZINE => {
-                if let Some(m) = mag_oid.filter(|&o| o != 0) {
-                    self.attached_mag_oid = Some(m);
-                    if !self.chambered && !self.is_jammed {
-                        if let Some(ref mut cnt) = mag_ammo
-                            && **cnt > 0
-                        {
-                            **cnt -= 1;
-                            self.chambered = true;
-                            self.chamber_fired_out = false;
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            AT_WPN_DETACH_MAGAZINE => {
-                self.attached_mag_oid = None;
-                true
-            }
+            AT_WPN_DETACH_MAGAZINE => self.attached_mag_oid.take().is_some(),
             AT_WPN_LOAD_BULLET => {
                 let has_ammo = mag_ammo.as_deref().is_some_and(|cnt| *cnt > 0);
                 if !has_ammo {
@@ -1786,18 +1764,15 @@ impl WeaponRuntimeState {
                 }
             }
             AT_WPN_LOAD_MULTI_BULLETS_START => {
-                if spec.internal_mag_capacity > 0 {
-                    let cap = spec.internal_mag_capacity;
-                    if let Some(ref mut cnt) = mag_ammo {
-                        let space = cap.saturating_sub(self.internal_ammo_count);
-                        let transfer = (**cnt).min(space);
-                        **cnt -= transfer;
-                        self.internal_ammo_count += transfer;
-                        if !self.chambered && self.internal_ammo_count > 0 {
-                            self.internal_ammo_count -= 1;
-                            self.chambered = true;
-                            self.chamber_fired_out = false;
-                        }
+                let space = spec
+                    .internal_mag_capacity
+                    .saturating_sub(self.internal_ammo_count);
+                if let Some(cnt) = mag_ammo.filter(|n| **n > 0 && space > 0) {
+                    let transfer = (*cnt).min(space);
+                    *cnt -= transfer;
+                    self.internal_ammo_count += transfer;
+                    if !self.chambered {
+                        self.refill_chamber(None);
                     }
                     true
                 } else {
@@ -1805,42 +1780,20 @@ impl WeaponRuntimeState {
                 }
             }
             AT_WPN_LOAD_MULTI_BULLETS_END => true,
-            AT_WPN_UNJAM => {
+            AT_WPN_UNJAM if self.is_jammed => {
                 self.is_jammed = false;
-                self.chamber_fired_out = false;
-                if let Some(ref mut cnt) = mag_ammo
-                    && **cnt > 0
-                {
-                    **cnt -= 1;
-                    self.chambered = true;
-                } else {
-                    self.chambered = false;
-                    self.chamber_ammo = None;
+                if !self.has_live_round() {
+                    self.refill_chamber(mag_ammo);
                 }
                 true
             }
-            AT_WPN_EJECT_BULLET => {
-                self.chambered = false;
-                self.chamber_fired_out = false;
-                self.chamber_ammo = None;
-                if !self.is_jammed {
-                    if let Some(ref mut cnt) = mag_ammo
-                        && **cnt > 0
-                    {
-                        **cnt -= 1;
-                        self.chambered = true;
-                        self.chamber_ammo = Some(format!("Ammo_{}", spec.caliber_name));
-                    } else if self.internal_ammo_count > 0 {
-                        self.internal_ammo_count -= 1;
-                        self.chambered = true;
-                        self.chamber_ammo = Some(format!("Ammo_{}", spec.caliber_name));
-                    }
-                }
+            AT_WPN_EJECT_BULLET if !self.is_jammed => {
+                self.refill_chamber(mag_ammo);
                 true
             }
             AT_WPN_SET_NEXT_MUZZLE_MODE => {
                 let len = spec.fire_modes.len().max(1) as u8;
-                self.fire_mode_idx = (self.fire_mode_idx + 1) % len;
+                self.fire_mode_idx = (self.fire_mode_idx % len + 1) % len;
                 true
             }
             _ => false,
@@ -1859,15 +1812,8 @@ impl WeaponRuntimeState {
     pub fn apply_remote_event(&mut self, event_id: i32, mag_oid: Option<u64>) {
         match WeaponRemoteEventKind::from_packed_or_id(event_id) {
             WeaponRemoteEventKind::Mechanism => {
-                if self.chamber_fired_out {
-                    self.chamber_fired_out = false;
-                    if self.internal_ammo_count > 0 {
-                        self.internal_ammo_count -= 1;
-                        self.chambered = true;
-                    } else {
-                        self.chambered = false;
-                        self.chamber_ammo = None;
-                    }
+                if self.chamber_fired_out && !self.is_jammed {
+                    self.refill_chamber(None);
                 }
             }
             WeaponRemoteEventKind::TriggerJam => {
@@ -1875,7 +1821,6 @@ impl WeaponRuntimeState {
             }
             WeaponRemoteEventKind::Unjam | WeaponRemoteEventKind::UnjammingTimeout => {
                 self.is_jammed = false;
-                self.chamber_fired_out = false;
             }
             WeaponRemoteEventKind::AttachMagazine | WeaponRemoteEventKind::SwapMagazine => {
                 if let Some(m) = mag_oid.filter(|&o| o != 0) {
@@ -1887,7 +1832,7 @@ impl WeaponRuntimeState {
             }
             WeaponRemoteEventKind::SetNextMuzzleMode => {
                 let len = self.spec().fire_modes.len().max(1) as u8;
-                self.fire_mode_idx = (self.fire_mode_idx + 1) % len;
+                self.fire_mode_idx = (self.fire_mode_idx % len + 1) % len;
             }
             _ => {}
         }
@@ -1943,6 +1888,39 @@ pub enum BallisticRejectReason {
     ExcessiveSpeed,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RecentFirearmShot {
+    pub weapon_oid: u64,
+    pub spec: FirearmSpec,
+    pub origin: [f32; 3],
+    pub max_range_m: f32,
+    pub fired_at_ms: u64,
+    pub remaining_hits: u8,
+}
+
+impl RecentFirearmShot {
+    /// Charge at least one hit for a miss. One event cannot borrow hits from
+    /// a second shot, even if both are waiting in the same session queue.
+    pub fn claim(
+        shots: &mut VecDeque<Self>,
+        source_oid: u64,
+        requested: usize,
+        now_ms: u64,
+    ) -> Option<Self> {
+        shots.retain(|s| s.remaining_hits > 0 && now_ms.saturating_sub(s.fired_at_ms) <= 1_500);
+        let idx = shots
+            .iter()
+            .position(|s| source_oid == 0 || s.weapon_oid == source_oid)?;
+        let mut claimed = shots[idx];
+        claimed.remaining_hits = requested.clamp(1, usize::from(claimed.remaining_hits)) as u8;
+        shots[idx].remaining_hits -= claimed.remaining_hits;
+        if shots[idx].remaining_hits == 0 {
+            shots.remove(idx);
+        }
+        Some(claimed)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BallisticHitValidationInput {
     pub attacker_id: u64,
@@ -1968,6 +1946,31 @@ pub struct BallisticHitValidationOutcome {
     pub damage: Option<HitDamageOutcome>,
 }
 
+impl BallisticHitValidationInput {
+    /// Build the same validated request for live damage and standalone simulation.
+    pub fn damage_request(&self) -> Result<HitDamageRequest, BallisticRejectReason> {
+        let distance = precheck_ballistic_hit(self)?;
+        let mut request = HitDamageRequest::from_ballistic(
+            Some(self.attacker_id.min(u32::MAX as u64) as u32),
+            self.target_id.min(u32::MAX as u64) as u32,
+            self.hit_zone,
+            self.spec.ballistic,
+            distance,
+            self.deterministic_seed,
+        );
+        request.armor_penetration = self.spec.armor_penetration;
+        Ok(request)
+    }
+}
+
+impl HitDamageOutcome {
+    pub fn triggers_leg_fracture(&self) -> bool {
+        matches!(self.hit_zone, HitZone::LeftLeg | HitZone::RightLeg)
+            && self.health_damage_applied >= 18.0
+            && !self.is_destroyed
+    }
+}
+
 /// Validates a client `ShotEvent(110)` / `FirearmDamage(113)` hit against range, hit-box bounds,
 /// and projectile speed before resolving authoritative damage.
 pub fn validate_ballistic_hit_against_player(
@@ -1975,27 +1978,11 @@ pub fn validate_ballistic_hit_against_player(
     target_vitals: &mut PlayerVitals,
     target_armor: &mut ArmorProfile,
 ) -> BallisticHitValidationOutcome {
-    match precheck_ballistic_hit(input) {
-        Ok(distance_m) => {
-            let req = HitDamageRequest::from_ballistic(
-                Some(input.attacker_id.min(u32::MAX as u64) as u32),
-                input.target_id.min(u32::MAX as u64) as u32,
-                input.hit_zone,
-                input.spec.ballistic,
-                distance_m,
-                input.deterministic_seed,
-            );
-            let ap = input.spec.armor_penetration.clamp(0.0, 0.95);
-            let mut eff_armor = *target_armor;
-            eff_armor.head_mitigation *= 1.0 - ap;
-            eff_armor.torso_mitigation *= 1.0 - ap;
-            eff_armor.limb_mitigation *= 1.0 - ap;
-            eff_armor.shock_mitigation *= 1.0 - ap * 0.75;
-            let damage = resolve_hit_against_player(target_vitals, &mut eff_armor, &req);
-            target_armor.armor_durability01 = eff_armor.armor_durability01;
-            let leg_fracture_triggered = matches!(input.hit_zone, HitZone::LeftLeg | HitZone::RightLeg)
-                && damage.health_damage_applied >= 18.0
-                && target_vitals.is_alive();
+    match input.damage_request() {
+        Ok(req) => {
+            let distance_m = req.distance_m;
+            let damage = resolve_hit_against_player(target_vitals, target_armor, &req);
+            let leg_fracture_triggered = damage.triggers_leg_fracture();
             BallisticHitValidationOutcome {
                 accepted: true,
                 reject_reason: None,
@@ -2020,16 +2007,9 @@ pub fn validate_ballistic_hit_against_creature(
     creature_max_health: f32,
     creature_armor: &ArmorProfile,
 ) -> BallisticHitValidationOutcome {
-    match precheck_ballistic_hit(input) {
-        Ok(distance_m) => {
-            let req = HitDamageRequest::from_ballistic(
-                Some(input.attacker_id.min(u32::MAX as u64) as u32),
-                input.target_id.min(u32::MAX as u64) as u32,
-                input.hit_zone,
-                input.spec.ballistic,
-                distance_m,
-                input.deterministic_seed,
-            );
+    match input.damage_request() {
+        Ok(req) => {
+            let distance_m = req.distance_m;
             let damage = resolve_hit_on_creature(creature_health, creature_max_health, creature_armor, &req);
             BallisticHitValidationOutcome {
                 accepted: true,
@@ -2182,6 +2162,16 @@ mod tests {
         assert!(kill_out.killed);
         assert!(kill_out.is_destroyed);
         assert_eq!(kill_out.global_health_level, 4);
+    }
+
+    #[test]
+    fn targeted_melee_uses_server_yaw() {
+        let origin = [1.0, 0.0, 1.0];
+        let east = std::f32::consts::FRAC_PI_2;
+        assert!(melee_target_in_front(origin, east, [2.0, 0.0, 1.0]));
+        assert!(!melee_target_in_front(origin, east, [0.0, 0.0, 1.0]));
+        assert!(!melee_target_in_front(origin, 0.0, [1.0, 0.0, 0.0]));
+        assert!(!melee_target_in_front(origin, f32::NAN, origin));
     }
 
     #[test]
@@ -2357,6 +2347,120 @@ mod tests {
         assert!(dry.apply_weapon_action(AT_WPN_LOAD_BULLET, None, Some(&mut loose)).accepted);
         assert!(dry.chambered);
         assert_eq!(loose, 1);
+    }
+
+    #[test]
+    fn shot_events_respect_source_expiry_and_per_hit_budget() {
+        let shot = RecentFirearmShot {
+            weapon_oid: 10,
+            spec: FirearmSpec::from_classname("AKM"),
+            origin: [0.0; 3],
+            max_range_m: 100.0,
+            fired_at_ms: 10,
+            remaining_hits: 1,
+        };
+        let mut shots = VecDeque::from([
+            shot,
+            RecentFirearmShot {
+                remaining_hits: 8,
+                ..shot
+            },
+        ]);
+        assert!(RecentFirearmShot::claim(&mut shots, 99, 1, 11).is_none());
+        assert_eq!(
+            RecentFirearmShot::claim(&mut shots, 10, 4, 11)
+                .unwrap()
+                .remaining_hits,
+            1
+        );
+        assert_eq!(shots.len(), 1);
+        assert_eq!(
+            RecentFirearmShot::claim(&mut shots, 0, 3, 12)
+                .unwrap()
+                .remaining_hits,
+            3
+        );
+        assert_eq!(shots[0].remaining_hits, 5);
+        assert!(RecentFirearmShot::claim(&mut shots, 10, 0, 1510).is_some());
+        assert_eq!(shots[0].remaining_hits, 4);
+        assert!(RecentFirearmShot::claim(&mut shots, 10, 1, 1511).is_none());
+        assert!(shots.is_empty());
+    }
+
+    #[test]
+    fn empty_start_conserves_ammo_and_enforces_cooldown_at_tick_zero() {
+        let mut state = WeaponRuntimeState::new("AKM", false);
+        let mut count = 3;
+        assert!(state.try_fire(0, Some(&mut count), 1).fired);
+        assert_eq!(count + u16::from(state.has_live_round()), 2);
+        assert!(!state.try_fire(1, Some(&mut count), 2).fired);
+        assert!(state.try_fire(500, Some(&mut count), 3).fired);
+        assert!(state.try_fire(1000, Some(&mut count), 4).fired);
+        assert!(!state.try_fire(1500, Some(&mut count), 5).fired);
+        assert_eq!(count, 0);
+        assert_eq!(state.chamber_ammo, None);
+    }
+
+    #[test]
+    fn spent_round_cannot_be_reused_by_remote_events() {
+        let mut state = WeaponRuntimeState::new("Mosin9130", true);
+        assert!(
+            !state
+                .apply_weapon_action(AT_WPN_LOAD_MULTI_BULLETS_START, None, None)
+                .accepted
+        );
+        state.internal_ammo_count = 1;
+        assert!(state.try_fire(1000, None, 1).fired);
+        assert!(!state.has_live_round());
+        state.apply_remote_event(WeaponRemoteEventKind::Unjam as i32, None);
+        assert!(!state.try_fire(4000, None, 2).fired);
+        assert_eq!(state.internal_ammo_count, 1);
+        state.apply_remote_event(WeaponRemoteEventKind::Mechanism as i32, None);
+        assert!(state.has_live_round());
+        assert_eq!(state.internal_ammo_count, 0);
+    }
+
+    #[test]
+    fn magazine_actions_require_consistent_state() {
+        let mut state = WeaponRuntimeState::new("AKM", false);
+        let mut count = 4;
+        assert!(
+            !state
+                .apply_weapon_action(AT_WPN_SWAP_MAGAZINE, Some(1), Some(&mut count))
+                .accepted
+        );
+        assert!(
+            state
+                .apply_weapon_action(AT_WPN_ATTACH_MAGAZINE, Some(1), Some(&mut count))
+                .accepted
+        );
+        assert!(
+            !state
+                .apply_weapon_action(AT_WPN_ATTACH_MAGAZINE, Some(2), Some(&mut count))
+                .accepted
+        );
+        assert!(
+            !state
+                .apply_weapon_action(AT_WPN_UNJAM, None, Some(&mut count))
+                .accepted
+        );
+        assert_eq!(count, 3);
+        assert!(
+            state
+                .apply_weapon_action(AT_WPN_SWAP_MAGAZINE, Some(2), Some(&mut count))
+                .accepted
+        );
+        assert_eq!(state.attached_mag_oid, Some(2));
+        assert!(
+            state
+                .apply_weapon_action(AT_WPN_DETACH_MAGAZINE, None, None)
+                .accepted
+        );
+        assert!(
+            !state
+                .apply_weapon_action(AT_WPN_DETACH_MAGAZINE, None, None)
+                .accepted
+        );
     }
 
     #[test]
