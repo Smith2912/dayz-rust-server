@@ -16421,7 +16421,7 @@ fn retail_9byte_latest_move_updates_player_pos_and_triggers_zombie_aggro() {
     let sess0 = peers[0].session;
     let src0 = peers[0].source;
     let uid0 = peers[0].uid.clone();
-    let net_id0 = coord.sessions.get(&sess0).and_then(|s| s.world_net_id).unwrap();
+    let player_oid = coord.sessions[&sess0].world_object_id.unwrap();
 
     // Advance beyond spawn protection and place an infected 12m ahead along +X.
     if let Some(s) = coord.sessions.get_mut(&sess0) {
@@ -16454,7 +16454,7 @@ fn retail_9byte_latest_move_updates_player_pos_and_triggers_zombie_aggro() {
                     ..Default::default()
                 }],
             },
-            latest_move: encode_retail_latest_move_pose(net_id0.raw(), 2, cur, cur, Some(1.57)),
+            latest_move: encode_retail_latest_move_pose(player_oid, 2, cur, cur, Some(1.57)),
         })
         .encode_framed()
         .unwrap();
@@ -16540,7 +16540,7 @@ fn retail_25byte_dayz_player_latest_move_tracks_position_aggro_and_melee() {
     let sess0 = peers[0].session;
     let src0 = peers[0].source;
     let uid0 = peers[0].uid.clone();
-    let net_id0 = coord.sessions.get(&sess0).and_then(|s| s.world_net_id).unwrap();
+    let player_oid = coord.sessions[&sess0].world_object_id.unwrap();
 
     if let Some(s) = coord.sessions.get_mut(&sess0) {
         s.spawn_protected_until_ms = 0;
@@ -16571,7 +16571,7 @@ fn retail_25byte_dayz_player_latest_move_tracks_position_aggro_and_melee() {
                     ..Default::default()
                 }],
             },
-            latest_move: encode_retail_dayz_player_latest_move(net_id0.raw(), 1, ts, cur),
+            latest_move: encode_retail_dayz_player_latest_move(player_oid, 1, ts, cur),
         })
         .encode_framed()
         .unwrap();

@@ -12,7 +12,7 @@ impl<'a> InputWindow<'a> {
     pub fn new(
         msg: &'a UpdateNetworkInputActionsMsg,
         previous: Option<u32>,
-        controlled: Option<u64>,
+        controlled_object_id: Option<u64>,
     ) -> Self {
         let base = msg.input_data.frame_or_timestamp;
         let mut chunks: Vec<_> = msg
@@ -47,7 +47,7 @@ impl<'a> InputWindow<'a> {
             let Ok(batch) = MoveBatch::decode(bytes) else {
                 return window;
             };
-            if controlled.is_some_and(|expected| expected != batch.network_id) {
+            if controlled_object_id.is_some_and(|expected| expected != batch.network_id) {
                 return window;
             }
             window.poses = batch.poses();
@@ -79,6 +79,46 @@ mod tests {
         replication_wire::NetworkInputData,
         wire_codec::moves::{MoveRecords, PlayerMove},
     };
+
+    #[test]
+    fn prefixed_moves_use_the_object_id_sent_in_select_player() {
+        use dayz_world::{
+            PlayerSpawnRequest, ReplicationMessage, WorldReplicationRuntime,
+            wire_codec::{encode_retail_dayz_player_latest_move, encode_retail_latest_move_pose},
+        };
+
+        let mut world = WorldReplicationRuntime::new(7, 200.0).unwrap();
+        world.register_client(1).unwrap();
+        let player = world
+            .spawn_player(1, PlayerSpawnRequest::default(), 0)
+            .unwrap();
+        let ReplicationMessage::SelectPlayer(selected) =
+            ReplicationMessage::decode_framed(&player.select_player_packet).unwrap()
+        else {
+            panic!("expected SelectPlayer");
+        };
+        assert_ne!(selected.id, player.net_id.raw());
+
+        let pos = [6500.0, 12.0, 2400.0];
+        for latest_move in [
+            encode_retail_dayz_player_latest_move(selected.id, 1, 100, pos),
+            encode_retail_latest_move_pose(selected.id, 1, pos, pos, None),
+        ] {
+            let mut msg = UpdateNetworkInputActionsMsg {
+                input_data: NetworkInputData {
+                    frame_or_timestamp: 100,
+                    chunks: vec![NetworkInputChunk::default()],
+                },
+                latest_move,
+            };
+            let window = InputWindow::new(&msg, None, Some(player.object_id));
+            assert_eq!(window.pose(100), Some((pos, None)));
+
+            msg.latest_move[..8].copy_from_slice(&player.net_id.raw().to_le_bytes());
+            let window = InputWindow::new(&msg, None, Some(player.object_id));
+            assert_eq!(window.pose(100), None);
+        }
+    }
 
     #[test]
     fn sliding_window_matches_by_tick_across_wrap_and_dispatches_once() {

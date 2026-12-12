@@ -13380,7 +13380,6 @@ impl Stage4Coordinator {
                     let mut climbing_ladder = sess.climbing_ladder;
                     let ladder_anchor = sess.ladder_anchor_pos;
                     let prev_input_ts = sess.last_processed_input_ts;
-                    let controlled = sess.world_net_id.map(NetId::raw);
                     let echo_log_count = sess.sync_juncture_echo_log_count;
                     let base_ts = input_msg.input_data.frame_or_timestamp;
                     let player_alive = self
@@ -13405,7 +13404,7 @@ impl Stage4Coordinator {
                     }
 
                     let window = super::input_window::InputWindow::new(
-                        &input_msg, prev_input_ts, controlled,
+                        &input_msg, prev_input_ts, world_oid,
                     );
                     let steps = input_window_steps(&window, prev_input_ts);
                     let newest_ts = steps.last().map(|(ts, _, _)| *ts);
