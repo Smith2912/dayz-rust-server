@@ -29,7 +29,7 @@ use dayz_config::{
     admin_lists::{AccessControlLists, normalize_player_id},
     beta_config::DedicatedServerConfig,
     economy_core::CeFileType,
-    events_xml::EventsConfig,
+    mission_economy::MissionEconomy,
     spawn_points::{PlayerSpawnPointsConfig, SpawnSelectOptions, SpawnTerrainProbe},
     spawnable_types::SpawnableTypesConfig,
     weather_xml::WeatherConfig,
@@ -537,26 +537,9 @@ pub(super) struct RecentFirearmShot {
     pub remaining_hits: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DynamicEventKind {
-    HeliCrash,
-    PoliceCar,
-    Convoy,
-    ContaminatedZone,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct DynamicWorldEvent {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub id: u64,
-    pub event_name: String,
-    pub kind: DynamicEventKind,
-    pub position: [f32; 3],
-    pub radius_m: f32,
-    pub spawned_ms: u64,
-    pub lifetime_ms: u64,
-    pub entity_net_ids: Vec<NetId>,
-}
+#[cfg(test)]
+pub(super) use dayz_bootstrap::ce_events::DynamicEventKind;
+use dayz_bootstrap::ce_events::{EventScheduler, initialize_condition};
 
 pub(super) struct Stage4Coordinator {
     pub pbo_engine: Option<PboVerificationEngine>,
@@ -644,12 +627,14 @@ pub(super) struct Stage4Coordinator {
     pub zone_spawn_seq: usize,
     pub ce_loot_spawner: Option<CeLootSpawner>,
     pub last_ce_restock_ms: u64,
+    pub ce_expired_total: u64,
+    pub ce_restocked_total: u64,
     pub spawnable_types: SpawnableTypesConfig,
-    pub events_config: EventsConfig,
-    pub dynamic_events: Vec<DynamicWorldEvent>,
-    pub deloot_classnames: Vec<String>,
+    pub mission_economy: MissionEconomy,
+    pub dynamic_events: EventScheduler,
     pub last_dynamic_event_tick_ms: u64,
-    pub next_dynamic_event_id: u64,
+    ce_persisted_ids: HashMap<NetId, u64>,
+    ce_quantity_ranges: HashMap<String, (i32, i32)>,
     pub ai_targets_buf: Vec<AiPlayerTarget>,
     pub ray_hits_buf: Vec<RayHit>,
     pub melee_candidates_buf: Vec<NetId>,
@@ -949,12 +934,14 @@ impl Stage4Coordinator {
             zone_spawn_seq: 0,
             ce_loot_spawner: None,
             last_ce_restock_ms: 0,
+            ce_expired_total: 0,
+            ce_restocked_total: 0,
             spawnable_types: SpawnableTypesConfig::default(),
-            events_config: EventsConfig::default(),
-            dynamic_events: Vec::new(),
-            deloot_classnames: Vec::new(),
+            mission_economy: MissionEconomy::default(),
+            dynamic_events: EventScheduler::default(),
             last_dynamic_event_tick_ms: 0,
-            next_dynamic_event_id: 1,
+            ce_persisted_ids: HashMap::new(),
+            ce_quantity_ranges: HashMap::new(),
             ai_targets_buf: Vec::with_capacity(64),
             ray_hits_buf: Vec::with_capacity(8),
             melee_candidates_buf: Vec::with_capacity(32),
@@ -1291,6 +1278,7 @@ impl Stage4Coordinator {
             });
         let restore_res = spawn_ce_world_objects_with_restore(
             cfg.types_db(),
+            Some(cfg),
             coord.terrain.as_ref(),
             &mut coord.world_runtime,
             coord.world_store.as_mut(),
@@ -1313,63 +1301,48 @@ impl Stage4Coordinator {
         }
         coord.restore_persisted_gameplay_states(&restore_res.persisted_to_live);
         coord.spawnable_types = cfg.spawnable_types().clone();
-        coord.events_config = cfg.events_config().clone();
-        let mut deloot_classes: Vec<String> = cfg
+        coord.mission_economy = cfg.mission_economy().clone();
+        coord.ce_quantity_ranges = cfg
             .types_db()
             .entries()
             .iter()
-            .filter(|e| e.flags.deloot && e.nominal > 0)
-            .map(|e| e.name.clone())
+            .filter(|ty| ty.quantmin >= 0)
+            .map(|ty| (ty.name.clone(), (ty.quantmin, ty.quantmax)))
             .collect();
-        deloot_classes.sort();
-        if deloot_classes.is_empty() {
-            deloot_classes = vec![
-                "M4A1".to_owned(),
-                "AKM".to_owned(),
-                "SVD".to_owned(),
-                "PlateCarrierVest".to_owned(),
-                "NVGoggles".to_owned(),
-            ];
+        if let Some(spawner) = coord.ce_loot_spawner.as_mut() {
+            let mission = &coord.mission_economy;
+            spawner.restock_limit = mission.global("RespawnLimit", f32::MAX) as usize;
+            spawner.restock_type_limit = mission.global("RespawnTypes", f32::MAX) as usize;
         }
-        coord.deloot_classnames = deloot_classes;
+        let restored: HashSet<_> = restore_res
+            .persisted_to_live
+            .values()
+            .map(|v| v.0)
+            .collect();
+        let fresh: Vec<_> = coord
+            .world_runtime
+            .registry()
+            .iter_active()
+            .filter(|o| {
+                o.kind == EntityKind::Item
+                    && o.parent_net_id.is_none()
+                    && !restored.contains(&o.net_id)
+            })
+            .map(|o| o.net_id)
+            .collect();
+        for id in fresh {
+            coord.initialize_ce_item(id, 0);
+        }
         if !coord.spawnable_types.is_empty() {
-            let mut priority_candidates: Vec<(NetId, String, [f32; 3], u64)> = Vec::new();
-            let mut general_candidates: Vec<(NetId, String, [f32; 3], u64)> = Vec::new();
-            let mut vehicle_candidates: Vec<NetId> = Vec::new();
-            for obj in coord.world_runtime.registry().iter_active() {
-                if obj.kind == EntityKind::Vehicle
-                    && coord.spawnable_types.get(&obj.shape).is_some()
-                {
-                    vehicle_candidates.push(obj.net_id);
-                    continue;
-                }
-                if obj.kind == EntityKind::Item
-                    && obj.parent_net_id.is_none()
-                    && coord.spawnable_types.get(&obj.shape).is_some()
-                {
-                    let entry = (obj.net_id, obj.shape.clone(), obj.position, obj.object_id);
-                    if Self::is_firearm_classname(&obj.shape) {
-                        priority_candidates.push(entry);
-                    } else if general_candidates.len() < 1024 {
-                        general_candidates.push(entry);
-                    }
-                }
-            }
-            for (nid, cls, pos, oid) in priority_candidates
-                .into_iter()
-                .chain(general_candidates)
-                .take(1024)
-            {
-                let _ = attach_spawnable_children_for_object(
-                    &mut coord.world_runtime,
-                    nid,
-                    &cls,
-                    pos,
-                    &coord.spawnable_types,
-                    oid,
-                    0,
-                );
-            }
+            let vehicle_candidates: Vec<_> = coord
+                .world_runtime
+                .registry()
+                .iter_active()
+                .filter(|o| {
+                    o.kind == EntityKind::Vehicle && coord.spawnable_types.get(&o.shape).is_some()
+                })
+                .map(|o| o.net_id)
+                .collect();
             for veh_nid in vehicle_candidates {
                 if !coord.vehicles.contains_key(&veh_nid)
                     && let Some(v) = equip_vehicle_from_spawnable_types(
@@ -1387,7 +1360,8 @@ impl Stage4Coordinator {
             }
         }
         if !synthetic_props_enabled {
-            let _ = coord.seed_dynamic_events_from_config(0);
+            coord.dynamic_events = EventScheduler::new(cfg.events_config(), cfg.types_db());
+            coord.tick_dynamic_events(0);
         }
         coord.world_objects_persisted = coord
             .world_store
@@ -2462,6 +2436,16 @@ impl Stage4Coordinator {
             (pos, yaw)
         };
 
+        let pos = if let Some(safe) =
+            self.dynamic_events
+                .safe_login(&self.mission_economy, pos, self.terrain.as_ref())
+        {
+            self.sync_mission_player_pose(uid, safe, Some(yaw));
+            self.db_dirty = true;
+            safe
+        } else {
+            pos
+        };
         self.dpnid_to_session.insert(dpid.max(1) as u32, session);
         self.uid_to_session.insert(uid.to_owned(), session);
         self.sessions.insert(
@@ -2745,6 +2729,8 @@ impl Stage4Coordinator {
                         self.world_runtime.set_item_location(item_net_id, loc);
                         let hp100 = (item.health01 * 100.0).clamp(0.0, 100.0);
                         self.item_health.insert(item_net_id, hp100);
+                        self.world_runtime
+                            .set_item_wetness(item_net_id, item.wetness01);
                         if item.health01 < 0.999 {
                             let (lvl, ruined) =
                                 dayz_enforce::combat::health_level_0_to_4(hp100, 100.0);
@@ -3243,6 +3229,7 @@ impl Stage4Coordinator {
                     (false, None)
                 };
             tree.push(PersistedInventoryItem {
+                wetness01: self.world_runtime.item_wetness(child_nid),
                 local_id,
                 parent_local_id,
                 classname: obj.shape.clone(),
@@ -3557,6 +3544,22 @@ impl Stage4Coordinator {
         net_id: NetId,
         extra_session: Option<SessionId>,
     ) {
+        if self
+            .world_runtime
+            .registry()
+            .get(net_id)
+            .is_some_and(|o| o.kind == EntityKind::DayZCreature)
+        {
+            for child in self
+                .world_runtime
+                .collect_children_bfs(net_id, MAX_INVENTORY_ITEMS)
+                .into_iter()
+                .rev()
+            {
+                self.despawn_and_broadcast_delete(server, child, extra_session);
+                self.forget_ce_item(child);
+            }
+        }
         let despawned_oid = self.world_runtime.registry().get(net_id).map(|o| o.object_id);
         if let Some(oid) = despawned_oid {
             self.session_hands_item
@@ -5417,6 +5420,29 @@ impl Stage4Coordinator {
                     self.base_structures.insert(net_id, bs);
                 }
                 WorldObjectKind::DynamicLoot => {
+                    self.ce_persisted_ids.insert(net_id, persisted.object_id);
+                    let health = persisted.health01.clamp(0.0, 1.0);
+                    self.item_health.insert(net_id, health * 100.0);
+                    let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health, 1.0);
+                    let _ = self
+                        .world_runtime
+                        .set_entity_health(net_id, level, ruined, 0);
+                    let (wet, qty, _) =
+                        decode_world_container_payload(&persisted.payload).unwrap_or_default();
+                    self.world_runtime.set_item_wetness(net_id, wet);
+                    if let Some(q) = qty {
+                        let _ = self.world_runtime.set_item_quantity(net_id, q, 0);
+                    }
+                    self.gameplay_rpc.register_ground_item(GroundItemEntry {
+                        object_net_id: net_id.raw(),
+                        classname: persisted.classname.clone(),
+                        position: Vec3::new(
+                            persisted.position[0],
+                            persisted.position[1],
+                            persisted.position[2],
+                        ),
+                        health01: health,
+                    });
                     if let Some((chambered, is_jammed, mode_idx, hp, ammo, mag_oid)) =
                         decode_world_weapon_payload(&persisted.payload)
                     {
@@ -5447,9 +5473,10 @@ impl Stage4Coordinator {
                     self.vehicle_by_object_id.insert(live_oid, net_id);
                 }
                 WorldObjectKind::StashContainer => {
-                    if let Some((_wetness01, qty_opt, children)) =
+                    if let Some((wetness01, qty_opt, children)) =
                         decode_world_container_payload(&persisted.payload)
                     {
+                        self.world_runtime.set_item_wetness(net_id, wetness01);
                         if let Some(qty) = qty_opt {
                             let _ = self.world_runtime.set_item_quantity(net_id, qty, 0);
                         }
@@ -5469,6 +5496,8 @@ impl Stage4Coordinator {
                                 },
                                 0,
                             ) {
+                                self.world_runtime
+                                    .set_item_wetness(child_nid, child.wetness01);
                                 if let Some(cq) = child.quantity {
                                     let _ = self.world_runtime.set_item_quantity(child_nid, cq, 0);
                                 }
@@ -5713,13 +5742,14 @@ impl Stage4Coordinator {
                 classname: cobj.shape.clone(),
                 health01: ch_hp01,
                 quantity: ch_qty,
-                wetness01: 0.0,
+                wetness01: self.world_runtime.item_wetness(cid),
                 is_attachment: false,
             });
         }
         let hp01 = self.item_health.get(&net_id).copied().unwrap_or(100.0) / 100.0;
         let qty = self.world_runtime.item_quantity(net_id).map(|q| q.quantity);
-        let payload = encode_world_container_payload(0.0, qty, &children);
+        let payload =
+            encode_world_container_payload(self.world_runtime.item_wetness(net_id), qty, &children);
         let yaw = obj.orientation[6].atan2(obj.orientation[8]);
         let _ = store.upsert(PersistedWorldObject {
             object_id: obj.object_id,
@@ -7023,6 +7053,7 @@ impl Stage4Coordinator {
                             zed_oid,
                             now_ms,
                         );
+                        self.initialize_ce_children(zed_nid, now_ms);
                     }
                     active_infected += 1;
                 }
@@ -7795,7 +7826,14 @@ impl Stage4Coordinator {
         journal: &Journal,
     ) {
         let rain_01 = self.environment.weather().rain.clamp(0.0, 1.0);
-        let ambient_temp_c = 14.0f32;
+        let date = self.environment.date_time();
+        let ambient_temp_c = self
+            .mission_economy
+            .ambient_temp(
+                date.month as usize,
+                f32::from(date.hour) + f32::from(date.minute) / 60.0,
+            )
+            .unwrap_or(14.0);
         let mut dirty_fp_syncs: Vec<(NetId, FireplaceState)> = Vec::new();
         let mut burning_fire_positions: Vec<[f32; 3]> = Vec::new();
         for (&fp_net_id, fp) in &mut self.fireplaces {
@@ -7860,12 +7898,6 @@ impl Stage4Coordinator {
         let mut killed_sessions = Vec::new();
         let mut unconscious_driver_oids = Vec::new();
         let mut medical_junctures: Vec<(SessionId, Vec<u8>)> = Vec::new();
-        let gas_zones: Vec<([f32; 3], f32)> = self
-            .dynamic_events
-            .iter()
-            .filter(|ev| ev.kind == DynamicEventKind::ContaminatedZone)
-            .map(|ev| (ev.position, ev.radius_m))
-            .collect();
         let terrain_ref = self.terrain.as_ref();
         for sess in self.sessions.values_mut() {
             if sess.client_state < 9 {
@@ -7908,11 +7940,9 @@ impl Stage4Coordinator {
                 && terrain_ref
                     .and_then(|tf| tf.height_at(sess.spawn_pos[0], sess.spawn_pos[2]).ok())
                     .is_some_and(|h| h < -1.2);
-            let in_gas_zone = gas_zones.iter().any(|&(zp, r)| {
-                let dx = sess.spawn_pos[0] - zp[0];
-                let dz = sess.spawn_pos[2] - zp[2];
-                dx * dx + dz * dz <= r * r
-            });
+            let in_gas_zone = self
+                .dynamic_events
+                .in_gas(&self.mission_economy, sess.spawn_pos);
             let has_world_mask = sess.world_net_id.is_some_and(|pnid| {
                 self.world_runtime
                     .registry()
@@ -8364,191 +8394,104 @@ impl Stage4Coordinator {
         }
     }
 
-    pub(super) fn seed_dynamic_events_from_config(&mut self, now_ms: u64) -> usize {
-        let mut spawned_events = 0usize;
-        let active_defs: Vec<_> = self
-            .events_config
-            .active_events()
-            .filter(|ev| ev.nominal > 0 && classify_dynamic_event_name(&ev.name).is_some())
-            .cloned()
-            .collect();
-        for ev in active_defs {
-            let current_count = self
-                .dynamic_events
-                .iter()
-                .filter(|d| d.event_name == ev.name)
-                .count();
-            let target = (ev.nominal as usize).min(6);
-            for slot_idx in current_count..target {
-                if self.spawn_one_dynamic_event(&ev, slot_idx, now_ms) {
-                    spawned_events += 1;
-                }
-            }
-        }
-        spawned_events
-    }
-
-    fn spawn_one_dynamic_event(
-        &mut self,
-        ev: &dayz_config::events_xml::EventDef,
-        slot_idx: usize,
-        now_ms: u64,
-    ) -> bool {
-        let Some(kind) = classify_dynamic_event_name(&ev.name) else {
-            return false;
-        };
-        let event_id = self.next_dynamic_event_id;
-        self.next_dynamic_event_id += 1;
-        let world_span = self.world_size_m.max(2048.0);
-        let margin = (world_span * 0.15).clamp(32.0, 2200.0);
-        let usable = (world_span - margin * 2.0).max(128.0);
-        let mut pos = [
-            margin + ((event_id as f32 * 0.618_034 + slot_idx as f32 * 0.23).fract()) * usable,
-            10.0,
-            margin + ((event_id as f32 * 0.381_966 + slot_idx as f32 * 0.41).fract()) * usable,
-        ];
-        if let Some(tf) = self.terrain.as_ref() {
-            for attempt in 0..8u64 {
-                let s = event_id.wrapping_add(attempt.wrapping_mul(13));
-                let cx = margin + ((s as f32 * 0.618_034 + attempt as f32 * 0.17).fract()) * usable;
-                let cz = margin + ((s as f32 * 0.381_966 + attempt as f32 * 0.29).fract()) * usable;
-                if let Ok(h) = tf.height_at(cx, cz)
-                    && h > 0.5
-                {
-                    pos = [cx, h, cz];
-                    break;
-                }
-            }
-        }
-        let anchor_shape = ev
-            .children
-            .first()
-            .map(|c| c.type_name.clone())
-            .unwrap_or_else(|| match kind {
-                DynamicEventKind::HeliCrash => "Wreck_UH1Y".to_owned(),
-                DynamicEventKind::PoliceCar => "Land_Wreck_sed01_aban1_police".to_owned(),
-                DynamicEventKind::Convoy => "Land_Wreck_V3S".to_owned(),
-                DynamicEventKind::ContaminatedZone => "ContaminatedArea_Static".to_owned(),
-            });
-        let mut entity_net_ids = Vec::new();
-        if let Ok(anchor_nid) = self.world_runtime.spawn_world_object(
-            NetworkObjectSpec {
-                kind: EntityKind::StaticObject,
-                shape: anchor_shape,
-                position: pos,
-                orientation: yaw_to_mat3((event_id as f32 * 1.1) % std::f32::consts::TAU),
-                scale: 1.0,
-                parent_net_id: None,
-                local: false,
-                initial_flags: 0,
-            },
-            now_ms,
-        ) {
-            entity_net_ids.push(anchor_nid);
-        }
-        if matches!(
-            kind,
-            DynamicEventKind::HeliCrash | DynamicEventKind::Convoy | DynamicEventKind::PoliceCar
-        ) && !self.deloot_classnames.is_empty()
-        {
-            let desired_loot = ev
-                .children
-                .first()
-                .map(|c| {
-                    let min_l = c.loot_min.max(1);
-                    let max_l = c.loot_max.max(min_l);
-                    ((min_l + max_l) / 2).min(8) as usize
-                })
-                .unwrap_or(4);
-            let pool_len = self.deloot_classnames.len();
-            for loot_i in 0..desired_loot {
-                let idx = ((event_id as usize).wrapping_mul(7) + loot_i) % pool_len;
-                let cls = self.deloot_classnames[idx].clone();
-                let angle = (loot_i as f32 / desired_loot.max(1) as f32) * std::f32::consts::TAU;
-                let dist = 3.0 + (loot_i % 3) as f32 * 1.5;
-                let lx = pos[0] + angle.cos() * dist;
-                let lz = pos[2] + angle.sin() * dist;
-                let ly = self
-                    .terrain
-                    .as_ref()
-                    .and_then(|tf| tf.height_at(lx, lz).ok())
-                    .unwrap_or(pos[1]);
-                let lpos = [lx, ly, lz];
-                if let Ok(loot_nid) = self.world_runtime.spawn_world_object(
-                    NetworkObjectSpec {
-                        kind: EntityKind::Item,
-                        shape: cls.clone(),
-                        position: lpos,
-                        orientation: yaw_to_mat3(angle),
-                        scale: 1.0,
-                        parent_net_id: None,
-                        local: false,
-                        initial_flags: 0,
-                    },
-                    now_ms,
-                ) {
-                    entity_net_ids.push(loot_nid);
-                    self.gameplay_rpc.register_ground_item(GroundItemEntry {
-                        object_net_id: loot_nid.raw(),
-                        classname: cls.clone(),
-                        position: Vec3::new(lpos[0], lpos[1], lpos[2]),
-                        health01: 1.0,
-                    });
-                    if !self.spawnable_types.is_empty() {
-                        let _ = attach_spawnable_children_for_object(
-                            &mut self.world_runtime,
-                            loot_nid,
-                            &cls,
-                            lpos,
-                            &self.spawnable_types,
-                            event_id ^ (loot_i as u64),
-                            now_ms,
-                        );
-                    }
-                }
-            }
-        }
-        let radius_m = if kind == DynamicEventKind::ContaminatedZone {
-            (ev.cleanup_radius as f32).clamp(25.0, 250.0)
-        } else {
-            25.0
-        };
-        let lifetime_ms = u64::from(ev.lifetime.max(60)) * 1_000;
-        self.dynamic_events.push(DynamicWorldEvent {
-            id: event_id,
-            event_name: ev.name.clone(),
-            kind,
-            position: pos,
-            radius_m,
-            spawned_ms: now_ms,
-            lifetime_ms,
-            entity_net_ids,
-        });
-        true
-    }
-
-    pub(super) fn tick_dynamic_events(&mut self, now_ms: u64) {
-        if self.events_config.is_empty() {
+    fn initialize_ce_item(&mut self, id: NetId, now_ms: u64) {
+        let Some(obj) = self.world_runtime.registry().get(id) else {
             return;
+        };
+        let (class, pos, seed) = (obj.shape.clone(), obj.position, obj.object_id);
+        let health = initialize_condition(
+            &mut self.world_runtime,
+            id,
+            &self.mission_economy,
+            &self.spawnable_types,
+            now_ms,
+        )
+        .unwrap_or(1.0);
+        self.item_health.insert(id, health * 100.0);
+        self.gameplay_rpc.register_ground_item(GroundItemEntry {
+            object_net_id: id.raw(),
+            classname: class.clone(),
+            position: Vec3::new(pos[0], pos[1], pos[2]),
+            health01: health,
+        });
+        if self.spawnable_types.get(&class).is_some() {
+            attach_spawnable_children_for_object(
+                &mut self.world_runtime,
+                id,
+                &class,
+                pos,
+                &self.spawnable_types,
+                seed,
+                now_ms,
+            );
+            self.initialize_ce_children(id, now_ms);
         }
-        let mut expired_indices = Vec::new();
-        for (idx, ev) in self.dynamic_events.iter().enumerate() {
-            if now_ms.saturating_sub(ev.spawned_ms) >= ev.lifetime_ms {
-                expired_indices.push(idx);
+    }
+
+    fn initialize_ce_children(&mut self, parent: NetId, now_ms: u64) {
+        for child in self.world_runtime.registry().children_of(parent).to_vec() {
+            if let Some(obj) = self.world_runtime.registry().get(child)
+                && let Some(&(min, max)) = self.ce_quantity_ranges.get(&obj.shape)
+            {
+                let mut seed = child.raw();
+                CeLootSpawner::apply_quant_range(
+                    &mut self.world_runtime,
+                    child,
+                    min,
+                    max,
+                    &mut seed,
+                    now_ms,
+                );
+            }
+            if let Some(health) = initialize_condition(
+                &mut self.world_runtime,
+                child,
+                &self.mission_economy,
+                &self.spawnable_types,
+                now_ms,
+            ) {
+                self.item_health.insert(child, health * 100.0);
             }
         }
-        if !expired_indices.is_empty() {
-            for &idx in expired_indices.iter().rev() {
-                let removed = self.dynamic_events.swap_remove(idx);
-                for nid in removed.entity_net_ids {
-                    let _ = self.world_runtime.mark_entity_destroyed(nid, now_ms);
-                }
-            }
-            self.force_replication_refresh = true;
+    }
+
+    fn forget_ce_item(&mut self, id: NetId) {
+        self.gameplay_rpc.unregister_ground_item(id.raw());
+        self.item_health.remove(&id);
+        self.weapon_states.remove(&id);
+        self.magazine_ammo.remove(&id);
+        self.active_energy_items.remove(&id);
+        if let Some(oid) = self.ce_persisted_ids.remove(&id)
+            && let Some(store) = self.world_store.as_mut()
+            && store.remove(oid).is_some()
+        {
+            self.world_store_dirty = true;
         }
-        if self.seed_dynamic_events_from_config(now_ms) > 0 {
-            self.force_replication_refresh = true;
+    }
+
+    pub(super) fn tick_dynamic_events(&mut self, now_ms: u64) -> Vec<[f32; 3]> {
+        let players: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|s| s.client_state >= 9)
+            .map(|s| s.spawn_pos)
+            .collect();
+        let changes = self.dynamic_events.tick(
+            &self.mission_economy,
+            &mut self.world_runtime,
+            self.terrain.as_ref(),
+            self.world_size_m,
+            &players,
+            now_ms,
+        );
+        for id in changes.removed {
+            self.forget_ce_item(id);
         }
+        for id in changes.loot {
+            self.initialize_ce_item(id, now_ms);
+        }
+        self.force_replication_refresh |= changes.changed;
+        changes.warnings
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9304,6 +9247,12 @@ impl Stage4Coordinator {
 
         // Periodic 60s Central Economy ground loot lifetime expiry + restock below `min`.
         if now_ms.saturating_sub(self.last_ce_restock_ms) >= CE_RESTOCK_INTERVAL_MS {
+            if self.mission_economy.global("WorldWetTempUpdate", 1.0) > 0.0 {
+                self.world_runtime.weather_ground_items(
+                    self.environment.weather().rain,
+                    (now_ms - self.last_ce_restock_ms) as f32 / 1000.0,
+                );
+            }
             self.last_ce_restock_ms = now_ms;
             let player_positions: Vec<[f32; 3]> = self
                 .sessions
@@ -9312,12 +9261,23 @@ impl Stage4Coordinator {
                 .map(|s| s.spawn_pos)
                 .collect();
             if let Some(spawner) = self.ce_loot_spawner.as_mut() {
-                let (expired, restocked) = spawner.restock_tick_with_players(
+                let (expired, restocked) = spawner.restock_with_avoidance(
                     &mut self.world_runtime,
                     &player_positions,
-                    35.0,
+                    self.mission_economy.global("LootSpawnAvoidance", 35.0),
+                    self.mission_economy.global("CleanupAvoidance", 35.0),
                     now_ms,
                 );
+                self.ce_expired_total += expired as u64;
+                self.ce_restocked_total += restocked as u64;
+                let removed = spawner.removed_ids().to_vec();
+                let fresh: Vec<_> = spawner.active_ids().rev().take(restocked).collect();
+                for id in removed {
+                    self.forget_ce_item(id);
+                }
+                for id in fresh {
+                    self.initialize_ce_item(id, now_ms);
+                }
                 if restocked > 0 || expired > 0 {
                     self.force_replication_refresh = true;
                 }
@@ -9325,7 +9285,16 @@ impl Stage4Coordinator {
         }
         if now_ms.saturating_sub(self.last_dynamic_event_tick_ms) >= 5_000 {
             self.last_dynamic_event_tick_ms = now_ms;
-            self.tick_dynamic_events(now_ms);
+            for [x, _, z] in self.tick_dynamic_events(now_ms) {
+                self.broadcast_system_chat(
+                    server,
+                    "Server",
+                    &format!(
+                        "Artillery warning near {x:.0}, {z:.0}. Leave the area within {} seconds.",
+                        dayz_bootstrap::ce_events::STRIKE_WARNING_SECS
+                    ),
+                );
+            }
         }
 
         // 2e. Mtime-gated 2s hot-reload of ban.txt / whitelist.txt + active session ban enforcement.
@@ -12343,20 +12312,29 @@ impl Stage4Coordinator {
                     .unwrap_or_else(|| object_net_id.max(1));
                 if let Some(store) = self.world_store.as_mut() {
                     match world_move_copy {
-                        Some((_, CreateLocation::Ground { position, .. })) => {
+                        Some((nid, CreateLocation::Ground { position, .. })) => {
+                            self.ce_persisted_ids.insert(nid, live_oid);
                             let _ = store.upsert(PersistedWorldObject {
                                 object_id: live_oid.max(1),
                                 kind: WorldObjectKind::DynamicLoot,
                                 classname: item_cls,
                                 position,
                                 yaw: 0.0,
-                                health01: 1.0,
+                                health01: self.item_health.get(&nid).copied().unwrap_or(100.0)
+                                    / 100.0,
                                 state_flags: 0,
-                                payload: Vec::new(),
+                                payload: encode_world_container_payload(
+                                    self.world_runtime.item_wetness(nid),
+                                    self.world_runtime.item_quantity(nid).map(|q| q.quantity),
+                                    &[],
+                                ),
                             });
                             self.world_store_dirty = true;
                         }
                         Some((nid, _)) => {
+                            if let Some(oid) = self.ce_persisted_ids.remove(&nid) {
+                                self.world_store_dirty |= store.remove(oid).is_some();
+                            }
                             if store.remove(live_oid).is_some()
                                 || store.remove(nid.raw()).is_some()
                                 || store.remove(object_net_id).is_some()
@@ -16001,21 +15979,6 @@ fn decode_mod_script_rpc(
             }
         }
         _ => None,
-    }
-}
-
-fn classify_dynamic_event_name(name: &str) -> Option<DynamicEventKind> {
-    let low = name.to_ascii_lowercase();
-    if low.contains("helicrash") {
-        Some(DynamicEventKind::HeliCrash)
-    } else if low.contains("police") {
-        Some(DynamicEventKind::PoliceCar)
-    } else if low.contains("convoy") || low.contains("train") {
-        Some(DynamicEventKind::Convoy)
-    } else if low.contains("contaminated") {
-        Some(DynamicEventKind::ContaminatedZone)
-    } else {
-        None
     }
 }
 

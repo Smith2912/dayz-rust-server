@@ -6535,6 +6535,11 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
             remote_players_replicated: 1,
             creatures_spawned: 5,
             world_objects_persisted: 4,
+            ce_active_loot: 1,
+            ce_expired_total: 2,
+            ce_restocked_total: 3,
+            ce_active_events: 4,
+            ce_events_expired_total: 5,
             verify_signatures: 2,
             pbo_verifications_passed: 2,
             pbo_verifications_rejected: 0,
@@ -6570,6 +6575,7 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
     assert!(!m_body.contains("steam_ticket"));
     let m_json: serde_json::Value = serde_json::from_str(&m_body).unwrap();
     assert_eq!(m_json["ticks"], 2000);
+    assert_eq!(m_json["ce_active_loot"], 1);
     assert_eq!(m_json["p95_tick_us"], 420);
     assert_eq!(m_json["p99_tick_us"], 640);
     assert_eq!(m_json["persistence_backups_enabled"], 3);
@@ -6595,6 +6601,8 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
     );
     assert!(p_hdr.starts_with("HTTP/1.1 200 OK"), "{p_hdr}");
     assert!(p_body.contains("dayz_ticks_total 2000"), "{p_body}");
+    assert!(p_body.contains("dayz_ce_restocked_total 3"));
+    assert!(p_body.contains("dayz_ce_events_expired_total 5"));
     assert_eq!(http.requests_served(), 5);
     http.stop();
 

@@ -2,6 +2,7 @@
 //! None of these entry points starts a game listener or establishes client readiness.
 pub mod alpha_inputs;
 pub mod alpha_mission;
+pub mod ce_events;
 pub mod horticulture;
 pub mod lifespan;
 pub mod owned_lifecycle;

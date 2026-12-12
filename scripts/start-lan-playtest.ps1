@@ -13,7 +13,9 @@ param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
     [string]$Mod = '',
     [string]$ServerMod = '',
-    [int]$DurationSeconds = 0
+    [int]$DurationSeconds = 0,
+    [ValidateRange(0, 65535)]
+    [int]$MetricsPort = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -184,6 +186,10 @@ $rustArgsList = @(
 )
 if ($DurationSeconds -gt 0) {
     $rustArgsList += ('--duration-seconds={0}' -f $DurationSeconds)
+}
+if ($MetricsPort -gt 0) {
+    $rustArgsList += '--metrics-bind=127.0.0.1'
+    $rustArgsList += ('--metrics-port={0}' -f $MetricsPort)
 }
 if ($rconEnabled) {
     $rustArgsList += ('--rcon-port={0}' -f $RconPort)

@@ -309,7 +309,9 @@ impl EconomyCoreConfig {
         for ce in &self.ce_folders {
             for f in &ce.files {
                 if f.file_type == kind {
-                    out.push(Path::new(&ce.folder).join(&f.name));
+                    out.push(
+                        Path::new(&ce.folder.replace('\\', "/")).join(f.name.replace('\\', "/")),
+                    );
                 }
             }
         }
@@ -518,7 +520,7 @@ fn parse_ce_folder_stream<'a>(
     }
 }
 
-fn validate_safe_rel_path(
+pub(crate) fn validate_safe_rel_path(
     element: &'static str,
     attr: &'static str,
     raw: &str,
@@ -531,7 +533,11 @@ fn validate_safe_rel_path(
     if raw.trim().is_empty() || raw.chars().any(char::is_control) {
         return Err(invalid());
     }
-    let path = Path::new(raw);
+    let normalized = raw.replace('\\', "/");
+    if normalized.contains(':') {
+        return Err(invalid());
+    }
+    let path = Path::new(&normalized);
     if path.is_absolute() {
         return Err(invalid());
     }
