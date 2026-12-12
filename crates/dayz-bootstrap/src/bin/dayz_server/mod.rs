@@ -7,6 +7,7 @@ mod metrics_http;
 mod observe;
 mod stage4;
 mod stage5;
+mod vehicle_world;
 mod transport;
 
 #[cfg(test)]

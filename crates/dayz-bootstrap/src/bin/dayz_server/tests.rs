@@ -12867,6 +12867,7 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
                     kind: EntityKind::Item,
                     shape: "SparkPlug".to_owned(),
                     position: ppos,
+                    parent_net_id: Some(car_nid),
                     ..Default::default()
                 },
                 now_ms,
@@ -12874,6 +12875,23 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
             .unwrap();
         let plug_oid = coord.world_runtime.registry().get(plug_nid).unwrap().object_id;
 
+        coord.world_runtime.set_item_location(plug_nid, dayz_world::wire_codec::CreateLocation::Attachment {
+            parent_net_id: car_oid, slot_id: 0,
+        });
+        for (slot, name) in ["CarBattery", "CarRadiator", "HatchbackWheel", "HatchbackWheel",
+            "HatchbackWheel", "HatchbackWheel", "HeadlightH7"].into_iter().enumerate()
+        {
+            let id = coord.world_runtime.spawn_world_object(NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: name.to_owned(),
+                position: car_start_pos,
+                parent_net_id: Some(car_nid),
+                ..Default::default()
+            }, now_ms).unwrap();
+            coord.world_runtime.set_item_location(id, dayz_world::wire_codec::CreateLocation::Attachment {
+                parent_net_id: car_oid, slot_id: slot as i32 + 1,
+            });
+        }
         let tx_before_create = tx_log.borrow().len();
         coord.force_replication_refresh = true;
         advance_and_tick(&mut coord, &mut input, 1_500);
@@ -12999,9 +13017,9 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
 
         // 4. Drive forward via UpdateNetworkInputActions(9) -> moves vehicle + player + emits UpdatePositionVehicle(37) + burns fuel.
         let fuel_before = coord.vehicles.get(&car_nid).unwrap().fluids.fuel_l;
-        let drive_pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
+        let drive_pkt = |ts| ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
             input_data: NetworkInputData {
-                frame_or_timestamp: 42,
+                frame_or_timestamp: ts,
                 chunks: vec![NetworkInputChunk {
                     chunk_id: 1,
                     bit_001: Some(vec![InputU8Sample::from_unit_f32(UA_MOVE_FORWARD as i32, 1.0)]),
@@ -13013,8 +13031,8 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         .encode_framed()
         .unwrap();
         let tx_before_drive = tx_log.borrow().len();
-        for _ in 0..8 {
-            coord.handle_game_message(&mut input, sess, peer_src, &drive_pkt, &journal);
+        for ts in 42..50 {
+            coord.handle_game_message(&mut input, sess, peer_src, &drive_pkt(ts), &journal);
             advance_and_tick(&mut coord, &mut input, 100);
         }
         let car_moved_pos = coord.vehicles.get(&car_nid).unwrap().position;
@@ -13046,10 +13064,21 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         assert!(saw_upd_pos, "expected UpdatePositionVehicle(37) while driving");
 
         // 5. Fill fuel, toggle lights, toggle door, switch seat, exit vehicle.
+        let can = coord.world_runtime.spawn_world_object(NetworkObjectSpec {
+            kind: EntityKind::Item,
+            shape: "CanisterGasoline".to_owned(),
+            position: car_moved_pos,
+            parent_net_id: coord.sessions[&sess].world_net_id,
+            ..Default::default()
+        }, now_ms).unwrap();
+        let can_oid = coord.world_runtime.registry().get(can).unwrap().object_id;
+        coord.world_runtime.set_item_location(can, dayz_world::wire_codec::CreateLocation::Hands {
+            parent_net_id: p_oid,
+        });
         let mut pw_fill = ParamsWriter::new();
         pw_fill.write_int(1);
         pw_fill.write_int(186); // ActionFillFuel
-        pw_fill.write_network_id(0);
+        pw_fill.write_network_id(can_oid);
         pw_fill.write_network_id(car_oid);
         pw_fill.write_network_id(0);
         pw_fill.write_int(0);
@@ -13059,7 +13088,22 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         advance_and_tick(&mut coord, &mut input, 2_600);
         let filled_fuel = coord.vehicles.get(&car_nid).unwrap().fluids.fuel_l;
         assert!(filled_fuel > fuel_before);
+        assert!((coord.world_runtime.item_quantity(can).unwrap().quantity - 10_000.).abs() < 0.01);
 
+        // Move the partly used can into vehicle cargo, never into a crew seat.
+        let mut cargo = ParamsWriter::new();
+        cargo.write_int(8);
+        cargo.write_int(0);
+        cargo.write_int(4);
+        cargo.write_network_id(p_oid);
+        cargo.write_network_id(can_oid);
+        cargo.write_int(6);
+        cargo.write_network_id(car_oid);
+        cargo.write_network_id(can_oid);
+        cargo.write_int(0);
+        coord.dispatch_client_udt_entry(&mut input, sess, &cargo.into_bytes(), peer_src, &journal);
+        assert_eq!(coord.world_runtime.registry().get(can).unwrap().parent_net_id, Some(car_nid));
+        assert_eq!(coord.vehicles[&car_nid].driver_oid(), Some(p_oid));
         let mut pw_lights = ParamsWriter::new();
         pw_lights.write_int(1);
         pw_lights.write_int(303); // ActionSwitchLights
@@ -13099,6 +13143,37 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_out.into_bytes(), peer_src, &journal);
         assert_eq!(coord.sessions.get(&sess).unwrap().seated_vehicle_oid, None);
 
+        // Re-enter at rest and strike a thin wall. Both seat indices, the
+        // session and driver input must clear even if the first substep hits.
+        advance_and_tick(&mut coord, &mut input, 1_000);
+        let [x,y,z] = coord.vehicles[&car_nid].position;
+        let mut enter = ParamsWriter::new();
+        enter.write_int(1);
+        enter.write_int(268);
+        enter.write_network_id(0);
+        enter.write_network_id(car_oid);
+        enter.write_network_id(0);
+        enter.write_int(0);
+        enter.write_vec3([x,y,z]).unwrap();
+        enter.write_int(8);
+        coord.dispatch_client_udt_entry(&mut input, sess, &enter.into_bytes(), peer_src, &journal);
+        assert_eq!(coord.vehicles[&car_nid].driver_oid(), Some(p_oid));
+        coord.vehicles.get_mut(&car_nid).unwrap().speed_ms = 18.;
+        coord.static_building_colliders = dayz_world::StaticBuildingColliderIndex::from_colliders(vec![
+            dayz_world::StaticBuildingCollider {
+                building_oid: 900, min:[x-4.,y,z+2.2], max:[x+4.,y+4.,z+2.25]
+            }
+        ]);
+        let before = coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health;
+        coord.handle_game_message(&mut input, sess, peer_src, &drive_pkt(51), &journal);
+        advance_and_tick(&mut coord, &mut input, 100);
+        assert!(coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health < before);
+        assert!(!coord.vehicles[&car_nid].has_any_occupant());
+        assert!(!coord.player_vehicle_seat.contains_key(&p_oid));
+        assert!(!coord.vehicle_driver_inputs.contains_key(&car_nid));
+        assert_eq!(coord.sessions[&sess].seated_vehicle_oid, None);
+        assert_eq!(coord.sessions[&sess].seated_seat_index, None);
+
         // Flush VH01 state for car + boat before restart.
         coord.persist_vehicle_state(car_nid);
         coord.persist_vehicle_state(boat_nid);
@@ -13120,6 +13195,13 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         .values()
         .find(|v| v.classname == "OffroadHatchback")
         .expect("reloaded OffroadHatchback");
+    let root = coord2.vehicle_by_object_id[&restored_car.object_id];
+    assert!(coord2.world_runtime.registry().children_of(root).iter().any(|&id| {
+        coord2.world_runtime.registry().get(id).unwrap().shape == "CanisterGasoline"
+            && coord2.world_runtime.item_quantity(id).unwrap().quantity == 10_000.
+    }));
+    assert!(restored_car.chassis_health01 < 1.);
+    assert!(!restored_car.has_any_occupant());
     assert!(restored_car.headlights_on);
     assert_ne!(restored_car.parts.doors_open_mask, 0);
     assert!(

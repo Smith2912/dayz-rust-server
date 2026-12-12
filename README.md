@@ -81,7 +81,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
 | 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
-| 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
+| 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | 🟡 Retail checks pending | Server driving, suspension, collision damage, ejection and persistent cargo implemented. [Vehicle tests and playtest](docs/VEHICLES.md) |
 | 11 | Persistence, Modding & Enforce Scripting | 🟡 Clean-Room Custom | `players.bin`/`world_objects.bin` + `@CF`/`@VPPAdminTools` shims work; arbitrary Workshop `.c` mods & SQLite open |
 | 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,053` tests ready; multi-map, Linux port & multi-hour soak open |
 
@@ -164,9 +164,10 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - 🟡 **PARTIAL / PLAYTEST** — Live playtest of fireplace ignition, fuel/smoke/heat radius, cooking `FoodStage` sync, base construction/dismantling material consumption, combination lock raiding, tent placement/packing, and horticulture growth ticks
 
 ### 10. Vehicles (Cars, Trucks, Motorbikes & Boats)
-- ✅ **DONE** — Vehicle state machines (`CreateCar(62)`, `UpdateCar(63)`, `CreateBoat(64)`, `UpdatePositionTransportIncremental(61)`), parts/fluids/seating/cargo, and `cfgspawnabletypes` part attachment
-- ⏳ **TODO** — Real drivable vehicle physics (suspension, wheel colliders, traction, gearboxes, collision damage, crew ejection)
-- 🟡 **PARTIAL / PLAYTEST** — Live retail client playtest of entering/exiting seats, installing spark plug/battery/radiator/wheels, refueling, driving cars/trucks/boats, and vehicle trunk inventory (`WireInventoryLocation::Vehicle`)
+- ✅ **DONE** — Simulate wheel contact, damped suspension, traction, braking, automatic and manual gears, motorbike lean, boat flotation, grounding and deep-water engine stalls.
+- ✅ **DONE** — Check vehicle movement against terrain, mapped obstacles and other vehicle footprints. Apply impact damage and shock, eject crew on severe impacts and synchronize seats and player positions.
+- ✅ **DONE** — Equip mission-configured parts, transfer measured fuel, coolant and oil, and restore vehicle state, installed parts and nested trunk cargo across restarts.
+- 🟡 **RETAIL PLAYTEST** — Verify controls, seat animations, installed parts, refueling, cargo, handling and collision behavior with two retail clients. Collision geometry and handling are approximations. See [vehicle tests and playtest](docs/VEHICLES.md).
 
 ### 11. Persistence, Modding & Enforce Scripting
 - ✅ **DONE** — Async atomic binary persistence (`players.bin`, `world_objects.bin`, container cargo, rolling backups, `storageAutoFix`)

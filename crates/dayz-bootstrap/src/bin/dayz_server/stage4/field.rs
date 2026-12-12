@@ -866,7 +866,7 @@ impl Stage4Coordinator {
         Some(())
     }
 
-    fn set_volume<
+    pub(super) fn set_volume<
         I: DatagramIo,
         N: ControlNotifier,
         A: MissAdmissionPolicy,

@@ -379,6 +379,10 @@ pub fn default_item_quantity_for_classname(classname: &str) -> Option<ItemQuanti
             ItemNetSyncLayout::EdibleNoFoodStage,
         ));
     }
+    if matches!(low.as_str(), "canistergasoline" | "gasolinecanister" | "canisteroil" | "motoroil") {
+        let ml = if low.contains("oil") { 1000.0 } else { 20_000.0 };
+        return Some(ItemQuantityState::with_layout(ml, 0.0, ml, ItemNetSyncLayout::BottleBase));
+    }
     if matches!(low.as_str(), "waterbottle" | "canteen") {
         return Some(ItemQuantityState::with_layout(
             1000.0,
@@ -1286,6 +1290,14 @@ impl WorldReplicationRuntime {
         self.registry
             .update_transform(net_id, position, orientation, now_ms)?;
         self.grid.upsert(net_id, position)?;
+        // Attached parts and trunk contents follow the vehicle through spatial
+        // bubbles. Clients already position these from their parent hierarchy.
+        if self.registry.get(net_id).is_some_and(|o| o.kind == EntityKind::Vehicle) {
+            for child in self.collect_children_bfs(net_id, self.registry.active_count()) {
+                self.registry.update_transform(child, position, None, now_ms)?;
+                self.grid.upsert(child, position)?;
+            }
+        }
         self.dirty_transform.insert(net_id);
         self.mark_dirty(net_id);
         Ok(())
