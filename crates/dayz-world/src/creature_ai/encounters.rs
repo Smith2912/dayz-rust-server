@@ -87,11 +87,15 @@ fn check_motion(a: &CreatureAgent, id: i32) {
 }
 
 fn fence(height: f32) -> CreatureAiWorld {
+    fence_at(height, 0.9, 1.1)
+}
+
+fn fence_at(height: f32, near: f32, far: f32) -> CreatureAiWorld {
     let mut world = infected();
     let wall = StaticBuildingCollider {
         building_oid: 77,
-        min: [-4., 0., 0.9],
-        max: [4., height, 1.1],
+        min: [-4., 0., near],
+        max: [4., height, far],
     };
     let mut index = StaticBuildingColliderIndex::from_colliders(vec![wall.clone()]);
     index.features.insert(Feature::Barrier, wall);
@@ -122,6 +126,53 @@ fn vault_has_an_arc_and_never_bypasses_a_tall_wall_or_door() {
     world.step_ai(0.35, &[], None, None);
     assert!(!world.agents[0].is_vaulting());
     assert_eq!(world.agents[0].position, [0., 0., 2.]);
+}
+
+#[test]
+fn vault_clears_both_edges_of_off_center_fences() {
+    for (near, far) in [(1.55, 1.65), (0.35, 0.45)] {
+        let mut world = fence_at(1.1, near, far);
+        // Traverse exactly two metres in 0.65 s. Check both faces and the middle.
+        let mut prev = 0.;
+        for z in [near, (near + far) * 0.5, far] {
+            world.step_ai((z - prev) * 0.325, &[target(4., 10.)], None, None);
+            let a = &world.agents[0];
+            assert!(a.is_vaulting());
+            assert!((a.position[2] - z).abs() < 0.001);
+            assert!(a.position[1] > 1.1, "fence penetration at {:?}", a.position);
+            prev = z;
+        }
+        world.step_ai((2. - prev) * 0.325 + 0.001, &[], None, None);
+        assert_eq!(world.agents[0].position, [0., 0., 2.]);
+    }
+}
+
+#[test]
+fn interrupted_vault_stays_on_the_current_side_of_the_fence() {
+    for (near, far, expected_z) in [(1.55, 1.65, 0.), (0.35, 0.45, 2.)] {
+        let mut world = fence_at(1.1, near, far);
+        world.step_ai(0.34, &[target(4., 10.)], None, None);
+        assert!(world.agents[0].is_vaulting());
+        world.apply_damage(world.agents[0].id, 1.);
+        assert_eq!(world.agents[0].position, [0., 0., expected_z]);
+    }
+}
+
+#[test]
+fn vault_checks_obstacles_below_the_apex_on_both_legs() {
+    for z in [0.3, 1.7] {
+        let mut world = fence(1.1);
+        let obstacle = StaticBuildingCollider {
+            building_oid: 78,
+            min: [-1., 0., z - 0.05],
+            max: [1., 0.95, z + 0.05],
+        };
+        let mut index = StaticBuildingColliderIndex::from_colliders(vec![obstacle]);
+        index.features = world.static_colliders.take().unwrap().features;
+        world.set_static_colliders(index);
+        world.step_ai(0.05, &[target(4., 10.)], None, None);
+        assert!(!world.agents[0].is_vaulting());
+    }
 }
 
 #[test]
