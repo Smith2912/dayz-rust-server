@@ -245,9 +245,16 @@ pub fn encode_world_container_payload(
     out
 }
 
+// A legacy WP01 record has a fixed 20-byte prefix. An optional CT01 suffix
+// carries ground-item state while leaving the original metadata readable.
+fn container_offset(payload: &[u8]) -> usize {
+    if payload.starts_with(b"WP01") { 20 } else { 0 }
+}
+
 pub fn decode_world_container_payload(
     payload: &[u8],
 ) -> Option<(f32, Option<f32>, Vec<PersistedChildItem>)> {
+    let payload = payload.get(container_offset(payload)..)?;
     if payload.len() < 15 || &payload[0..4] != b"CT01" {
         return None;
     }
@@ -930,6 +937,42 @@ impl AsyncWorldObjectStore {
         self.store.upsert(obj)
     }
 
+    /// Patch only the wetness field, keeping quantity, children and any metadata intact.
+    pub fn update_ground_wetness(&mut self, object_id: u64, wetness: f32) -> bool {
+        let Some(obj) = self.store.objects.get_mut(&object_id) else {
+            return false;
+        };
+        if !matches!(
+            obj.kind,
+            WorldObjectKind::DynamicLoot | WorldObjectKind::StashContainer
+        ) || !(0.0..=1.0).contains(&wetness)
+        {
+            return false;
+        }
+        let offset = container_offset(&obj.payload);
+        let Some(data) = obj.payload.get_mut(offset..) else {
+            return false;
+        };
+        if data.is_empty() {
+            if wetness == 0.0 {
+                return false;
+            }
+            obj.payload
+                .extend(encode_world_container_payload(wetness, None, &[]));
+        } else if data.len() >= 15 && data.starts_with(b"CT01") {
+            let bytes = wetness.to_le_bytes();
+            if data[4..8] == bytes {
+                return false;
+            }
+            data[4..8].copy_from_slice(&bytes);
+        } else {
+            // Unknown payloads must survive a weather tick unchanged.
+            return false;
+        }
+        self.store.dirty = true;
+        true
+    }
+
     /// Removes a persisted world object by ID, marking dirty if present.
     pub fn remove(&mut self, object_id: u64) -> Option<PersistedWorldObject> {
         self.store
@@ -1399,6 +1442,58 @@ mod tests {
             health01,
             state_flags: 0x03,
             payload: vec![1, 2, 3, 4],
+        }
+    }
+
+    #[test]
+    fn ground_wetness_survives_flush_and_shutdown_without_replacing_payloads() {
+        let dir = TempWorldDir::new("ground_weather");
+        let mut store = AsyncWorldObjectStore::open(&dir.0).unwrap();
+        let child = PersistedChildItem {
+            classname: "Apple".into(),
+            health01: 0.25,
+            quantity: Some(50.0),
+            wetness01: 0.1,
+            is_attachment: false,
+        };
+        let contents = encode_world_container_payload(0.5, Some(12.0), &[child]);
+        let metadata = encode_world_weapon_payload(false, false, 0, 50.0, 0, 0);
+        for (id, payload) in [
+            (1, contents.clone()),
+            (2, metadata.clone()),
+            (3, Vec::new()),
+            (4, b"unknown".to_vec()),
+        ] {
+            let mut obj = sample_obj(id, WorldObjectKind::DynamicLoot, "TestItem", 0.75);
+            obj.payload = payload;
+            store.upsert(obj).unwrap();
+        }
+        store.flush_blocking().unwrap();
+        assert!(!store.update_ground_wetness(1, 0.5));
+        assert!(!store.update_ground_wetness(1, f32::NAN));
+        assert!(!store.update_ground_wetness(4, 1.0));
+        assert!(!store.update_ground_wetness(5, 1.0));
+        assert!(!store.is_dirty());
+
+        for wet in [1.0, 0.0] {
+            for id in 1..=3 {
+                assert!(store.update_ground_wetness(id, wet));
+            }
+            assert!(store.is_dirty());
+            if wet == 1.0 {
+                assert!(store.submit_if_dirty().unwrap());
+            }
+            store.shutdown_and_flush().unwrap();
+            store = AsyncWorldObjectStore::open(&dir.0).unwrap();
+            for id in 1..=3 {
+                let obj = store.get(id).unwrap();
+                assert_eq!(decode_world_container_payload(&obj.payload).unwrap().0, wet);
+                assert_eq!(obj.health01, 0.75);
+                assert_eq!(obj.state_flags, 3);
+            }
+            assert_eq!(store.get(1).unwrap().payload[8..], contents[8..]);
+            assert!(store.get(2).unwrap().payload.starts_with(&metadata));
+            assert_eq!(store.get(4).unwrap().payload, b"unknown");
         }
     }
 

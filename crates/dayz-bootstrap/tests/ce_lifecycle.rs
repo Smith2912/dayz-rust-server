@@ -262,7 +262,13 @@ fn eight_hour_restock_soak_checks_quantity_condition_weather_and_nested_cleanup(
     for id in ce.active_ids() {
         initialize_condition(&mut world, id, &mission, &items, 0).unwrap();
     }
-    world.weather_ground_items(1., 60.);
+    let mut changes = Vec::new();
+    world.weather_ground_items_with_updates(1., 60., |id, wet| changes.push((id, wet)));
+    assert_eq!(changes.len(), 1);
+    let exposed = changes[0].0;
+    assert_eq!(world.registry().get(exposed).unwrap().position[0], 100.);
+    assert_eq!(changes[0].1, 1.);
+    world.weather_ground_items_with_updates(1., 60., |_, _| panic!("unchanged wetness"));
     for id in ce.active_ids() {
         let o = world.registry().get(id).unwrap();
         assert_eq!(o.global_health_level, 2);
@@ -271,7 +277,9 @@ fn eight_hour_restock_soak_checks_quantity_condition_weather_and_nested_cleanup(
             if o.position[0] == 100. { 1. } else { 0. }
         );
     }
-    world.weather_ground_items(0., 300.);
+    changes.clear();
+    world.weather_ground_items_with_updates(0., 300., |id, wet| changes.push((id, wet)));
+    assert_eq!(changes, [(exposed, 0.)]);
     assert!(ce.active_ids().all(|id| world.item_wetness(id) == 0.));
     assert_eq!(
         ce.restock_with_avoidance(&mut world, &[[100., 5., 100.]], 0., 10., 60_000),

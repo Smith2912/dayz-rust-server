@@ -924,6 +924,16 @@ impl WorldReplicationRuntime {
 
     /// Rain wets exposed objects. Sheltered objects dry at the survival simulation rate.
     pub fn weather_ground_items(&mut self, rain: f32, elapsed_secs: f32) {
+        self.weather_ground_items_with_updates(rain, elapsed_secs, |_, _| {});
+    }
+
+    /// Report changed values during the weather pass so storage can update only affected items.
+    pub fn weather_ground_items_with_updates(
+        &mut self,
+        rain: f32,
+        elapsed_secs: f32,
+        mut changed: impl FnMut(NetId, f32),
+    ) {
         if !rain.is_finite() || !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
             return;
         }
@@ -938,7 +948,11 @@ impl WorldReplicationRuntime {
                 } else {
                     -0.004
                 };
-                *wet = (*wet + rate * elapsed_secs).clamp(0.0, 1.0);
+                let next = (*wet + rate * elapsed_secs).clamp(0.0, 1.0);
+                if next != *wet {
+                    *wet = next;
+                    changed(*id, next);
+                }
             }
         }
     }
@@ -1221,6 +1235,10 @@ impl WorldReplicationRuntime {
         self.registry
             .update_transform(item_net_id, target_pos, None, now_ms)?;
         self.grid.upsert(item_net_id, target_pos)?;
+        if new_parent.is_none() {
+            // Player-created inventory items may have no prior ground weather state.
+            self.item_wetness.entry(item_net_id).or_default();
+        }
         self.item_locations.insert(item_net_id, new_location);
         self.mark_dirty(item_net_id);
 

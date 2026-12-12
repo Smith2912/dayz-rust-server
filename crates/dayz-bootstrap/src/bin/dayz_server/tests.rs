@@ -17540,3 +17540,101 @@ fn stage4_dead_player_suppresses_backtracking_and_client_sim_ready() {
     }
 }
 
+
+#[test]
+fn restored_ground_loot_keeps_root_state_and_spawnable_children_across_weather_ticks() {
+    use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
+    use dayz_enforce::{
+        storage_file::AsyncFilePlayersDb,
+        world_storage::{
+            AsyncWorldObjectStore, PersistedWorldObject, WorldObjectKind,
+            encode_world_container_payload,
+        },
+    };
+    use dayz_world::wire_codec::CreateLocation;
+
+    let root = diagnostic_report_case();
+    let storage = root.join("storage");
+    let mission = root.join("mpmissions/dayzOffline.chernarusplus");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::create_dir_all(mission.join("db")).unwrap();
+    std::fs::write(
+        root.join("serverDZ.cfg"),
+        r#"hostname="CE restart"; maxPlayers=4; verifySignatures=0;
+           class Missions { class DayZ { template="dayzOffline.chernarusplus"; }; };"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mission.join("cfgplayerspawnpoints.xml"),
+        FALLBACK_CHERNARUS_SPAWN_XML,
+    )
+    .unwrap();
+    std::fs::write(
+        mission.join("db/types.xml"),
+        r#"<types><type name="Apple"><nominal>1</nominal><lifetime>900</lifetime>
+        <restock>0</restock><min>1</min><quantmin>40</quantmin><quantmax>40</quantmax>
+        <cost>1</cost><flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1"
+        count_in_player="0" crafted="0" deloot="0"/></type></types>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mission.join("cfgspawnabletypes.xml"),
+        r#"<spawnabletypes><type name="TestBag">
+        <damage min="0" max="0"/>
+        <attachments chance="1"><item name="Light" chance="1"/></attachments>
+        <cargo chance="1"><item name="Apple" chance="1"/></cargo>
+        </type></spawnabletypes>"#,
+    )
+    .unwrap();
+    let cfg = DedicatedServerConfig::load_from_server_root(
+        &root,
+        DedicatedCliArgs {
+            config_path: Some(root.join("serverDZ.cfg")),
+            persistence_dir: Some(storage.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut store = AsyncWorldObjectStore::open(&storage).unwrap();
+    store
+        .upsert(PersistedWorldObject {
+            object_id: 999_123,
+            kind: WorldObjectKind::DynamicLoot,
+            classname: "TestBag".into(),
+            position: [3200., 12., 3200.],
+            yaw: 0.,
+            health01: 0.25,
+            state_flags: 0,
+            payload: encode_world_container_payload(0.5, None, &[]),
+        })
+        .unwrap();
+    store.shutdown_and_flush().unwrap();
+
+    for (expected, rain, seconds) in [(0.5, 1., 60.), (1., 0., 300.), (0., 0., 60.)] {
+        let mut coord = super::stage4::Stage4Coordinator::from_dedicated_config_live(
+            &cfg,
+            None,
+            AsyncFilePlayersDb::open(&storage).unwrap(),
+            AsyncWorldObjectStore::open(&storage).unwrap(),
+            false,
+        );
+        let world = &coord.world_runtime;
+        let root = world
+            .registry()
+            .iter_active()
+            .find(|o| o.shape == "TestBag")
+            .unwrap();
+        assert_eq!(coord.item_health[&root.net_id], 25.);
+        assert_eq!(world.item_wetness(root.net_id), expected);
+        let children = world.registry().children_of(root.net_id);
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().any(|&id| matches!(world.item_location(id),
+            Some(CreateLocation::Attachment { parent_net_id, .. }) if *parent_net_id == root.object_id
+        )));
+        assert!(children.iter().any(|&id| matches!(world.item_location(id),
+            Some(CreateLocation::Cargo { parent_net_id, .. }) if *parent_net_id == root.object_id
+        ) && world.item_quantity(id).unwrap().quantity == 50.));
+        coord.weather_ground_loot(rain, seconds);
+        coord.shutdown_persistence();
+    }
+}

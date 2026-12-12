@@ -1319,19 +1319,21 @@ impl Stage4Coordinator {
             .values()
             .map(|v| v.0)
             .collect();
-        let fresh: Vec<_> = coord
+        let ground_items: Vec<_> = coord
             .world_runtime
             .registry()
             .iter_active()
-            .filter(|o| {
-                o.kind == EntityKind::Item
-                    && o.parent_net_id.is_none()
-                    && !restored.contains(&o.net_id)
-            })
+            .filter(|o| o.kind == EntityKind::Item && o.parent_net_id.is_none())
             .map(|o| o.net_id)
             .collect();
-        for id in fresh {
-            coord.initialize_ce_item(id, 0);
+        for id in ground_items {
+            if !restored.contains(&id) {
+                coord.initialize_ce_item(id, 0);
+            } else if let Some(&saved_id) = coord.ce_persisted_ids.get(&id) {
+                // Dynamic loot restores its root state separately. Recreate configured
+                // children with a stable seed, without re-rolling the root's condition.
+                coord.attach_ce_children(id, saved_id, 0);
+            }
         }
         if !coord.spawnable_types.is_empty() {
             let vehicle_candidates: Vec<_> = coord
@@ -4878,8 +4880,10 @@ impl Stage4Coordinator {
                     }
                     self.world_runtime.register_item_quantity(new_net_id, q_state);
                 }
+                self.world_runtime.set_item_wetness(new_net_id, 0.0);
                 if let Some(obj) = self.world_runtime.registry().get(new_net_id) {
                     if let Some(store) = self.world_store.as_mut() {
+                        self.ce_persisted_ids.insert(new_net_id, obj.object_id);
                         let _ = store.upsert(PersistedWorldObject {
                             object_id: obj.object_id,
                             kind: WorldObjectKind::DynamicLoot,
@@ -5476,6 +5480,7 @@ impl Stage4Coordinator {
                     if let Some((wetness01, qty_opt, children)) =
                         decode_world_container_payload(&persisted.payload)
                     {
+                        self.ce_persisted_ids.insert(net_id, persisted.object_id);
                         self.world_runtime.set_item_wetness(net_id, wetness01);
                         if let Some(qty) = qty_opt {
                             let _ = self.world_runtime.set_item_quantity(net_id, qty, 0);
@@ -5751,8 +5756,9 @@ impl Stage4Coordinator {
         let payload =
             encode_world_container_payload(self.world_runtime.item_wetness(net_id), qty, &children);
         let yaw = obj.orientation[6].atan2(obj.orientation[8]);
+        let saved_id = *self.ce_persisted_ids.entry(net_id).or_insert(obj.object_id);
         let _ = store.upsert(PersistedWorldObject {
-            object_id: obj.object_id,
+            object_id: saved_id,
             kind: WorldObjectKind::StashContainer,
             classname: obj.shape,
             position: obj.position,
@@ -8410,22 +8416,33 @@ impl Stage4Coordinator {
         self.item_health.insert(id, health * 100.0);
         self.gameplay_rpc.register_ground_item(GroundItemEntry {
             object_net_id: id.raw(),
-            classname: class.clone(),
+            classname: class,
             position: Vec3::new(pos[0], pos[1], pos[2]),
             health01: health,
         });
-        if self.spawnable_types.get(&class).is_some() {
-            attach_spawnable_children_for_object(
-                &mut self.world_runtime,
-                id,
-                &class,
-                pos,
-                &self.spawnable_types,
-                seed,
-                now_ms,
-            );
-            self.initialize_ce_children(id, now_ms);
+        self.attach_ce_children(id, seed, now_ms);
+    }
+
+    fn attach_ce_children(&mut self, id: NetId, seed: u64, now_ms: u64) {
+        let Some(obj) = self.world_runtime.registry().get(id) else {
+            return;
+        };
+        if self.spawnable_types.get(&obj.shape).is_none()
+            || !self.world_runtime.registry().children_of(id).is_empty()
+        {
+            return;
         }
+        let (class, pos) = (obj.shape.clone(), obj.position);
+        attach_spawnable_children_for_object(
+            &mut self.world_runtime,
+            id,
+            &class,
+            pos,
+            &self.spawnable_types,
+            seed,
+            now_ms,
+        );
+        self.initialize_ce_children(id, now_ms);
     }
 
     fn initialize_ce_children(&mut self, parent: NetId, now_ms: u64) {
@@ -8453,6 +8470,17 @@ impl Stage4Coordinator {
                 self.item_health.insert(child, health * 100.0);
             }
         }
+    }
+
+    pub(super) fn weather_ground_loot(&mut self, rain: f32, elapsed_secs: f32) {
+        self.world_runtime
+            .weather_ground_items_with_updates(rain, elapsed_secs, |id, wet| {
+                if let Some(&saved_id) = self.ce_persisted_ids.get(&id)
+                    && let Some(store) = self.world_store.as_mut()
+                {
+                    self.world_store_dirty |= store.update_ground_wetness(saved_id, wet);
+                }
+            });
     }
 
     fn forget_ce_item(&mut self, id: NetId) {
@@ -8706,9 +8734,11 @@ impl Stage4Coordinator {
                         position: Vec3::new(target_pos[0], target_pos[1], target_pos[2]),
                         health01: 1.0,
                     });
+                    self.world_runtime.set_item_wetness(drop_net_id, 0.0);
                     if let Some(drop_obj) = self.world_runtime.registry().get(drop_net_id)
                         && let Some(store) = self.world_store.as_mut()
                     {
+                        self.ce_persisted_ids.insert(drop_net_id, drop_obj.object_id);
                         let _ = store.upsert(PersistedWorldObject {
                             object_id: drop_obj.object_id,
                             kind: WorldObjectKind::DynamicLoot,
@@ -9248,7 +9278,7 @@ impl Stage4Coordinator {
         // Periodic 60s Central Economy ground loot lifetime expiry + restock below `min`.
         if now_ms.saturating_sub(self.last_ce_restock_ms) >= CE_RESTOCK_INTERVAL_MS {
             if self.mission_economy.global("WorldWetTempUpdate", 1.0) > 0.0 {
-                self.world_runtime.weather_ground_items(
+                self.weather_ground_loot(
                     self.environment.weather().rain,
                     (now_ms - self.last_ce_restock_ms) as f32 / 1000.0,
                 );
