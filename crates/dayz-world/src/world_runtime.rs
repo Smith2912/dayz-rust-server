@@ -395,6 +395,20 @@ pub fn default_item_quantity_for_classname(classname: &str) -> Option<ItemQuanti
             ItemNetSyncLayout::BottleBase,
         ));
     }
+    // Individual gathered pieces start at one. Larger stacks come from
+    // combining, crafting, or an explicit CE quantity.
+    let stack_max = match low.as_str() {
+        "woodenstick" | "firewood" | "metalplate" | "stone" => 10.,
+        "woodenplank" | "bone" | "smallstone" => 20.,
+        "nail" => 99.,
+        "burlapstrip" => 10.,
+        "netting" => 4.,
+        "tomatoseeds" | "pepperseeds" | "pumpkinseeds" | "zucchiniseeds" => 20.,
+        _ => 0.,
+    };
+    if stack_max > 0. {
+        return Some(ItemQuantityState::with_layout(1., 0., stack_max, ItemNetSyncLayout::InventoryBase));
+    }
     if low == "bandagedressing" {
         return Some(ItemQuantityState::with_layout(
             4.0,

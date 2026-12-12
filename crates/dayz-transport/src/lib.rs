@@ -2,7 +2,7 @@
 //!
 //! The Windows adapter consumes an existing socket; it creates no listener or
 //! protocol, and proves no native manager, authentication, or game compatibility.
-//! Linux, IPv6, real socket execution, and native equivalence remain unqualified.
+//! The Windows socket adapter handles IPv4 and IPv6 on the bound address family.
 
 pub mod client_control_payload;
 pub mod context_binding;

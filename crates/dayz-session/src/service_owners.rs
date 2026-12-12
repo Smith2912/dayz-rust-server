@@ -1,15 +1,22 @@
 //! Bounded, serialized owner selection for processed services.
 //!
 //! This is a Rust custody policy, not native table, tag, or locking parity.
-use std::{net::SocketAddrV4, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ServiceKey(pub u64);
+pub enum ServiceKey {
+    V4(u64),
+    V6(std::net::SocketAddrV6),
+}
 
-impl ServiceKey {
-    /// Address as a big-endian scalar in low 32 bits, with host port above it.
-    pub fn from_ipv4(source: SocketAddrV4) -> Self {
-        Self(u64::from(u32::from_be_bytes(source.ip().octets())) | (u64::from(source.port()) << 32))
+impl From<SocketAddr> for ServiceKey {
+    fn from(source: SocketAddr) -> Self {
+        match source {
+            SocketAddr::V4(addr) => Self::V4(
+                u64::from(u32::from(*addr.ip())) | (u64::from(addr.port()) << 32),
+            ),
+            SocketAddr::V6(addr) => Self::V6(addr),
+        }
     }
 }
 
@@ -131,23 +138,23 @@ mod tests {
 
     #[test]
     fn scalar_and_full_width_key_order() {
-        let source = SocketAddrV4::new([1, 35, 69, 103].into(), 0x89ab);
+        let source = SocketAddr::new([1, 35, 69, 103].into(), 0x89ab);
         assert_eq!(
-            ServiceKey::from_ipv4(source),
-            ServiceKey(0x0000_89ab_0123_4567)
+            ServiceKey::from(source),
+            ServiceKey::V4(0x0000_89ab_0123_4567)
         );
         let drops = Arc::new(AtomicUsize::new(0));
         let mut table = ServiceOwners::new(2).unwrap();
         let low = owner(&drops);
         let high = owner(&drops);
-        table.insert(ServiceKey(7), Arc::clone(&low)).unwrap();
+        table.insert(ServiceKey::V4(7), Arc::clone(&low)).unwrap();
         table
-            .insert(ServiceKey(0x1_0000_0007), Arc::clone(&high))
+            .insert(ServiceKey::V4(0x1_0000_0007), Arc::clone(&high))
             .unwrap();
         let mut out = None;
-        assert!(table.lookup_replace(ServiceKey(0x1_0000_0007), &mut out));
+        assert!(table.lookup_replace(ServiceKey::V4(0x1_0000_0007), &mut out));
         assert!(Arc::ptr_eq(out.as_ref().unwrap(), &high));
-        assert!(table.lookup_replace(ServiceKey(7), &mut out));
+        assert!(table.lookup_replace(ServiceKey::V4(7), &mut out));
         assert!(Arc::ptr_eq(out.as_ref().unwrap(), &low));
     }
 
@@ -155,14 +162,14 @@ mod tests {
     fn rejection_returns_exact_custody_duplicate_before_full() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut table = ServiceOwners::new(1).unwrap();
-        table.insert(ServiceKey(1), owner(&drops)).unwrap();
+        table.insert(ServiceKey::V4(1), owner(&drops)).unwrap();
         let rejected = owner(&drops);
         let rejected_ptr = Arc::as_ptr(&rejected);
-        match table.insert(ServiceKey(1), rejected) {
+        match table.insert(ServiceKey::V4(1), rejected) {
             Err(ServiceInsertError::Duplicate { value }) => {
                 assert_eq!(Arc::as_ptr(&value), rejected_ptr);
                 assert_eq!(Arc::strong_count(&value), 1);
-                match table.insert(ServiceKey(2), value) {
+                match table.insert(ServiceKey::V4(2), value) {
                     Err(ServiceInsertError::Full { value }) => {
                         assert_eq!(Arc::as_ptr(&value), rejected_ptr);
                         assert_eq!(Arc::strong_count(&value), 1);
@@ -189,15 +196,15 @@ mod tests {
     fn same_owner_replacement_miss_and_removed_lease_lifetime() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut table = ServiceOwners::new(1).unwrap();
-        table.insert(ServiceKey(1), owner(&drops)).unwrap();
+        table.insert(ServiceKey::V4(1), owner(&drops)).unwrap();
         let mut out = None;
-        assert!(table.lookup_replace(ServiceKey(1), &mut out));
+        assert!(table.lookup_replace(ServiceKey::V4(1), &mut out));
         assert_eq!(Arc::strong_count(out.as_ref().unwrap()), 2);
-        assert!(table.lookup_replace(ServiceKey(1), &mut out));
+        assert!(table.lookup_replace(ServiceKey::V4(1), &mut out));
         assert_eq!(Arc::strong_count(out.as_ref().unwrap()), 2);
-        drop(table.remove(ServiceKey(1)));
+        drop(table.remove(ServiceKey::V4(1)));
         assert_eq!(drops.load(Ordering::SeqCst), 0);
-        assert!(!table.lookup_replace(ServiceKey(1), &mut out));
+        assert!(!table.lookup_replace(ServiceKey::V4(1), &mut out));
         assert!(out.is_none());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -208,7 +215,7 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let selected = owner(&drops);
         let mut table = ServiceOwners::new(1).unwrap();
-        table.insert(ServiceKey(1), Arc::clone(&selected)).unwrap();
+        table.insert(ServiceKey::V4(1), Arc::clone(&selected)).unwrap();
         let mut out = Some(Arc::new(Owner {
             drops: Arc::clone(&drops),
             observed: Some((Arc::downgrade(&selected), Arc::clone(&seen))),
@@ -216,7 +223,7 @@ mod tests {
         }));
         assert!(
             catch_unwind(AssertUnwindSafe(
-                || table.lookup_replace(ServiceKey(1), &mut out)
+                || table.lookup_replace(ServiceKey::V4(1), &mut out)
             ))
             .is_err()
         );
@@ -230,7 +237,7 @@ mod tests {
         }));
         assert!(
             catch_unwind(AssertUnwindSafe(
-                || table.lookup_replace(ServiceKey(2), &mut out)
+                || table.lookup_replace(ServiceKey::V4(2), &mut out)
             ))
             .is_err()
         );
@@ -245,13 +252,13 @@ mod tests {
         let allocation = (table.owners.as_ptr(), table.owners.capacity());
         for round in 0..8 {
             for key in (0..4).rev() {
-                table.insert(ServiceKey(key), owner(&drops)).unwrap();
+                table.insert(ServiceKey::V4(key), owner(&drops)).unwrap();
             }
             assert_eq!(table.len(), 4);
             for key in 0..4 {
                 let mut lease = None;
-                assert!(table.lookup_replace(ServiceKey(key), &mut lease));
-                drop(table.remove(ServiceKey(key)));
+                assert!(table.lookup_replace(ServiceKey::V4(key), &mut lease));
+                drop(table.remove(ServiceKey::V4(key)));
                 drop(lease);
             }
             assert!(table.is_empty());

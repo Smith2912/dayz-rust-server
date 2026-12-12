@@ -1,11 +1,12 @@
 //! Bounded Source A2S_INFO wire codec, checked against captured DayZ replies.
 //!
 //! Query metadata is separate from DayZ game transport and Steam authentication.
-//! No listener, challenge issuer, client session or gameplay is implemented.
+//! The shared socket classifier issues challenges. The host owns the listener.
 use serde::Serialize;
 use std::fmt;
 
 pub mod probe;
+pub mod responder;
 pub mod rules;
 
 pub const MAX_DATAGRAM: usize = 65_507;

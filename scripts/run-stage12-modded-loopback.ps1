@@ -1,5 +1,5 @@
 param(
-    [string]$EvidenceDir = ((Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'local\evidence\') -f (Get-Date -Format 'yyyyMMdd')),
+    [string]$EvidenceDir = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path ("local\evidence\dayz-stage12-modded-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))),
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
     [string]$ServerRoot = 'C:\Program Files (x86)\Steam\steamapps\common\DayZServer',
     [string]$ClientDir = 'C:\Program Files (x86)\Steam\steamapps\common\DayZ',
@@ -7,24 +7,118 @@ param(
     [int]$Port = 29402,
     [int]$QueryPort = 29416,
     [string]$ServerMods = '@CF;@VPPAdminTools',
+    [string]$VppSuperAdmins = '',
     [int]$SyntheticPeers = 1,
-    [int]$DurationSeconds = 110
+    [int]$DurationSeconds = 110,
+    [switch]$SkipPersistenceRoundtrip
 )
 
 $ErrorActionPreference = 'Stop'
 
 $clientExe = Join-Path $ClientDir 'DayZ_x64.exe'
 $rustExe = Join-Path $RepoRoot 'target\release\dayz-server.exe'
+if (-not (Test-Path -LiteralPath $rustExe -PathType Leaf)) {
+    $gnuRustExe = Join-Path $RepoRoot 'target\x86_64-pc-windows-gnu\release\dayz-server.exe'
+    if (Test-Path -LiteralPath $gnuRustExe -PathType Leaf) {
+        $rustExe = $gnuRustExe
+    } else {
+        $debugRustExe = Join-Path $RepoRoot 'target\debug\dayz-server.exe'
+        if (Test-Path -LiteralPath $debugRustExe -PathType Leaf) {
+            $rustExe = $debugRustExe
+        }
+    }
+}
 $probeExe = Join-Path $RepoRoot 'target\release\dayz-query-probe.exe'
 if (-not (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
-    $probeExe = Join-Path $RepoRoot 'target\debug\dayz-query-probe.exe'
+    $gnuProbeExe = Join-Path $RepoRoot 'target\x86_64-pc-windows-gnu\release\dayz-query-probe.exe'
+    if (Test-Path -LiteralPath $gnuProbeExe -PathType Leaf) {
+        $probeExe = $gnuProbeExe
+    } else {
+        $probeExe = Join-Path $RepoRoot 'target\debug\dayz-query-probe.exe'
+    }
 }
 $keysDir = Join-Path $ServerRoot 'keys'
-$cfServerModDir = Join-Path $ServerRoot '@CF'
-$vppServerModDir = Join-Path $ServerRoot '@VPPAdminTools'
-$cfClientModDir = Join-Path $ClientDir '!Workshop\@CF'
-$vppClientModDir = Join-Path $ClientDir '!Workshop\@VPPAdminTools'
-$clientModArg = "$cfClientModDir;$vppClientModDir"
+
+function Resolve-ModDirectory {
+    param(
+        [string]$BaseDir,
+        [string]$ModToken,
+        [bool]$PreferWorkshop = $false
+    )
+    $trimmed = $ModToken.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmed)) { return $null }
+    if ([IO.Path]::IsPathRooted($trimmed)) {
+        if (Test-Path -LiteralPath $trimmed -PathType Container) { return $trimmed }
+        return $null
+    }
+    $workshopPath = Join-Path (Join-Path $BaseDir '!Workshop') $trimmed
+    $directPath = Join-Path $BaseDir $trimmed
+    $candidates = if ($PreferWorkshop) { @($workshopPath, $directPath) } else { @($directPath, $workshopPath) }
+    foreach ($cand in $candidates) {
+        if (Test-Path -LiteralPath $cand -PathType Container) {
+            return $cand
+        }
+    }
+    return $null
+}
+
+function Get-ModPboInventory {
+    param([string]$ModDir)
+    $map = @{}
+    foreach ($sub in @('addons', 'dta')) {
+        $subDir = Join-Path $ModDir $sub
+        if (-not (Test-Path -LiteralPath $subDir -PathType Container)) { continue }
+        $pbos = @(Get-ChildItem -LiteralPath $subDir -Filter '*.pbo' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach ($pbo in $pbos) {
+            $relKey = ("{0}/{1}" -f $sub, $pbo.Name).ToLowerInvariant()
+            $bisigns = @(Get-ChildItem -LiteralPath $subDir -Filter ("{0}.*.bisign" -f $pbo.Name) -File -ErrorAction SilentlyContinue | Sort-Object Name)
+            $keySuffixes = @()
+            foreach ($bs in $bisigns) {
+                $prefixLen = ($pbo.Name + '.').Length
+                $suffixLen = '.bisign'.Length
+                if ($bs.Name.Length -gt ($prefixLen + $suffixLen)) {
+                    $keySuffixes += $bs.Name.Substring($prefixLen, $bs.Name.Length - $prefixLen - $suffixLen).ToLowerInvariant()
+                }
+            }
+            $map[$relKey] = [pscustomobject]@{
+                relKey = $relKey
+                name = $pbo.Name
+                fullPath = $pbo.FullName
+                bytes = $pbo.Length
+                sha256 = (Get-FileHash -LiteralPath $pbo.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                bisignFiles = @($bisigns | ForEach-Object { $_.Name })
+                bisignKeys = @($keySuffixes | Sort-Object -Unique)
+                bisignSha256s = @($bisigns | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() })
+            }
+        }
+    }
+    return $map
+}
+
+function Get-BikeyNamesInDir {
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return @() }
+    return @(
+        Get-ChildItem -LiteralPath $Dir -Filter '*.bikey' -File -ErrorAction SilentlyContinue |
+        ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant() } |
+        Sort-Object -Unique
+    )
+}
+
+function Test-IsReparseLink {
+    param([string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $false
+    }
+}
+
+$modTokens = @($ServerMods -split ';' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($modTokens.Count -lt 2) {
+    throw "Expected at least 2 mods in -ServerMods (e.g. '@CF;@VPPAdminTools'), got '$ServerMods'"
+}
 
 $evDir = [IO.Path]::GetFullPath($EvidenceDir)
 $clientProfiles = Join-Path $evDir 'client-profiles'
@@ -44,11 +138,100 @@ $appIdFile = Join-Path $evDir 'steam_appid.txt'
 if (Test-Path -LiteralPath $evDir) {
     throw "Evidence directory already exists: $evDir"
 }
-foreach ($reqPath in @($rustExe, $probeExe, $clientExe, $ServerRoot, $keysDir, $cfServerModDir, $vppServerModDir, $cfClientModDir, $vppClientModDir)) {
+foreach ($reqPath in @($rustExe, $probeExe, $clientExe, $ServerRoot, $keysDir)) {
     if (-not (Test-Path -LiteralPath $reqPath)) {
         throw "Required path missing: $reqPath"
     }
 }
+
+# Pre-flight matched client/server PBO + .bisign + .bikey parity verification.
+$serverBikeyNames = @(Get-BikeyNamesInDir -Dir $keysDir)
+$clientModDirs = @()
+$pboParityMods = @()
+$totalMatchedPbos = 0
+$allVerifiedBikeyNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+foreach ($modToken in $modTokens) {
+    $srvModDir = Resolve-ModDirectory -BaseDir $ServerRoot -ModToken $modToken -PreferWorkshop $false
+    if ($null -eq $srvModDir) {
+        throw "Required server mod directory missing for '$modToken' under '$ServerRoot'"
+    }
+    $cliModDir = Resolve-ModDirectory -BaseDir $ClientDir -ModToken $modToken -PreferWorkshop $true
+    if ($null -eq $cliModDir) {
+        throw "Required client mod directory missing for '$modToken' under '$ClientDir' or '$ClientDir\!Workshop'"
+    }
+    $clientModDirs += $cliModDir
+
+    $srvInv = Get-ModPboInventory -ModDir $srvModDir
+    $cliInv = Get-ModPboInventory -ModDir $cliModDir
+    if ($srvInv.Count -eq 0) {
+        throw "Server mod '$modToken' ($srvModDir) contains no PBO archives under addons/ or dta/"
+    }
+    if ($cliInv.Count -eq 0) {
+        throw "Client mod '$modToken' ($cliModDir) contains no PBO archives under addons/ or dta/"
+    }
+
+    $modBikeyNames = @(($serverBikeyNames + (Get-BikeyNamesInDir -Dir (Join-Path $srvModDir 'keys'))) | Sort-Object -Unique)
+    $srvKeys = @($srvInv.Keys | Sort-Object)
+    $cliKeys = @($cliInv.Keys | Sort-Object)
+    $missingOnClient = @($srvKeys | Where-Object { -not $cliInv.ContainsKey($_) })
+    $extraOnClient = @($cliKeys | Where-Object { -not $srvInv.ContainsKey($_) })
+    if ($missingOnClient.Count -gt 0 -or $extraOnClient.Count -gt 0) {
+        throw "Client/server PBO list mismatch for '$modToken': missingOnClient=[$($missingOnClient -join ', ')] extraOnClient=[$($extraOnClient -join ', ')]"
+    }
+
+    $modMatchedPbos = @()
+    foreach ($relKey in $srvKeys) {
+        $sEntry = $srvInv[$relKey]
+        $cEntry = $cliInv[$relKey]
+        if ($sEntry.sha256 -ne $cEntry.sha256) {
+            throw "Client/server PBO SHA-256 mismatch for '$modToken' ($relKey): server=$($sEntry.sha256) client=$($cEntry.sha256)"
+        }
+        if ($sEntry.bisignFiles.Count -eq 0) {
+            throw "Server mod PBO '$modToken/$relKey' is missing required .bisign for verifySignatures=2"
+        }
+        if ($cEntry.bisignFiles.Count -eq 0) {
+            throw "Client mod PBO '$modToken/$relKey' is missing required .bisign for verifySignatures=2"
+        }
+        $sharedBisignKeys = @($sEntry.bisignKeys | Where-Object { $cEntry.bisignKeys -contains $_ })
+        if ($sharedBisignKeys.Count -eq 0) {
+            throw "Client/server .bisign key mismatch for '$modToken/$relKey': server=[$($sEntry.bisignKeys -join ', ')] client=[$($cEntry.bisignKeys -join ', ')]"
+        }
+        $trustedSharedKeys = @($sharedBisignKeys | Where-Object { $modBikeyNames -contains $_ })
+        if ($trustedSharedKeys.Count -eq 0) {
+            throw "No trusted .bikey found in '$keysDir' or '$srvModDir\keys' for '$modToken/$relKey' (bisign keys: $($sharedBisignKeys -join ', '))"
+        }
+        foreach ($tk in $trustedSharedKeys) { $null = $allVerifiedBikeyNames.Add($tk) }
+        $totalMatchedPbos += 1
+        $modMatchedPbos += [pscustomobject]@{
+            relPath = $relKey
+            bytes = $sEntry.bytes
+            sha256 = $sEntry.sha256
+            trustedKeys = $trustedSharedKeys
+        }
+    }
+
+    $pboParityMods += [pscustomobject]@{
+        mod = $modToken
+        serverDir = $srvModDir
+        clientDir = $cliModDir
+        serverIsSymlink = (Test-IsReparseLink -Path $srvModDir)
+        clientIsSymlink = (Test-IsReparseLink -Path $cliModDir)
+        matchedPboCount = $modMatchedPbos.Count
+        pbos = $modMatchedPbos
+    }
+}
+
+$clientModArg = ($clientModDirs -join ';')
+$pboParitySummary = [pscustomobject]@{
+    verified = $true
+    modCount = $pboParityMods.Count
+    totalMatchedPbos = $totalMatchedPbos
+    verifiedBikeys = @($allVerifiedBikeyNames | Sort-Object)
+    mods = $pboParityMods
+}
+Write-Output "Pre-flight matched client/server PBO parity verified: $($pboParitySummary.modCount) mods, $totalMatchedPbos matched PBOs, bikeys=[$($pboParitySummary.verifiedBikeys -join ', ')]"
+
 if (Get-Process -Name 'DayZServer_x64','DayZ_x64','DayZDiag_x64','dayz-server' -ErrorAction SilentlyContinue) {
     throw 'DayZ or dayz-server process already running'
 }
@@ -62,6 +245,17 @@ New-Item -Path $clientProfiles -ItemType Directory -Force | Out-Null
 New-Item -Path $serverProfiles -ItemType Directory -Force | Out-Null
 New-Item -Path $persistenceDir -ItemType Directory -Force | Out-Null
 [IO.File]::WriteAllText($appIdFile, "221100`n", [Text.UTF8Encoding]::new($false))
+
+# Provision VPPAdminTools SuperAdmins allowlist file (empty by default => fail-closed deny).
+$vppSuperDir = Join-Path $serverProfiles 'VPPAdminTools\Permissions\SuperAdmins'
+New-Item -Path $vppSuperDir -ItemType Directory -Force | Out-Null
+$superAdminLines = @(
+    $VppSuperAdmins -split '[,;]' |
+    ForEach-Object { $_.Trim() } |
+    Where-Object { $_ -match '^\d{17}$' }
+)
+$superAdminText = if ($superAdminLines.Count -gt 0) { ($superAdminLines -join "`n") + "`n" } else { '' }
+[IO.File]::WriteAllText((Join-Path $vppSuperDir 'SuperAdmins.txt'), $superAdminText, [Text.UTF8Encoding]::new($false))
 
 $serverCfgText = @"
 hostname = "Rust DayZ Stage 12 Modded (Loopback)";
@@ -99,9 +293,9 @@ class Missions
 "@
 [IO.File]::WriteAllText($cfgPath, $serverCfgText.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
 
-$rustHash = (Get-FileHash -LiteralPath $rustExe -Algorithm SHA256).Hash.ToLower()
-$clientHash = (Get-FileHash -LiteralPath $clientExe -Algorithm SHA256).Hash.ToLower()
-$cfgHash = (Get-FileHash -LiteralPath $cfgPath -Algorithm SHA256).Hash.ToLower()
+$rustHash = (Get-FileHash -LiteralPath $rustExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$clientHash = (Get-FileHash -LiteralPath $clientExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$cfgHash = (Get-FileHash -LiteralPath $cfgPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 function Read-SharedLines {
     param([string]$Path)
@@ -132,6 +326,26 @@ function Get-OptionalPropValue {
     return $prop.Value
 }
 
+function Invoke-DayzServerCli {
+    param([string[]]$ArgList)
+    $psi = [Diagnostics.ProcessStartInfo]::new($rustExe, ($ArgList -join ' '))
+    $psi.WorkingDirectory = $evDir
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    $stdoutText = $proc.StandardOutput.ReadToEnd()
+    $stderrText = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    $code = $proc.ExitCode
+    $proc.Dispose()
+    return [pscustomobject]@{
+        exitCode = $code
+        stdout = $stdoutText
+        stderr = $stderrText
+    }
+}
+
 $rustChild = $null
 $clientChild = $null
 $rustPid = $null
@@ -149,6 +363,7 @@ $dedicatedStoppedSummary = $null
 $persistenceFiles = @()
 $playersBinBytes = 0
 $worldObjectsBinBytes = 0
+$persistenceRoundtripSummary = $null
 $clientLogSummary = $null
 $failure = $null
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -163,6 +378,9 @@ try {
         ('-profiles="{0}"' -f $serverProfiles)
         ('--persistence-dir="{0}"' -f $persistenceDir)
         '--verify-signatures=2'
+        '-noFilePatching'
+        '-dologs'
+        '-adminlog'
         ('--mod="{0}"' -f $ServerMods)
         ('--synthetic-peers={0}' -f $SyntheticPeers)
         ('--duration-seconds={0}' -f $DurationSeconds)
@@ -176,7 +394,7 @@ try {
     $null = $rustChild.Handle
     $rustPid = $rustChild.Id
     $rustStartedUtc = $rustChild.StartTime.ToUniversalTime().ToString('o')
-    Write-Output "Started release dayz-server (run --verify-signatures=2 --mod=$ServerMods --synthetic-peers=$SyntheticPeers --duration-seconds=$DurationSeconds --steam-auth) PID=$rustPid"
+    Write-Output "Started release dayz-server (run --verify-signatures=2 -noFilePatching --mod=$ServerMods --synthetic-peers=$SyntheticPeers --duration-seconds=$DurationSeconds --steam-auth) PID=$rustPid"
 
     while (-not $rustChild.HasExited -and $sw.Elapsed.TotalSeconds -lt 45) {
         $eps = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $rustPid })
@@ -223,16 +441,20 @@ try {
                     }
                     if ($null -ne $probeJson -and $null -ne $probeJson.result -and $null -ne $probeJson.result.info -and -not [string]::IsNullOrWhiteSpace([string]$probeJson.result.info.name)) {
                         [IO.File]::WriteAllText($readyProbe, $outText, [Text.UTF8Encoding]::new($false))
+                        $extraObj = Get-OptionalPropValue -Obj $probeJson.result.info -Name 'extra'
+                        $keywordsStr = [string](Get-OptionalPropValue -Obj $extraObj -Name 'keywords')
                         $probeSummary = [pscustomobject]@{
                             name = $probeJson.result.info.name
                             map = $probeJson.result.info.map
                             players = $probeJson.result.info.players
                             maxPlayers = $probeJson.result.info.max_players
                             version = $probeJson.result.info.version
+                            keywords = $keywordsStr
+                            hasModTag = ($keywordsStr -match '(^|,)mod(,|$)')
                             connectHint = $probeJson.result.connect_address_hint
                         }
                         $ready = $true
-                        Write-Output "Release modded server ready & A2S_INFO verified at $([math]::Round($sw.Elapsed.TotalSeconds, 2))s (name='$($probeSummary.name)')"
+                        Write-Output "Release modded server ready & A2S_INFO verified at $([math]::Round($sw.Elapsed.TotalSeconds, 2))s (name='$($probeSummary.name)' modTag=$($probeSummary.hasModTag))"
                         break
                     }
                 }
@@ -243,6 +465,9 @@ try {
     if (-not $ready) {
         $codeInfo = if ($rustChild.HasExited) { $rustChild.ExitCode } else { 'running' }
         throw "dayz-server run failed readiness/A2S_INFO within 45s (exited=$($rustChild.HasExited) code=$codeInfo)"
+    }
+    if (-not $probeSummary.hasModTag) {
+        throw "A2S_INFO keywords missing expected 'mod' tag: '$($probeSummary.keywords)'"
     }
 
     $clientArgs = ('-connect={0}:{1}:{2} -port={1} -nosplash -nopause -window "-profiles={3}" "-mod={4}"' -f $BindIp, $Port, $QueryPort, $clientProfiles, $clientModArg)
@@ -298,9 +523,14 @@ try {
             verify_signatures = Get-OptionalPropValue -Obj $stoppedRec -Name 'verify_signatures'
             pbo_verifications_passed = Get-OptionalPropValue -Obj $stoppedRec -Name 'pbo_verifications_passed'
             pbo_verifications_rejected = Get-OptionalPropValue -Obj $stoppedRec -Name 'pbo_verifications_rejected'
+            last_pbo_reject_code = Get-OptionalPropValue -Obj $stoppedRec -Name 'last_pbo_reject_code'
+            last_pbo_reject_reason = Get-OptionalPropValue -Obj $stoppedRec -Name 'last_pbo_reject_reason'
             mods_loaded = $modsLoadedArr
             enforce_hooks_executed = Get-OptionalPropValue -Obj $stoppedRec -Name 'enforce_hooks_executed'
             mod_rpcs_handled = Get-OptionalPropValue -Obj $stoppedRec -Name 'mod_rpcs_handled'
+            mod_rpcs_denied = Get-OptionalPropValue -Obj $stoppedRec -Name 'mod_rpcs_denied'
+            economy_overrides_loaded = Get-OptionalPropValue -Obj $stoppedRec -Name 'economy_overrides_loaded'
+            graceful_shutdown_reason = Get-OptionalPropValue -Obj $stoppedRec -Name 'graceful_shutdown_reason'
             ticks = Get-OptionalPropValue -Obj $stoppedRec -Name 'ticks'
             p99_tick_us = Get-OptionalPropValue -Obj $stoppedRec -Name 'p99_tick_us'
             max_tick_us = Get-OptionalPropValue -Obj $stoppedRec -Name 'max_tick_us'
@@ -312,6 +542,8 @@ try {
             remote_players_replicated = Get-OptionalPropValue -Obj $stoppedRec -Name 'remote_players_replicated'
             creatures_spawned = Get-OptionalPropValue -Obj $stoppedRec -Name 'creatures_spawned'
             world_objects_persisted = Get-OptionalPropValue -Obj $stoppedRec -Name 'world_objects_persisted'
+            persistence_backups = Get-OptionalPropValue -Obj $stoppedRec -Name 'persistence_backups'
+            anticheat_violations = Get-OptionalPropValue -Obj $stoppedRec -Name 'anticheat_violations'
         }
     }
 
@@ -326,15 +558,19 @@ try {
     $inspectPaths = @($errorLogs + $rptLogs + $scriptLogs | ForEach-Object { $_.FullName })
     $entityCreatedMatches = @()
     $scriptSyncEventsMatches = @()
+    $modScriptMatches = @()
+    $pboKickMatches = @()
     $aabbOverflowMatches = @()
     if ($rptPaths.Count -gt 0) {
         $entityCreatedMatches = @(Select-String -LiteralPath $rptPaths -Pattern "Create entity type 'SurvivorM_Mirek'" -SimpleMatch -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" })
     }
     if ($scriptPaths.Count -gt 0) {
         $scriptSyncEventsMatches = @(Select-String -LiteralPath $scriptPaths -Pattern 'SyncEvents -> RegisterEvents' -SimpleMatch -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" })
+        $modScriptMatches = @(Select-String -LiteralPath $scriptPaths -Pattern 'VPPAdminTools|RPCManager|Community Framework' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" })
     }
     if ($inspectPaths.Count -gt 0) {
         $aabbOverflowMatches = @(Select-String -LiteralPath $inspectPaths -Pattern 'Overflow in AABB' -SimpleMatch -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" })
+        $pboKickMatches = @(Select-String -LiteralPath $inspectPaths -Pattern 'PBO verification failed|wrong signature|missing PBO|client kicked' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" })
     }
 
     $clientLogSummary = [pscustomobject]@{
@@ -346,6 +582,10 @@ try {
         entityCreatedLines = @($entityCreatedMatches | Select-Object -First 10)
         scriptSyncEventsCount = $scriptSyncEventsMatches.Count
         scriptSyncEventsLines = @($scriptSyncEventsMatches | Select-Object -First 10)
+        modScriptEvidenceCount = $modScriptMatches.Count
+        modScriptEvidenceLines = @($modScriptMatches | Select-Object -First 10)
+        pboKickCount = $pboKickMatches.Count
+        pboKickLines = @($pboKickMatches | Select-Object -First 10)
         aabbOverflowCount = $aabbOverflowMatches.Count
         aabbOverflowLines = @($aabbOverflowMatches | Select-Object -First 20)
     }
@@ -357,7 +597,7 @@ try {
             [pscustomobject]@{
                 path = $_.FullName.Substring($persistenceDir.Length).TrimStart('\','/')
                 bytes = $_.Length
-                sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+                sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             }
         }
     )
@@ -381,7 +621,7 @@ try {
         throw "Expected dedicated_stopped.pbo_verifications_passed >= 1, got '$($dedicatedStoppedSummary.pbo_verifications_passed)'"
     }
     if ($null -eq $dedicatedStoppedSummary.pbo_verifications_rejected -or [int]$dedicatedStoppedSummary.pbo_verifications_rejected -ne 0) {
-        throw "Expected dedicated_stopped.pbo_verifications_rejected == 0, got '$($dedicatedStoppedSummary.pbo_verifications_rejected)'"
+        throw "Expected dedicated_stopped.pbo_verifications_rejected == 0, got '$($dedicatedStoppedSummary.pbo_verifications_rejected)' (last_reject=$($dedicatedStoppedSummary.last_pbo_reject_code): $($dedicatedStoppedSummary.last_pbo_reject_reason))"
     }
     $modsList = @($dedicatedStoppedSummary.mods_loaded)
     $hasCf = @($modsList | Where-Object { "$_" -match 'CF' }).Count -ge 1
@@ -407,6 +647,9 @@ try {
     if ($crashLogs.Count -gt 0) {
         throw "Client crash log(s) detected: $($clientLogSummary.crashLogs -join ', ')"
     }
+    if ($pboKickMatches.Count -gt 0) {
+        throw "Detected $($pboKickMatches.Count) client PBO/signature kick log line(s)"
+    }
     if ($aabbOverflowMatches.Count -gt 0) {
         throw "Detected $($aabbOverflowMatches.Count) 'Overflow in AABB' warning(s) in client logs"
     }
@@ -415,6 +658,52 @@ try {
     }
     if ($worldObjectsBinBytes -le 0) {
         throw "Missing or empty persistence file: $worldObjectsBinPath"
+    }
+
+    # Post-shutdown persistence round-trip verification (JSON + Vanilla SQLite/CE formats).
+    if (-not $SkipPersistenceRoundtrip) {
+        $jsonBundlePath = Join-Path $evDir 'persistence-export.json'
+        $reimportJsonDir = Join-Path $evDir 'storage_reimport_json'
+        $vanillaExportDir = Join-Path $evDir 'storage_vanilla'
+        $reimportVanillaDir = Join-Path $evDir 'storage_reimport_vanilla'
+
+        $expJson = Invoke-DayzServerCli -ArgList @('export-json', ('"{0}"' -f $persistenceDir), ('"{0}"' -f $jsonBundlePath))
+        if ($expJson.exitCode -ne 0 -or -not (Test-Path -LiteralPath $jsonBundlePath -PathType Leaf)) {
+            throw "Persistence export-json failed (exit=$($expJson.exitCode)): $($expJson.stderr)"
+        }
+        $impJson = Invoke-DayzServerCli -ArgList @('import-json', ('"{0}"' -f $jsonBundlePath), ('"{0}"' -f $reimportJsonDir))
+        if ($impJson.exitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $reimportJsonDir 'players.bin') -PathType Leaf)) {
+            throw "Persistence import-json failed (exit=$($impJson.exitCode)): $($impJson.stderr)"
+        }
+
+        $expVan = Invoke-DayzServerCli -ArgList @('export-vanilla', ('"{0}"' -f $persistenceDir), ('"{0}"' -f $vanillaExportDir))
+        if ($expVan.exitCode -ne 0) {
+            throw "Persistence export-vanilla failed (exit=$($expVan.exitCode)): $($expVan.stderr)"
+        }
+        $vanillaPlayersDb = Join-Path $vanillaExportDir 'players.db'
+        $vanillaTypesBin = Join-Path $vanillaExportDir 'data\types.bin'
+        if (-not (Test-Path -LiteralPath $vanillaPlayersDb -PathType Leaf)) {
+            throw "Vanilla export missing players.db at $vanillaPlayersDb"
+        }
+        $dbHeaderBytes = [IO.File]::ReadAllBytes($vanillaPlayersDb)
+        $sqliteMagic = if ($dbHeaderBytes.Length -ge 16) { [Text.Encoding]::ASCII.GetString($dbHeaderBytes, 0, 15) } else { '' }
+        if ($dbHeaderBytes.Length -lt 16 -or $sqliteMagic -ne 'SQLite format 3' -or $dbHeaderBytes[15] -ne 0) {
+            throw "Exported players.db header mismatch: expected 'SQLite format 3\0' (len >= 16), got len=$($dbHeaderBytes.Length) prefix='$sqliteMagic'"
+        }
+        $impVan = Invoke-DayzServerCli -ArgList @('import-vanilla', ('"{0}"' -f $vanillaExportDir), ('"{0}"' -f $reimportVanillaDir))
+        if ($impVan.exitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $reimportVanillaDir 'players.bin') -PathType Leaf)) {
+            throw "Persistence import-vanilla failed (exit=$($impVan.exitCode)): $($impVan.stderr)"
+        }
+
+        $persistenceRoundtripSummary = [pscustomobject]@{
+            verified = $true
+            jsonBundleBytes = (Get-Item -LiteralPath $jsonBundlePath).Length
+            vanillaPlayersDbBytes = $dbHeaderBytes.Length
+            vanillaTypesBinExists = (Test-Path -LiteralPath $vanillaTypesBin -PathType Leaf)
+            vanillaVehiclesBinExists = (Test-Path -LiteralPath (Join-Path $vanillaExportDir 'data\vehicles.bin') -PathType Leaf)
+            reimportedPlayersBinBytes = (Get-Item -LiteralPath (Join-Path $reimportVanillaDir 'players.bin')).Length
+            reimportedWorldObjectsBinBytes = (Get-Item -LiteralPath (Join-Path $reimportVanillaDir 'world_objects.bin')).Length
+        }
     }
 } catch {
     $failure = $_.Exception.Message
@@ -442,9 +731,10 @@ try {
     $remUdp = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in $Port,$QueryPort } | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort):$($_.OwningProcess)" })
 
     $doc = [pscustomobject]@{
-        stage = 'stage12-modded-164423-loopback'
+        stage = 'stage12-modded-164446-loopback'
         serverMods = $ServerMods
         clientMods = $clientModArg
+        pboParity = $pboParitySummary
         syntheticPeers = $SyntheticPeers
         rust = [pscustomobject]@{
             pid = $rustPid
@@ -471,15 +761,16 @@ try {
         playersBinBytes = $playersBinBytes
         worldObjectsBinBytes = $worldObjectsBinBytes
         persistenceFiles = $persistenceFiles
+        persistenceRoundtrip = $persistenceRoundtripSummary
         remainingProcesses = $remProcs
         remainingUdp29402Or29416 = $remUdp
         elapsedSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
         failure = $failure
     }
-    $jsonOut = ($doc | ConvertTo-Json -Depth 7) + "`n"
+    $jsonOut = ($doc | ConvertTo-Json -Depth 8) + "`n"
     [IO.File]::WriteAllText($summaryPath, $jsonOut, [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText($receiptPath, $jsonOut, [Text.UTF8Encoding]::new($false))
-    Write-Output ($doc | ConvertTo-Json -Compress -Depth 7)
+    Write-Output ($doc | ConvertTo-Json -Compress -Depth 8)
 }
 
 $summaryOk = (Test-Path -LiteralPath $summaryPath -PathType Leaf) -and ((Get-Item -LiteralPath $summaryPath).Length -gt 0)
@@ -493,7 +784,8 @@ $rpcsOk = ($null -ne $dedicatedStoppedSummary -and $null -ne $dedicatedStoppedSu
 $maxStateOk = ($null -ne $dedicatedStoppedSummary -and $null -ne $dedicatedStoppedSummary.max_client_state_reached -and [int]$dedicatedStoppedSummary.max_client_state_reached -ge 9)
 $spawnedOk = ($null -ne $dedicatedStoppedSummary -and $null -ne $dedicatedStoppedSummary.players_spawned -and [int]$dedicatedStoppedSummary.players_spawned -ge 1)
 $remoteOk = ($null -ne $dedicatedStoppedSummary -and $null -ne $dedicatedStoppedSummary.remote_players_replicated -and [int]$dedicatedStoppedSummary.remote_players_replicated -ge 1)
+$roundtripOk = ($SkipPersistenceRoundtrip -or ($null -ne $persistenceRoundtripSummary -and $persistenceRoundtripSummary.verified))
 
-if (-not $summaryOk -or $failure -or $rustExitCode -ne 0 -or -not $sigVerOk -or -not $pboPassOk -or -not $pboRejOk -or -not $modsOk -or -not $hooksOk -or -not $rpcsOk -or -not $maxStateOk -or -not $spawnedOk -or -not $remoteOk -or $null -eq $clientLogSummary -or $clientLogSummary.crashLogs.Count -gt 0 -or $clientLogSummary.aabbOverflowCount -gt 0 -or $playersBinBytes -le 0 -or $worldObjectsBinBytes -le 0 -or $remProcs.Count -gt 0 -or $remUdp.Count -gt 0) {
+if (-not $summaryOk -or $failure -or $rustExitCode -ne 0 -or -not $sigVerOk -or -not $pboPassOk -or -not $pboRejOk -or -not $modsOk -or -not $hooksOk -or -not $rpcsOk -or -not $maxStateOk -or -not $spawnedOk -or -not $remoteOk -or -not $roundtripOk -or $null -eq $clientLogSummary -or $clientLogSummary.crashLogs.Count -gt 0 -or $clientLogSummary.pboKickCount -gt 0 -or $clientLogSummary.aabbOverflowCount -gt 0 -or $playersBinBytes -le 0 -or $worldObjectsBinBytes -le 0 -or $remProcs.Count -gt 0 -or $remUdp.Count -gt 0) {
     exit 1
 }

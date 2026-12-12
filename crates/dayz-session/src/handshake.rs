@@ -9,9 +9,10 @@ use dayz_transport::{
     state_one::{StateOneBackend, StateOneError, process_state_one},
     state_two::{StateTwoBackend, StateTwoError, process_state_two},
 };
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 
 pub mod admission_gate;
+pub mod ack;
 pub mod miss_admission;
 pub mod post_ccca_wire;
 mod start;
@@ -25,6 +26,8 @@ pub use control::{ControlUpdate, ControlUpdateError};
 
 #[cfg(windows)]
 pub mod server_input_windows;
+#[cfg(any(windows, test))]
+mod steam_listing;
 #[cfg(windows)]
 pub mod steam_auth_windows;
 #[cfg(windows)]
@@ -214,22 +217,22 @@ impl<K> HandshakeOwner<K> {
         })
     }
 
-    /// Source is explicitly supplied IPv4 data; this API proves no fresh receipt.
+    /// Source is an explicitly supplied endpoint; this API proves no fresh receipt.
     /// The peer-byte adapter initializes owned padding instead of carrying native
     /// stack bytes or using a previous source after WouldBlock.
     pub fn admit(
         &mut self,
-        source: SocketAddrV4,
+        source: SocketAddr,
         pending: PendingSelector,
         record: HandshakeRecord<K>,
     ) -> Result<SessionId, HandshakeAdmissionError<K>> {
-        if let Some(existing) = self.sessions.session_for_peer(SocketAddr::V4(source)) {
+        if let Some(existing) = self.sessions.session_for_peer(source) {
             return Err(HandshakeAdmissionError {
                 kind: HandshakeAdmissionKind::DuplicateSocket { existing },
                 record,
             });
         }
-        let peer = HandshakePeer::from_ipv4(source);
+        let peer = HandshakePeer::from(source);
         if let Some(existing) = self
             .bindings
             .pending
@@ -277,7 +280,7 @@ impl<K> HandshakeOwner<K> {
             pending_player: None,
             control_word: 0,
         };
-        let id = match self.sessions.admit(SocketAddr::V4(source), entry) {
+        let id = match self.sessions.admit(source, entry) {
             Ok(id) => id,
             Err(AdmitError::DuplicatePeer { existing, value }) => {
                 return Err(HandshakeAdmissionError {
@@ -317,8 +320,8 @@ impl<K> HandshakeOwner<K> {
         self.bindings.established.len()
     }
 
-    pub fn pending_for_source(&self, source: SocketAddrV4) -> Option<(PendingSelector, SessionId)> {
-        let peer = HandshakePeer::from_ipv4(source);
+    pub fn pending_for_source(&self, source: SocketAddr) -> Option<(PendingSelector, SessionId)> {
+        let peer = HandshakePeer::from(source);
         let row = self
             .bindings
             .pending
@@ -331,9 +334,9 @@ impl<K> HandshakeOwner<K> {
 
     pub fn established_for_source(
         &self,
-        source: SocketAddrV4,
+        source: SocketAddr,
     ) -> Option<(EstablishedAssociation, SessionId)> {
-        let peer = HandshakePeer::from_ipv4(source);
+        let peer = HandshakePeer::from(source);
         let row = self
             .bindings
             .established
@@ -400,8 +403,8 @@ mod tests {
     use super::*;
     use dayz_transport::handshake_record::RecordMetadata;
 
-    fn source(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new([127, 0, 0, 1].into(), port)
+    fn source(port: u16) -> SocketAddr {
+        SocketAddr::new([127, 0, 0, 1].into(), port)
     }
     fn record(value: u32) -> HandshakeRecord<u32> {
         HandshakeRecord {
@@ -413,6 +416,43 @@ mod tests {
                 auxiliary: [0; 8],
             },
             reset_words: [17, 23],
+        }
+    }
+
+    #[test]
+    fn ipv6_scope_and_high_address_bits_survive_binding_and_cleanup() {
+        use crate::service_owners::ServiceKey;
+        let peers: [SocketAddr; 4] = [
+            "[fe80::1%3]:2302",
+            "[fe80::1%4]:2302",
+            "[fe80:1::1%3]:2302",
+            "0.0.0.1:2302",
+        ]
+        .map(|s| s.parse().unwrap());
+        let mut owner = HandshakeOwner::new(4, 4).unwrap();
+        for (i, peer) in peers.into_iter().enumerate() {
+            let selector = PendingSelector(i as u16);
+            let id = owner.admit(peer, selector, record(i as u32)).unwrap();
+            owner
+                .bindings
+                .associate(
+                    Selection {
+                        id,
+                        pending: selector,
+                        peer: HandshakePeer::from(peer),
+                    },
+                    EstablishedAssociation(i as u16),
+                )
+                .unwrap();
+            for previous in &peers[..i] {
+                assert_ne!(ServiceKey::from(peer), ServiceKey::from(*previous));
+            }
+        }
+        for (i, peer) in peers.into_iter().enumerate() {
+            let (association, id) = owner.established_for_source(peer).unwrap();
+            assert_eq!(association, EstablishedAssociation(i as u16));
+            owner.remove(id).unwrap();
+            assert!(owner.established_for_source(peer).is_none());
         }
     }
 
@@ -496,7 +536,7 @@ mod tests {
             .admit(source(2), PendingSelector(4), record(52))
             .unwrap();
         let selection = Selection {
-            peer: HandshakePeer::from_ipv4(source(1)),
+            peer: HandshakePeer::from(source(1)),
             pending: PendingSelector(3),
             id,
         };
@@ -520,7 +560,7 @@ mod tests {
             Err(BindingError::DuplicatePeer)
         );
         let other = Selection {
-            peer: HandshakePeer::from_ipv4(source(2)),
+            peer: HandshakePeer::from(source(2)),
             pending: PendingSelector(4),
             id: second,
         };
@@ -542,11 +582,11 @@ mod tests {
 
     #[test]
     fn peer_adapter_preserves_only_proved_identity_and_maps_never_grow() {
-        let peer = HandshakePeer::from_ipv4(source(0x1234));
-        assert_eq!(peer.0, [127, 0, 0, 1, 0x34, 0x12, 0, 0]);
-        let mut alias = peer;
-        alias.0[6..].copy_from_slice(&[5, 6]);
-        assert!(peer.same_identity(alias));
+        let peer = HandshakePeer::from(source(0x1234));
+        assert_eq!(peer.auxiliary(), [127, 0, 0, 1, 0x34, 0x12, 0, 0]);
+        let mut alias = peer.auxiliary();
+        alias[6..].copy_from_slice(&[5, 6]);
+        assert!(peer.same_identity(HandshakePeer::V4(alias)));
         let mut owner = HandshakeOwner::new(1, 1).unwrap();
         let pending_cap = owner.bindings.pending.capacity();
         let established_cap = owner.bindings.established.capacity();
@@ -555,7 +595,7 @@ mod tests {
                 .admit(source(1), PendingSelector(7), record(value))
                 .unwrap();
             let selection = Selection {
-                peer: HandshakePeer::from_ipv4(source(1)),
+                peer: HandshakePeer::from(source(1)),
                 pending: PendingSelector(7),
                 id,
             };
@@ -585,7 +625,7 @@ mod tests {
         owner.bindings.pending[0].selector = PendingSelector(999);
         assert_eq!(owner.pending_for_source(source(1)), None);
         let selection = Selection {
-            peer: HandshakePeer::from_ipv4(source(1)),
+            peer: HandshakePeer::from(source(1)),
             pending: PendingSelector(3),
             id: first,
         };

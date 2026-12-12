@@ -48,7 +48,7 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -56,7 +56,7 @@ use std::{
 
 #[test]
 fn diagnostic_transport_expiry_retires_only_the_committed_generation() {
-    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+    let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1234);
     let mut sessions = dayz_session::SessionRegistry::new(1).unwrap();
     let mut policy = LocalTransportAdmission::default();
     let start = Instant::now();
@@ -121,7 +121,7 @@ fn diagnostic_transport_expiry_retires_only_the_committed_generation() {
 #[test]
 fn blocked_queue_retries_do_not_exhaust_diagnostic_events() {
     let journal = Rc::new(RefCell::new(Vec::new()));
-    let source = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, GAME_PORT));
+    let source = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), GAME_PORT);
     for _ in 0..EVENT_LIMIT {
         record(
             &journal,
@@ -152,7 +152,7 @@ fn blocked_queue_retries_do_not_exhaust_diagnostic_events() {
 
 #[test]
 fn diagnostic_manager_failure_separates_service_from_last_envelope_phase() {
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 29402);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 29402);
     let unavailable: ManagerError<(), (), &'static str> = ManagerError {
         phase: ManagerPhase::EnvelopeChecked,
         cause: ManagerCause::Service {
@@ -168,7 +168,7 @@ fn diagnostic_manager_failure_separates_service_from_last_envelope_phase() {
         event.classification,
         Some("admission_and_game_services_unavailable")
     );
-    assert_eq!(event.source, Some(source.into()));
+    assert_eq!(event.source, Some(source));
     assert!(event.sha256.is_none());
     let journal = Rc::new(RefCell::new(Vec::new()));
     record(&journal, event);
@@ -189,7 +189,7 @@ fn diagnostic_manager_failure_separates_service_from_last_envelope_phase() {
 
 #[test]
 fn diagnostic_manager_failure_separates_fresh_peer_admission_from_service() {
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 29402);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 29402);
     let admission: ManagerError<(), (), &'static str> = ManagerError {
         phase: ManagerPhase::InputAttempt,
         cause: ManagerCause::Input(InputError::Pending(PendingDispatchError::Miss(
@@ -201,7 +201,7 @@ fn diagnostic_manager_failure_separates_fresh_peer_admission_from_service() {
     let event = manager_failure_event(&admission);
     assert_eq!(event.stage, "fresh_peer_admission_failed");
     assert_eq!(event.classification, Some("admission_unavailable"));
-    assert_eq!(event.source, Some(source.into()));
+    assert_eq!(event.source, Some(source));
     assert_eq!(event.length, 0);
     assert!(event.sha256.is_none());
 
@@ -234,7 +234,7 @@ fn diagnostic_manager_failure_redacts_arbitrary_service_error_contents() {
                 error: "private-error-content",
             },
             handler: None,
-            source: SocketAddrV4::new([127, 0, 0, 1].into(), 1),
+            source: SocketAddr::new([127, 0, 0, 1].into(), 1),
         };
         let event = manager_failure_event(&error);
         assert_eq!(event.classification, Some(expected));
@@ -320,7 +320,7 @@ fn diagnostic_report_cli_keeps_legacy_and_accepts_one_report_only() {
 }
 
 struct FakeSink {
-    calls: Vec<(SocketAddrV4, Vec<u8>)>,
+    calls: Vec<(SocketAddr, Vec<u8>)>,
     result: Result<RawSendOutcome, &'static str>,
 }
 
@@ -328,7 +328,7 @@ impl ReplySink for FakeSink {
     type Error = &'static str;
     fn submit(
         &mut self,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.calls.push((destination, bytes.to_vec()));
@@ -339,7 +339,7 @@ impl ReplySink for FakeSink {
 #[test]
 fn n195_reply_forwards_exact_bytes_and_preserves_outcomes_and_journal_limit() {
     let journal = Rc::new(RefCell::new(Vec::new()));
-    let destination = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
+    let destination = SocketAddr::new([127, 0, 0, 1].into(), 1234);
     let bytes = [0, 7, 0xff, 3];
     let mut sink = FakeSink {
         calls: Vec::new(),
@@ -391,8 +391,8 @@ fn n195_reply_forwards_exact_bytes_and_preserves_outcomes_and_journal_limit() {
 #[test]
 fn local_transport_rejects_other_initial_packets_and_sources() {
     let mut policy = LocalTransportAdmission::default();
-    let local = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
-    let remote = SocketAddrV4::new([192, 0, 2, 1].into(), 1234);
+    let local = SocketAddr::new([127, 0, 0, 1].into(), 1234);
+    let remote = SocketAddr::new([192, 0, 2, 1].into(), 1234);
     for (peer, packet) in [(local, [1, 2]), (remote, [0, 0])] {
         assert!(matches!(
             policy.reserve(peer, &packet),
@@ -410,7 +410,7 @@ fn public_enumeration_replies_to_the_requesting_game_peer() {
         processed_hash::{processed_output_hash, validate_processed_output},
     };
 
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 29404);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 29404);
     let provider = RsaBindingProvider::new(1).unwrap();
     let (mut left, mut right) = (None, None);
     assert_eq!(provider.provision(&mut left, &mut right), 0);
@@ -515,7 +515,7 @@ fn local_transport_reaches_pending_player_and_keeps_steam_required() {
 }
 
 struct LocalTransportFixture {
-    source: SocketAddrV4,
+    source: SocketAddr,
     manager: WindowsInputManager<OwnedControlEvent>,
     policy: LocalTransportAdmission,
     services: DiagnosticServices,
@@ -524,7 +524,7 @@ struct LocalTransportFixture {
 }
 
 struct RetirementIo {
-    source: SocketAddrV4,
+    source: SocketAddr,
     reads: usize,
     sink: FakeSink,
 }
@@ -533,7 +533,7 @@ impl ReplySink for RetirementIo {
     type Error = &'static str;
     fn submit(
         &mut self,
-        peer: SocketAddrV4,
+        peer: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
         self.sink.submit(peer, bytes)
@@ -667,8 +667,8 @@ fn check_local_transport_exchange(
         state_one_windows::WindowsStateOneBackend,
     };
 
-    let source = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
-    let destination = SocketAddrV4::new(*source.ip(), 29402);
+    let source = SocketAddr::new([127, 0, 0, 1].into(), 1234);
+    let destination = SocketAddr::new(source.ip(), 29402);
     let mut peers = PeerKeyProvider::new(TRANSPORT_PEERS, HashMode::Ephemeral).unwrap();
     let mut crypto = WindowsHandshakeCrypto::new(rsa, rsa_provider, &mut peers);
     let public = RsaBindingProvider::new(1).unwrap();
@@ -1136,6 +1136,10 @@ fn invalid_modes_and_bounds_reject_before_startup() {
 #[test]
 fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
     let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+    let Mode::Run(v6) = parse(&os(&["run", "-config=serverDZ.cfg", "--bind-ip=::1"])).unwrap() else {
+        panic!("expected Run mode");
+    };
+    assert_eq!(v6.bind_ip, std::net::Ipv6Addr::LOCALHOST);
     let Mode::Run(parsed) = parse(&os(&[
         "run",
         "-config=serverDZ.cfg",
@@ -1170,8 +1174,10 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
             rcon_port: None,
             rcon_password: None,
             profiles: Some(PathBuf::from("profiles")),
-            bind_ip: Ipv4Addr::LOCALHOST,
+            bind_ip: Ipv4Addr::LOCALHOST.into(),
             steam_auth: true,
+            steam_public: false,
+            battleye_adapter: None,
             verify_signatures: Some(2),
             max_players: Some(40),
             synthetic_peers: 0,
@@ -1226,6 +1232,26 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
     );
     assert!(parse(&os(&["export-json", "", "out.json"])).is_err());
     assert!(parse(&os(&["import-json", "in.json", ""])).is_err());
+    assert_eq!(
+        parse(&os(&["import-vanilla", "vanilla_storage", "rust_storage"])).unwrap(),
+        Mode::ImportVanilla(
+            PathBuf::from("vanilla_storage"),
+            PathBuf::from("rust_storage")
+        )
+    );
+    assert_eq!(
+        parse(&os(&["export-vanilla", "rust_storage", "vanilla_storage"])).unwrap(),
+        Mode::ExportVanilla(
+            PathBuf::from("rust_storage"),
+            PathBuf::from("vanilla_storage")
+        )
+    );
+    assert!(parse(&os(&["import-vanilla", "", "rust_storage"])).is_err());
+    assert!(parse(&os(&["import-vanilla", "vanilla_storage", ""])).is_err());
+    assert!(parse(&os(&["export-vanilla", "", "vanilla_storage"])).is_err());
+    assert!(parse(&os(&["export-vanilla", "rust_storage", ""])).is_err());
+    assert!(parse(&os(&["import-vanilla", "only_one_arg"])).is_err());
+    assert!(parse(&os(&["export-vanilla", "only_one_arg"])).is_err());
 
     for invalid in [
         vec!["run"],
@@ -1250,12 +1276,12 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
 
 #[test]
 fn lease_refresh_extends_only_matching_committed_session() {
-    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+    let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1234);
     let mut sessions = dayz_session::SessionRegistry::new(2).unwrap();
     let mut policy = LocalTransportAdmission::default();
     let s1 = sessions.admit(peer.into(), ()).unwrap();
     let s2 = sessions
-        .admit(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1235).into(), ())
+        .admit(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1235).into(), ())
         .unwrap();
     let MissDecision::Reserved(reservation) = policy.reserve(peer, &[0, 0]).unwrap() else {
         panic!("slot available");
@@ -1305,7 +1331,7 @@ fn matched_channel_header_only_consume_logs_decoded_header_fields() {
 
     let journal = Rc::new(RefCell::new(Vec::new()));
     let mut services = DiagnosticServices::new(journal.clone()).unwrap();
-    let mut peer = SocketAddrV4::new([127, 0, 0, 1].into(), 29404);
+    let mut peer = SocketAddr::new([127, 0, 0, 1].into(), 29404);
     let mut frame = [0u8; 24];
     frame[..2].copy_from_slice(&24_u16.to_le_bytes());
     frame[2..4].copy_from_slice(&0x0201_u16.to_le_bytes());
@@ -1362,7 +1388,7 @@ fn post_ccca_diagnostic_classifications_are_non_secret_and_exact() {
 
     let journal = Rc::new(RefCell::new(Vec::new()));
     let mut services = DiagnosticServices::new(journal.clone()).unwrap();
-    let mut peer = SocketAddrV4::new([127, 0, 0, 1].into(), 29405);
+    let mut peer = SocketAddr::new([127, 0, 0, 1].into(), 29405);
     let context = ServiceContext {
         input: InputOutcome {
             receive: OwnedReceiveOutcome {
@@ -1503,13 +1529,13 @@ fn stage4_coordinator_drives_catalog_mission_spawn_and_fails_closed() {
         let rsa = right.unwrap();
 
         struct AutoPositiveSink {
-            calls: Vec<(SocketAddrV4, Vec<u8>)>,
+            calls: Vec<(SocketAddr, Vec<u8>)>,
         }
         impl ReplySink for AutoPositiveSink {
             type Error = &'static str;
             fn submit(
                 &mut self,
-                peer: SocketAddrV4,
+                peer: SocketAddr,
                 bytes: &[u8],
             ) -> Result<RawSendOutcome, Self::Error> {
                 self.calls.push((peer, bytes.to_vec()));
@@ -1520,8 +1546,8 @@ fn stage4_coordinator_drives_catalog_mission_spawn_and_fails_closed() {
         let (source, server_addr, manager, policy, services, mut client, client_id, mut peers) =
             (0..32)
                 .find_map(|_| {
-                    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29405);
-                    let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+                    let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29405);
+                    let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
                     let mut server_peers = PeerKeyProvider::new(2, HashMode::Ephemeral).unwrap();
                     let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
                     let mut crypto =
@@ -1729,14 +1755,14 @@ fn stage4_coordinator_drives_catalog_mission_spawn_and_fails_closed() {
                 .expect("paired stage4 fixture");
 
         struct Stage4TestIo {
-            rx: VecDeque<(SocketAddrV4, Vec<u8>)>,
-            tx: Vec<(SocketAddrV4, Vec<u8>)>,
+            rx: VecDeque<(SocketAddr, Vec<u8>)>,
+            tx: Vec<(SocketAddr, Vec<u8>)>,
         }
         impl ReplySink for Stage4TestIo {
             type Error = &'static str;
             fn submit(
                 &mut self,
-                peer: SocketAddrV4,
+                peer: SocketAddr,
                 bytes: &[u8],
             ) -> Result<RawSendOutcome, Self::Error> {
                 self.tx.push((peer, bytes.to_vec()));
@@ -2176,7 +2202,7 @@ class Missions {
     .unwrap();
 
     // Verify dynamic A2S_INFO serialization.
-    let info_wire = build_a2s_info_bytes(&cfg, 29416, 3, Some(9007199254740993)).unwrap();
+    let info_wire = build_a2s_info_bytes(&cfg, 3, Some(9007199254740993), true, super::dedicated::listing_tags(&cfg, (12, 0), false)).unwrap();
     let dayz_query::Reply::Info(decoded_info) = dayz_query::decode_reply(&info_wire).unwrap() else {
         panic!("expected INFO");
     };
@@ -2227,11 +2253,11 @@ class Missions {
     let rsa = right.unwrap();
 
     struct AutoSink {
-        calls: Vec<(SocketAddrV4, Vec<u8>)>,
+        calls: Vec<(SocketAddr, Vec<u8>)>,
     }
     impl ReplySink for AutoSink {
         type Error = &'static str;
-        fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.calls.push((peer, bytes.to_vec()));
             Ok(RawSendOutcome::Positive { bytes: bytes.len() })
         }
@@ -2239,8 +2265,8 @@ class Missions {
 
     let (source, server_addr, manager, policy, services, mut client, client_id, mut peers) = (0..32)
         .find_map(|_| {
-            let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29405);
-            let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+            let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29405);
+            let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
             let mut server_peers = PeerKeyProvider::new(2, HashMode::Ephemeral).unwrap();
             let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
             let mut crypto = WindowsHandshakeCrypto::new(&rsa, &rsa_provider, &mut server_peers);
@@ -2431,12 +2457,12 @@ class Missions {
         .expect("stage5 fixture");
 
     struct TestIo {
-        rx: VecDeque<(SocketAddrV4, Vec<u8>)>,
-        tx: Vec<(SocketAddrV4, Vec<u8>)>,
+        rx: VecDeque<(SocketAddr, Vec<u8>)>,
+        tx: Vec<(SocketAddr, Vec<u8>)>,
     }
     impl ReplySink for TestIo {
         type Error = &'static str;
-        fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.tx.push((peer, bytes.to_vec()));
             Ok(RawSendOutcome::Positive { bytes: bytes.len() })
         }
@@ -2686,7 +2712,7 @@ class Missions {
     );
 }
 
-type TxLog = Rc<RefCell<Vec<(SocketAddrV4, Vec<u8>)>>>;
+type TxLog = Rc<RefCell<Vec<(SocketAddr, Vec<u8>)>>>;
 type MultiRuntime = ServerInputRuntime<
     MultiTestIo,
     OwnedControlEvent,
@@ -2695,13 +2721,13 @@ type MultiRuntime = ServerInputRuntime<
 >;
 
 struct MultiTestIo {
-    rx: std::collections::VecDeque<(SocketAddrV4, Vec<u8>)>,
+    rx: std::collections::VecDeque<(SocketAddr, Vec<u8>)>,
     tx: TxLog,
 }
 
 impl ReplySink for MultiTestIo {
     type Error = &'static str;
-    fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+    fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
         self.tx.borrow_mut().push((peer, bytes.to_vec()));
         Ok(RawSendOutcome::Positive { bytes: bytes.len() })
     }
@@ -2723,7 +2749,7 @@ impl DatagramIo for MultiTestIo {
 }
 
 struct PairedMultiPeer {
-    source: SocketAddrV4,
+    source: SocketAddr,
     client: HandshakeOwner<dayz_transport::peer_keys_windows::OwnedPeerKey>,
     client_sid: dayz_session::SessionId,
     session: dayz_session::SessionId,
@@ -2734,7 +2760,7 @@ struct PairedMultiPeer {
 }
 
 struct PairedMultiPeersHarness {
-    server_addr: SocketAddrV4,
+    server_addr: SocketAddr,
     input: MultiRuntime,
     server_peers: PeerKeyProvider,
     rsa_provider: RsaBindingProvider,
@@ -2749,7 +2775,7 @@ fn spawn_paired_multi_peers(
     coord: &mut super::stage4::Stage4Coordinator,
     journal: &super::journal::Journal,
 ) -> (
-    SocketAddrV4,
+    SocketAddr,
     MultiRuntime,
     PeerKeyProvider,
     TxLog,
@@ -2766,7 +2792,7 @@ fn spawn_paired_multi_peers_with_options(
     journal: &super::journal::Journal,
     tick_before_state10: bool,
 ) -> (
-    SocketAddrV4,
+    SocketAddr,
     MultiRuntime,
     PeerKeyProvider,
     TxLog,
@@ -2807,17 +2833,17 @@ fn spawn_paired_multi_peers_with_options_full(
     let rsa = right.unwrap();
 
     struct AutoSink {
-        calls: Vec<(SocketAddrV4, Vec<u8>)>,
+        calls: Vec<(SocketAddr, Vec<u8>)>,
     }
     impl ReplySink for AutoSink {
         type Error = &'static str;
-        fn submit(&mut self, peer: SocketAddrV4, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
+        fn submit(&mut self, peer: SocketAddr, bytes: &[u8]) -> Result<RawSendOutcome, Self::Error> {
             self.calls.push((peer, bytes.to_vec()));
             Ok(RawSendOutcome::Positive { bytes: bytes.len() })
         }
     }
 
-    let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+    let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
     let mut server_peers = PeerKeyProvider::new(cap, HashMode::Ephemeral).unwrap();
     let mut manager = WindowsInputManager::new(
         HandshakeOwner::new(cap, cap).unwrap(),
@@ -2845,8 +2871,8 @@ fn spawn_paired_multi_peers_with_options_full(
     for idx in 0..count {
         let peer_built = (0..32)
             .find_map(|attempt| {
-                let peer = SocketAddrV4::new(
-                    Ipv4Addr::LOCALHOST,
+                let peer = SocketAddr::new(
+                    Ipv4Addr::LOCALHOST.into(),
                     base_port + (idx as u16) * 32 + attempt,
                 );
                 let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
@@ -4912,6 +4938,35 @@ fn long_soak_120_peers_1000_ticks() {
 
 #[test]
 fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
+    exercise_spawn_gate(false);
+}
+
+#[test]
+fn protected_login_needs_both_approvals_and_honors_steam_revocation() {
+    exercise_spawn_gate(true);
+}
+
+fn exercise_spawn_gate(protected: bool) {
+    use dayz_session::battleye::{Event as ProviderEvent, Protection, Provider};
+
+    // Synthetic provider, scoped to this test. Release a fresh approval only
+    // when the test explicitly queues one after PBO completion.
+    struct TestProvider(Rc<RefCell<Option<ProviderEvent>>>);
+    impl Provider for TestProvider {
+        fn tick(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn add(&mut self, _: u64, _: u64, _: std::net::SocketAddrV4, _: &str) -> bool {
+            true
+        }
+        fn remove(&mut self, _: u64) {}
+        fn receive(&mut self, _: u64, frame: &[u8]) -> bool {
+            frame == [42, 1]
+        }
+        fn poll(&mut self) -> std::io::Result<Option<ProviderEvent>> {
+            Ok(self.0.borrow_mut().take())
+        }
+    }
     use dayz_config::{
         admin_lists::{AccessControlLists, BeServerConfig},
         beta_config::DedicatedServerConfig,
@@ -5014,14 +5069,18 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         Some(expected_gproj)
     );
 
-    // Helper closure to create one paired client at AuthTicketComplete.
+    let event = Rc::new(RefCell::new(None));
+    if protected {
+        coord.battleye = Some(Protection::start(TestProvider(event.clone()), 42).unwrap());
+    }
+    // Create one paired client at AuthTicketComplete.
     let setup_peer = |port: u16, steam_id: u64| {
         let client_rsa_provider = RsaBindingProvider::new(1).unwrap();
         let rsa_provider = RsaBindingProvider::new(1).unwrap();
         let (mut left, mut right) = (None, None);
         assert_eq!(rsa_provider.provision(&mut left, &mut right), 0);
         let rsa = right.unwrap();
-        let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29402);
+        let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 29402);
         let mut server_peers = PeerKeyProvider::new(4, HashMode::Ephemeral).unwrap();
         let mut manager = WindowsInputManager::new(
             HandshakeOwner::new(4, 4).unwrap(),
@@ -5042,13 +5101,13 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         let mut services = DiagnosticServices::new(Rc::new(RefCell::new(Vec::new()))).unwrap();
 
         struct AutoSink {
-            calls: Vec<(SocketAddrV4, Vec<u8>)>,
+            calls: Vec<(SocketAddr, Vec<u8>)>,
         }
         impl ReplySink for AutoSink {
             type Error = &'static str;
             fn submit(
                 &mut self,
-                peer: SocketAddrV4,
+                peer: SocketAddr,
                 bytes: &[u8],
             ) -> Result<RawSendOutcome, Self::Error> {
                 self.calls.push((peer, bytes.to_vec()));
@@ -5058,7 +5117,7 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
 
         let (peer, mut client, cid) = (0..32)
             .find_map(|attempt| {
-                let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + attempt);
+                let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port + attempt);
                 let mut client_peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
                 let mut crypto = WindowsHandshakeCrypto::new(&rsa, &rsa_provider, &mut server_peers);
                 let mut client = HandshakeOwner::new(1, 1).unwrap();
@@ -5376,6 +5435,20 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         coord.handle_game_message(&mut input1, sess1, source1, frame, &journal);
     }
     assert_eq!(coord.pbo_verifications_passed, 1);
+    if protected {
+        assert_eq!(coord.players_spawned, 0);
+        coord.handle_game_message(&mut input1, sess1, source1, &[42, 1], &journal);
+        coord.pump_protection(&mut input1, &journal).unwrap();
+        assert_eq!(coord.players_spawned, 0);
+        let id = input1
+            .active_auth_request_details(sess1)
+            .unwrap()
+            .request_id
+            .get();
+        *event.borrow_mut() = Some(ProviderEvent::Verified(id));
+        coord.pump_protection(&mut input1, &journal).unwrap();
+        assert!(!coord.pending_pbo_spawn.contains_key(&sess1));
+    }
     assert_eq!(coord.players_spawned, 1);
     assert!(coord.pbo_verifiers.get(&sess1).unwrap().is_approved());
 
@@ -5397,6 +5470,26 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
                 "must NEVER send Channel 2 Verdict on Approved"
             );
         }
+    }
+
+    if protected {
+        super::stage4::apply_steam_validation_and_advance(
+            steam1,
+            6,
+            &mut input1,
+            &mut coord,
+            &journal,
+        );
+        assert!(!input1.is_session_admitted(sess1));
+        assert!(!coord.sessions.contains_key(&sess1));
+        assert!(!coord.pbo_verifiers.contains_key(&sess1));
+        assert!(
+            !coord
+                .battleye
+                .as_ref()
+                .unwrap()
+                .verified(sess1, coord.elapsed_ms())
+        );
     }
 
     // Case 2: Client sends Channel 2 hard-fail verdict -> rejected with 0x86, no spawn.
@@ -6012,7 +6105,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
             z_net,
             z_oid,
             z_pos,
-            false,
+            None,
             HitZone::Torso,
             &melee_req,
             Some(peers[0].source),
@@ -6042,7 +6135,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
             z_net,
             z_oid,
             z_pos,
-            true,
+            None,
             HitZone::Head,
             &rifle_req,
             Some(peers[0].source),
@@ -6068,7 +6161,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
                 z_net,
                 z_oid,
                 z_pos,
-                true,
+                None,
                 HitZone::Torso,
                 &rifle_req,
                 Some(peers[0].source),
@@ -6093,7 +6186,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
                 z_net,
                 z_oid,
                 z_pos,
-                false,
+                None,
                 HitZone::Torso,
                 &melee_req,
                 Some(peers[0].source),
@@ -6136,7 +6229,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
                 p0_net,
                 p0_oid,
                 east_of_bldg,
-                true,
+                None,
                 HitZone::Head,
                 &pvp_req,
                 Some(peers[1].source),
@@ -6177,7 +6270,7 @@ fn multiclient_wave11_creatures_combat_los_anticheat_kill_and_respawn() {
             p1_net,
             p1_oid,
             clear_p1,
-            true,
+            None,
             HitZone::Head,
             &pvp_kill_req,
             Some(peers[0].source),
@@ -6487,6 +6580,171 @@ fn multiclient_wave12_modded_cf_vpp_enforce_vm_and_sigver2() {
     coord.on_session_disconnected(peers[0].session);
     coord.on_session_disconnected(peers[1].session);
     assert!(coord.enforce_hooks_executed > hooks_before_dc);
+    coord.shutdown_persistence();
+}
+
+#[test]
+fn multiclient_stage12_pbo_enforce_vm_add_rpc_and_call_queue() {
+    use dayz_bootstrap::synthetic_pbo::{
+        SyntheticPboBuilder, TEST_KEYPAIR_CF, TEST_KEYPAIR_DAYZ,
+    };
+    use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
+    use dayz_enforce::{
+        script_vm::ModParamValue,
+        storage_file::AsyncFilePlayersDb,
+        world_storage::AsyncWorldObjectStore,
+    };
+    use dayz_world::replication_wire::{ReplicationMessage, ScriptRpcMsg};
+
+    let root = diagnostic_report_case();
+    let persistence_dir = root.join("storage_1");
+    let mission_dir = root.join("mpmissions/dayzOffline.chernarusplus");
+    for d in [
+        root.join("dta"),
+        root.join("keys"),
+        root.join("@CF/addons"),
+        root.join("@CF/keys"),
+        persistence_dir.clone(),
+        mission_dir.clone(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("dayz.gproj"), b"GameProject {}").unwrap();
+
+    let bin_pbo = SyntheticPboBuilder::new()
+        .with_prefix("bin")
+        .add_file("config.cpp", b"class CfgPatches { class DZ_Data {}; };")
+        .build();
+    let bin_sig = bin_pbo.sign_bisign(&TEST_KEYPAIR_DAYZ, "dayz", 3);
+    std::fs::write(root.join("dta/bin.pbo"), &bin_pbo.pbo_bytes).unwrap();
+    std::fs::write(
+        root.join("dta/bin.pbo.dayz.bisign"),
+        &bin_sig.bisign_bytes,
+    )
+    .unwrap();
+    std::fs::write(root.join("keys/dayz.bikey"), &bin_sig.bikey_bytes).unwrap();
+
+    let cf_pbo = SyntheticPboBuilder::new()
+        .with_prefix("JM\\CF\\Scripts")
+        .add_file("config.cpp", b"class CfgPatches { class JM_CF_Scripts {}; };")
+        .add_file("3_Game\\cf_tag.h", b"#define CF_STAGE12_TAG \"STAGE12_OK\"\n")
+        .add_file(
+            "5_Mission\\cf_stage12.c",
+            br#"
+#include "JM/CF/Scripts/3_Game/cf_tag.h"
+modded class MissionServer {
+    int m_TimerHits = 0;
+    override void OnInit() {
+        super.OnInit();
+        GetRPCManager().AddRPC("Stage12Mod", "EchoNote", this);
+        GetGame().GetCallQueue().CallLater(this.OnPulse, 100, false);
+        Print(CF_STAGE12_TAG);
+    }
+    void OnPulse() {
+        m_TimerHits++;
+        Print("STAGE12_PULSE_OK");
+    }
+    void EchoNote(CallType type, ParamsReadContext ctx, PlayerIdentity sender, Object target) {
+        Param1<string> msg;
+        if (ctx.Read(msg)) {
+            PrintFormat("STAGE12_RPC:%1", msg.param1);
+        }
+    }
+}
+"#,
+        )
+        .build();
+    let cf_sig = cf_pbo.sign_bisign(&TEST_KEYPAIR_CF, "cf_test", 3);
+    std::fs::write(root.join("@CF/meta.cpp"), "publishedid = 1559212036;\n").unwrap();
+    std::fs::write(root.join("@CF/addons/scripts.pbo"), &cf_pbo.pbo_bytes).unwrap();
+    std::fs::write(
+        root.join("@CF/addons/scripts.pbo.cf_test.bisign"),
+        &cf_sig.bisign_bytes,
+    )
+    .unwrap();
+    std::fs::write(root.join("@CF/keys/cf_test.bikey"), &cf_sig.bikey_bytes).unwrap();
+
+    std::fs::write(
+        mission_dir.join("cfgplayerspawnpoints.xml"),
+        FALLBACK_CHERNARUS_SPAWN_XML,
+    )
+    .unwrap();
+    std::fs::write(
+        mission_dir.join("types.xml"),
+        r#"<types><type name="Apple"><nominal>4</nominal><lifetime>1800</lifetime><restock>0</restock><min>2</min><quantmin>-1</quantmin><quantmax>-1</quantmax><cost>100</cost><flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/></type></types>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("serverDZ.cfg"),
+        "hostname=\"Stage12 PBO VM\"; maxPlayers=8; verifySignatures=2; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+    )
+    .unwrap();
+
+    let cfg = DedicatedServerConfig::load_from_server_root(
+        &root,
+        DedicatedCliArgs {
+            config_path: Some(root.join("serverDZ.cfg")),
+            persistence_dir: Some(persistence_dir.clone()),
+            mods: vec!["@CF".to_owned()],
+            verify_signatures: Some(2),
+            no_file_patching: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let async_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+    let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+    let mut coord = super::stage4::Stage4Coordinator::from_dedicated_config_async_with_world_store(
+        &cfg,
+        Some(&root),
+        async_db,
+        world_store,
+    );
+    assert!(coord.enforce_ctx.print_log.iter().any(|l| l == "STAGE12_OK"));
+    assert_eq!(coord.enforce_vm.pending_call_queue_len(), 1);
+    coord.sig_ver_required = 0;
+
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_addr, mut input, _sp, _tx, peers) =
+        spawn_paired_multi_peers(1, 38600, &mut coord, &journal);
+
+    // Script-registered `Stage12Mod::EchoNote` executes via CF ScriptRPC(10042).
+    let rpc_pkt = ReplicationMessage::ScriptRPC(ScriptRpcMsg {
+        rpc_type: 10_042,
+        rpc_target: 0,
+        rpc_params: super::stage4::encode_cf_script_rpc(
+            "Stage12Mod",
+            "EchoNote",
+            &[ModParamValue::Str("hello-vm".into())],
+        ),
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(
+        &mut input,
+        peers[0].session,
+        peers[0].source,
+        &rpc_pkt,
+        &journal,
+    );
+    assert!(
+        coord
+            .enforce_ctx
+            .print_log
+            .iter()
+            .any(|l| l == "STAGE12_RPC:hello-vm")
+    );
+
+    // `tick_world` advances the Enforce VM CallQueue and fires `OnPulse`.
+    coord.tick_world(&mut input, 150, &journal);
+    assert!(
+        coord
+            .enforce_ctx
+            .print_log
+            .iter()
+            .any(|l| l == "STAGE12_PULSE_OK")
+    );
     coord.shutdown_persistence();
 }
 
@@ -6816,25 +7074,56 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
     let bad_bundle = root.join("exports/bad.json");
     std::fs::write(&bad_bundle, r#"{"schema":"wrong","players":{},"world_objects":{}}"#).unwrap();
     assert!(run_import_json(&bad_bundle, &imported_dir).is_err());
+
+    // Bidirectional Vanilla SQLite/CE migration CLI handlers (`export-vanilla` <-> `import-vanilla`).
+    let vanilla_dir = root.join("vanilla_export");
+    let reimported_vanilla_dir = root.join("reimported_from_vanilla");
+    super::dedicated::run_export_vanilla(&storage_dir, &vanilla_dir).unwrap();
+    assert!(vanilla_dir.join("players.db").is_file());
+    super::dedicated::run_import_vanilla(&vanilla_dir, &reimported_vanilla_dir).unwrap();
+    let mut van_players = FilePlayersDb::open(&reimported_vanilla_dir).unwrap();
+    let van_world = WorldObjectStore::open(&reimported_vanilla_dir).unwrap();
+    let LookupOutcome::AliveExisting { id: van_pid } = van_players
+        .lookup_or_create_by_uid("76561198000009999")
+        .unwrap()
+    else {
+        panic!("expected vanilla-roundtripped existing alive row");
+    };
+    assert_eq!(
+        van_players.load_blob(van_pid).unwrap(),
+        LoadBlobOutcome::Loaded {
+            data: b"wave13-blob-v1".to_vec()
+        }
+    );
+    assert!(van_world.get(90_013).is_some());
 }
 
 #[test]
 fn a2s_rules_and_player_roundtrip_match_dayz_launcher_v2() {
     use super::dedicated::{
-        a2s_challenge_for, build_a2s_player_bytes, build_a2s_rules_bytes,
+        build_a2s_player_bytes, build_a2s_rules_bytes,
     };
     use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
     use std::net::SocketAddr;
 
-    // 1. Challenge generation is deterministic per source IP + salt and never emits 0xFFFFFFFF.
+    // Source ports may change on retry.
+    let challenges = dayz_query::responder::Challenges::default();
+    let challenge = |addr: SocketAddr| {
+        let dayz_query::responder::Request::Challenge(cookie) =
+            challenges.classify(addr.ip(), 1, true, dayz_query::INFO_REQUEST)
+        else {
+            panic!("expected challenge")
+        };
+        cookie
+    };
     let src_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
     let src_a2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
     let src_b: SocketAddr = "10.0.0.5:41001".parse().unwrap();
-    let ch_a = a2s_challenge_for(src_a, 0x1234_5678);
-    assert_eq!(ch_a, a2s_challenge_for(src_a2, 0x1234_5678));
+    let ch_a = challenge(src_a);
+    assert_eq!(ch_a, challenge(src_a2));
     assert_ne!(ch_a, [0xFF, 0xFF, 0xFF, 0xFF]);
     assert_ne!(ch_a, [0, 0, 0, 0]);
-    assert_ne!(ch_a, a2s_challenge_for(src_b, 0x1234_5678));
+    assert_ne!(ch_a, challenge(src_b));
 
     let ch_reply = dayz_query::encode_reply(&dayz_query::Reply::Challenge(ch_a)).unwrap();
     assert_eq!(&ch_reply[..5], &[0xFF, 0xFF, 0xFF, 0xFF, 0x41]);
@@ -8311,7 +8600,7 @@ fn stage4_retransmitted_chunks_deduplicate_bit_020_never_echoes_and_split_udp_de
     impl MissAdmissionPolicy for NoPolicy {
         fn reserve(
             &mut self,
-            _: SocketAddrV4,
+            _: SocketAddr,
             _: &[u8],
         ) -> Result<MissDecision, MissPolicyError> {
             Ok(MissDecision::Disabled)
@@ -9248,6 +9537,13 @@ fn infected_multi_tick_patrol_chase_attack_and_death_transform_sync() {
     })
     .encode_framed()
     .unwrap();
+    let facing = (last_pos[0] - p0_pos.x).atan2(last_pos[2] - p0_pos.z);
+    coord.sessions.get_mut(&peers[0].session).unwrap().spawn_yaw = facing;
+    coord
+        .enforce_mission
+        .player_sim_mut(&peers[0].uid)
+        .unwrap()
+        .yaw = facing;
     let tx_before_kill = tx_log.borrow().len();
     coord.handle_game_message(&mut input, peers[0].session, peers[0].source, &kill_pkt, &journal);
     assert_eq!(coord.kills_recorded, 1);
@@ -9624,6 +9920,13 @@ fn melee_target_udt_unarmed_punch_and_weapon_against_infected_and_player() {
 
     // 1. Unarmed punch against infected
     let zmb_hp0 = coord.creature_ai.agent(zmb_id).unwrap().health;
+    // The two targets are east and north of the attacker.
+    coord
+        .enforce_mission
+        .player_sim_mut(&peers[0].uid)
+        .unwrap()
+        .yaw = std::f32::consts::FRAC_PI_4;
+    coord.sessions.get_mut(&peers[0].session).unwrap().spawn_yaw = std::f32::consts::FRAC_PI_4;
     let tx_before_punch = tx_log.borrow().len();
     send_melee(&mut coord, &mut input, 10, zmb_oid, zmb_pos, 0, 0);
     assert_eq!(coord.combat_hits_validated, 1);
@@ -10050,7 +10353,7 @@ fn action_end_input_vs_interrupt_juncture_contract() {
     let send_udt = |coord: &mut super::stage4::Stage4Coordinator,
                     input: &mut ServerInputRuntime<_, _, _, _>,
                     session: dayz_session::SessionId,
-                    source: SocketAddrV4,
+                    source: SocketAddr,
                     ts: u32,
                     udt: Vec<u8>| {
         let pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
@@ -10727,13 +11030,19 @@ fn stage4_melee_dpnid_equals_target_oid_succeeds_and_untargeted_cone_hits_forwar
     let p0_pos = [zmb2_pos[0] - 1.1, zmb2_pos[1], zmb2_pos[2]];
     if let Some(s0) = coord.sessions.get_mut(&peers[0].session) {
         s0.spawn_pos = p0_pos;
+        s0.spawn_yaw = std::f32::consts::FRAC_PI_2;
     }
     if let Some(sim0) = coord.enforce_mission.player_sim_mut(&peers[0].uid) {
         sim0.position = dayz_enforce::mission_server::Vec3::new(p0_pos[0], p0_pos[1], p0_pos[2]);
+        sim0.yaw = std::f32::consts::FRAC_PI_2;
     }
-    let _ = coord
-        .world_runtime
-        .update_player_state(peers[0].dpnid as u32, p0_pos, 0.0, 0, coord.elapsed_ms());
+    let _ = coord.world_runtime.update_player_state(
+        peers[0].dpnid as u32,
+        p0_pos,
+        std::f32::consts::FRAC_PI_2,
+        0,
+        coord.elapsed_ms(),
+    );
 
     let send_melee = |coord: &mut super::stage4::Stage4Coordinator,
                       input: &mut ServerInputRuntime<_, _, _, _>,
@@ -12227,6 +12536,18 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
     coord.creature_bindings.insert(creature_id, (creature_net_id, creature_oid));
     let hp_before = coord.creature_ai.agent(creature_id).unwrap().health;
 
+    // Missing IDs and non-ammo items must not create counters or weapon state.
+    for invalid_id in [gun_oid, creature_oid, u64::MAX] {
+        let mut bad = ParamsWriter::new();
+        bad.write_int(6);
+        bad.write_int(AT_WPN_ATTACH_MAGAZINE);
+        bad.write_int(8);
+        bad.write_network_id(invalid_id);
+        coord.dispatch_client_udt_entry(&mut input, sess, &bad.into_bytes(), p0.source, &journal);
+        assert!(!coord.weapon_states.contains_key(&gun_net_id));
+        assert!(!coord.magazine_ammo.contains_key(&gun_net_id));
+    }
+
     // 1. Send WeaponAction(AT_WPN_ATTACH_MAGAZINE=1501) -> loads mag & chambers first round.
     let mut pw_attach = ParamsWriter::new();
     pw_attach.write_int(6); // INPUT_UDT_WEAPON_ACTION
@@ -12249,13 +12570,23 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
             .chambered
     );
 
+    assert_eq!(
+        coord
+            .world_runtime
+            .registry()
+            .get(mag_net_id)
+            .unwrap()
+            .parent_net_id,
+        Some(gun_net_id)
+    );
+
     // 2. Send live FireWeapon(29) -> consumes 1 round, cycles chamber from mag, alerts zombie.
     let fw_pkt = ReplicationMessage::FireWeapon(FireWeaponMsg {
         weapon_oid: gun_oid,
-        weapon_type: "M4A1".to_owned(),
+        weapon_type: "Saiga".to_owned(), // client hints cannot change the authoritative profile
         muzzle: 0,
         mode: 0,
-        pos: shooter_pos,
+        pos: [shooter_pos[0] + 900.0, shooter_pos[1], shooter_pos[2]],
         weapon_sound_ext_index: 0,
         shooter_inside_building: false,
         shooter_inside_vehicle: false,
@@ -12266,6 +12597,11 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
     .expect("encode FireWeapon");
     coord.handle_raw_game_message(&mut input, sess, p0.source, MSG_FIRE_WEAPON, &fw_pkt, &journal);
     assert_eq!(coord.magazine_ammo.get(&mag_net_id).copied(), Some(28));
+
+    let shot = coord.recent_firearm_shots[&sess].front().unwrap();
+    assert_eq!(shot.origin, shooter_pos);
+    assert_eq!(shot.remaining_hits, 1);
+    assert_eq!(shot.spec, coord.weapon_states[&gun_net_id].spec());
 
     // 3. Send ShotEventBatch(111) targeting the infected -> validates ballistics & applies damage.
     let batch_pkt = ReplicationMessage::ShotEventBatch(ShotEventBatchMsg {
@@ -12321,6 +12657,56 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
         Some(28),
         "jammed weapon must not consume magazine ammo on FireWeapon"
     );
+
+    // Detach supplies only a destination. Move the previous item or reject
+    // the action without splitting the registry from the weapon state.
+    for (distance, attached) in [(100.0, true), (1.0, false)] {
+        let mut detach = ParamsWriter::new();
+        detach.write_int(6);
+        detach.write_int(dayz_enforce::AT_WPN_DETACH_MAGAZINE);
+        detach.write_int(10);
+        detach.write_int(1);
+        detach.write_network_id(mag_oid);
+        detach
+            .write_vec3([shooter_pos[0] + distance, shooter_pos[1], shooter_pos[2]])
+            .unwrap();
+        for component in [0.0, 0.0, 0.0, 1.0] {
+            detach.write_float(component).unwrap();
+        }
+        coord.dispatch_client_udt_entry(
+            &mut input,
+            sess,
+            &detach.into_bytes(),
+            p0.source,
+            &journal,
+        );
+        assert_eq!(
+            coord.weapon_states[&gun_net_id].attached_mag_oid,
+            attached.then_some(mag_oid)
+        );
+        assert_eq!(
+            coord
+                .world_runtime
+                .registry()
+                .get(mag_net_id)
+                .unwrap()
+                .parent_net_id,
+            attached.then_some(gun_net_id)
+        );
+        assert_eq!(coord.magazine_ammo[&mag_net_id], 28);
+    }
+}
+
+fn funded_fence(oid: u64, pos: [f32; 3]) -> dayz_enforce::BaseStructureState {
+    let mut st = dayz_enforce::BaseStructureState::new(oid, "Fence", pos, 0.);
+    st.deposit("woodenlog", 2);
+    st.deposit("woodenplank", 8);
+    st.deposit("nail", 16);
+    st.deposit("metalwire", 1);
+    st.construct("base", "shovel", false).unwrap();
+    st.construct("wall_base_down", "hammer", false).unwrap();
+    st.construct("wall_base_up", "hammer", false).unwrap();
+    st
 }
 
 #[test]
@@ -12440,10 +12826,11 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
 
     // 2. Fireplace ignite -> burn -> cook meat on stick -> extinguish.
     let (fp_nid, fp_oid) = spawn_item(&mut coord, "Fireplace");
+    let (_, matches_oid) = spawn_item(&mut coord, "Matchbox");
     let mut pw_ign = ParamsWriter::new();
     pw_ign.write_int(1);
-    pw_ign.write_int(132); // ActionIgniteFireplaceByAir
-    pw_ign.write_network_id(0);
+    pw_ign.write_int(133); // ActionLightItemOnFire
+    pw_ign.write_network_id(matches_oid);
     pw_ign.write_network_id(fp_oid);
     pw_ign.write_network_id(0);
     pw_ign.write_int(0);
@@ -12467,21 +12854,55 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
     advance_and_tick(&mut coord, &mut input, 3_000);
     assert_eq!(coord.fireplaces.get(&fp_nid).unwrap().cooking_slots.len(), 1);
     for _ in 0..30 {
-        coord.fireplaces.get_mut(&fp_nid).unwrap().tick(1.0, 0.0, 14.0);
+        coord.step_survival(&mut input, coord.elapsed_ms(), 1.0, &journal);
     }
     assert_eq!(
         coord.fireplaces.get(&fp_nid).unwrap().cooking_slots[0].stage,
         FoodStageType::Baked
     );
 
+    let (bottle, water) = spawn_item(&mut coord, "WaterBottle");
+    let mut extinguish = ParamsWriter::new();
+    extinguish.write_int(1);
+    extinguish.write_int(135);
+    extinguish.write_network_id(water);
+    extinguish.write_network_id(fp_oid);
+    extinguish.write_network_id(0);
+    extinguish.write_int(0);
+    extinguish.write_vec3(pos).unwrap();
+    extinguish.write_int(4);
+    coord.dispatch_client_udt_entry(&mut input, sess, &extinguish.into_bytes(), p0.source, &journal);
+    advance_and_tick(&mut coord, &mut input, 3_000);
+    assert!(!coord.fireplaces[&fp_nid].is_burning);
+    assert_eq!(coord.world_runtime.item_quantity(bottle).unwrap().quantity, 900.);
+
     // 3. Base Building: build Fence + gate -> lock with 4-digit ComboLock -> block OpenFence -> dial unlock -> OpenFence succeeds.
     let (fence_nid, fence_oid) = spawn_item(&mut coord, "Fence");
     let (hammer_nid, hammer_oid) = spawn_item(&mut coord, "Hammer");
-    for part in ["wall_gate", "wall_wood_down"] {
+    let (_, shovel) = spawn_item(&mut coord, "Shovel");
+    let (_, pliers) = spawn_item(&mut coord, "Pliers");
+    for (material, quantity) in [("WoodenLog", 1.), ("WoodenLog", 1.), ("WoodenPlank", 13.), ("Nail", 26.), ("MetalWire", 1.)] {
+        let (nid, oid) = spawn_item(&mut coord, material);
+        if quantity > 1. {
+            coord.world_runtime.set_item_quantity(nid, quantity, now_ms).unwrap();
+        }
+        let mut attach = ParamsWriter::new();
+        attach.write_int(1);
+        attach.write_int(40);
+        attach.write_network_id(oid);
+        attach.write_network_id(fence_oid);
+        attach.write_network_id(0);
+        attach.write_int(0);
+        attach.write_vec3(pos).unwrap();
+        attach.write_int(4);
+        coord.dispatch_client_udt_entry(&mut input, sess, &attach.into_bytes(), p0.source, &journal);
+        assert!(coord.world_runtime.registry().get(nid).is_none());
+    }
+    for (part, tool) in [("base", shovel), ("wall_base_down", hammer_oid), ("wall_base_up", hammer_oid), ("wall_gate", pliers), ("wall_wood_down", hammer_oid)] {
         let mut pw_bld = ParamsWriter::new();
         pw_bld.write_int(1);
         pw_bld.write_int(154); // ActionBuildPart
-        pw_bld.write_network_id(hammer_oid);
+        pw_bld.write_network_id(tool);
         pw_bld.write_network_id(fence_oid);
         pw_bld.write_network_id(0);
         pw_bld.write_int(0);
@@ -12491,6 +12912,7 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_bld.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
     }
+    assert_eq!(coord.base_structures[&fence_nid].attached_materials["nail"], 0);
     assert!(coord.item_health.get(&hammer_nid).copied().unwrap_or(100.0) < 100.0);
     coord
         .base_structures
@@ -12529,6 +12951,31 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
 
     coord.dispatch_client_udt_entry(&mut input, sess, &open_bytes, p0.source, &journal);
     assert!(coord.base_structures.get(&fence_nid).unwrap().is_opened);
+
+    // Leave the returned lock on the ground and reload both sides of the transfer.
+    coord.shutdown_persistence();
+    let restored = super::stage4::Stage4Coordinator::from_dedicated_config_live(
+        &cfg,
+        Some(&root),
+        AsyncFilePlayersDb::open(&persistence_dir).unwrap(),
+        AsyncWorldObjectStore::open(&persistence_dir).unwrap(),
+        false,
+    );
+    let gate = restored
+        .base_structures
+        .values()
+        .find(|st| st.classname == "Fence" && st.position == pos)
+        .unwrap();
+    assert!(gate.combo_lock.is_none());
+    let mut locks = restored
+        .world_runtime
+        .registry()
+        .iter_active()
+        .filter(|obj| obj.shape == "CombinationLock4");
+    let loose = locks.next().expect("the returned lock must survive restart");
+    assert_eq!(loose.position, gate.position);
+    assert!(loose.parent_net_id.is_none());
+    assert!(locks.next().is_none(), "duplicate lock after restart");
 }
 
 #[test]
@@ -12681,10 +13128,11 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
 
         // 4. Create Fireplace, Fence, and loaded M4A1 + flush to players.bin & world_objects.bin.
         let (_fp_nid, fp_oid) = spawn_item(&mut coord, "Fireplace", fp_pos);
+        let (_, matches_oid) = spawn_item(&mut coord, "Matchbox", fp_pos);
         let mut pw_ign = ParamsWriter::new();
         pw_ign.write_int(1);
-        pw_ign.write_int(132);
-        pw_ign.write_network_id(0);
+        pw_ign.write_int(133);
+        pw_ign.write_network_id(matches_oid);
         pw_ign.write_network_id(fp_oid);
         pw_ign.write_network_id(0);
         pw_ign.write_int(0);
@@ -12693,11 +13141,13 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_ign.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
 
-        let (_fn_nid, fn_oid) = spawn_item(&mut coord, "Fence", fence_pos);
+        let (fn_nid, fn_oid) = spawn_item(&mut coord, "Fence", fence_pos);
+        let (_, pliers) = spawn_item(&mut coord, "Pliers", pos);
+        coord.base_structures.insert(fn_nid, funded_fence(fn_oid, fence_pos));
         let mut pw_bld = ParamsWriter::new();
         pw_bld.write_int(1);
         pw_bld.write_int(154);
-        pw_bld.write_network_id(0);
+        pw_bld.write_network_id(pliers);
         pw_bld.write_network_id(fn_oid);
         pw_bld.write_network_id(0);
         pw_bld.write_int(0);
@@ -12707,7 +13157,8 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_bld.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
 
-        let (_gun_nid, gun_oid) = spawn_item(&mut coord, "M4A1", gun_pos);
+        let (gun_nid, gun_oid) = spawn_item(&mut coord, "M4A1", gun_pos);
+        coord.world_runtime.set_item_wetness(gun_nid, 0.5);
         let (_mag_nid, mag_oid) = spawn_item(&mut coord, "Mag_STANAG_30Rnd", gun_pos);
         coord.session_hands_item.insert(sess, gun_oid);
         let mut pw_wa = ParamsWriter::new();
@@ -12748,7 +13199,19 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord2.weapon_states.values().any(|w| w.chambered),
         "reloaded world_objects.bin must restore chambered WeaponRuntimeState"
     );
-    let _ = coord2.world_runtime.registry();
+    let (&weapon_nid, weapon) = coord2
+        .weapon_states
+        .iter()
+        .find(|(_, w)| w.chambered)
+        .unwrap();
+    let magazine = coord2
+        .world_runtime
+        .registry()
+        .get_by_object_id(weapon.attached_mag_oid.expect("restored attachment"))
+        .unwrap();
+    assert_eq!(coord2.world_runtime.item_wetness(weapon_nid), 0.5);
+    assert_eq!(magazine.parent_net_id, Some(weapon_nid));
+    assert_eq!(coord2.magazine_ammo[&magazine.net_id], 29);
 }
 
 #[test]
@@ -13306,6 +13769,13 @@ fn p0_wave_b_combat_anticheat_armor_and_phase_c_sigver() {
     .unwrap();
     coord.handle_game_message(&mut input, sess0, src0, &fire_pkt, &journal);
     assert!(coord.recent_firearm_shots.get(&sess0).is_some_and(|q| !q.is_empty()));
+    // A different source cannot spend the pending shot from the held item.
+    coord.handle_game_message(&mut input, sess0, src0, &spoof_batch, &journal);
+    assert_eq!(
+        coord.creature_ai.agent(zed_cid).unwrap().health,
+        zed_hp_before
+    );
+    assert_eq!(coord.recent_firearm_shots[&sess0].len(), 1);
     let valid_batch = ReplicationMessage::ShotEventBatch(ShotEventBatchMsg {
         response: false,
         events: vec![Some(ShotEventMsg {
@@ -13364,13 +13834,17 @@ fn p0_wave_b_combat_anticheat_armor_and_phase_c_sigver() {
             now_ms,
         )
         .unwrap();
-    coord.item_health.insert(vest_nid, 1.0);
-    coord.item_health.insert(helm_nid, 1.0);
+    coord.item_health.insert(vest_nid, 100.0);
+    coord.item_health.insert(helm_nid, 100.0);
     coord.recompute_session_armor(sess0);
     let sess0_armor = coord.sessions.get(&sess0).unwrap().armor;
     assert!(sess0_armor.torso_mitigation > 0.5 && sess0_armor.head_mitigation > 0.5);
     let (h_mit, _) = sess0_armor.effective_mitigation(HitZone::Torso);
     assert!(h_mit > 0.5);
+    coord.item_health.insert(vest_nid, 50.0);
+    let damaged = coord.compute_armor_profile_for_player(p0_nid);
+    assert_eq!(damaged.torso_mitigation, sess0_armor.torso_mitigation * 0.5);
+    assert_eq!(damaged.head_mitigation, sess0_armor.head_mitigation);
 
     // 5. Inventory UDT anti-cheat: far ground item (>4.5m), theft from living player, & cycle rejected; near ground pickup allowed.
     let far_item_nid = coord
@@ -14082,7 +14556,14 @@ Mission CreateCustomMission(string path) {
     assert!(!stopped.mission.mission_lifecycle_running);
 
     // 2. A2S INFO and RULES dynamically report active map "enoch".
-    let info_bytes = super::dedicated::build_a2s_info_bytes(&cfg, 27016, 0, None).unwrap();
+    let info_bytes = super::dedicated::build_a2s_info_bytes(
+        &cfg,
+        0,
+        None,
+        false,
+        super::dedicated::listing_tags(&cfg, (12, 0), false),
+    )
+    .unwrap();
     let dayz_query::Reply::Info(info) = dayz_query::decode_reply(&info_bytes).unwrap() else {
         panic!("expected A2S_INFO reply");
     };
@@ -14498,6 +14979,9 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
         (nid, oid)
     };
     let (fence_nid, fence_oid) = spawn_at(&mut coord, "Fence", p0_pos);
+    let mut st = funded_fence(fence_oid, p0_pos);
+    st.construct("wall_gate", "pliers", false).unwrap();
+    coord.base_structures.insert(fence_nid, st);
     let (lock_nid, lock_oid) = spawn_at(&mut coord, "CombinationLock4", p0_pos);
     let mut pw_lock = ParamsWriter::new();
     pw_lock.write_int(1);
@@ -14514,7 +14998,37 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
     assert!(coord.world_runtime.registry().get(lock_nid).is_none());
 
     // 5. Armed Grenade (#17): damages exposed player at blast center; blocked by wall behind collider.
-    let (_nade_nid, nade_oid) = spawn_at(&mut coord, "M67Grenade", [p0_pos[0] + 2.0, p0_pos[1], p0_pos[2]]);
+    let (_, distant_oid) = spawn_at(
+        &mut coord,
+        "M67Grenade",
+        [p0_pos[0] + 80.0, p0_pos[1], p0_pos[2]],
+    );
+    let (removed_nid, removed_oid) = spawn_at(&mut coord, "M67Grenade", p0_pos);
+    for oid in [fence_oid, distant_oid, removed_oid] {
+        let mut request = ParamsWriter::new();
+        request.write_int(1);
+        request.write_int(286);
+        request.write_network_id(oid);
+        request.write_network_id(0);
+        request.write_network_id(0);
+        request.write_int(-1);
+        request.write_vec3(p0_pos).unwrap();
+        request.write_int(3);
+        coord.dispatch_client_udt_entry(&mut input, sess0, &request.into_bytes(), src0, &journal);
+        assert_eq!(
+            coord.armed_explosives.contains_key(&oid),
+            oid == removed_oid
+        );
+    }
+    coord
+        .world_runtime
+        .despawn_world_object(removed_nid)
+        .unwrap();
+    let (_nade_nid, nade_oid) = spawn_at(
+        &mut coord,
+        "M67Grenade",
+        [p0_pos[0] + 2.0, p0_pos[1], p0_pos[2]],
+    );
     let mut pw_unpin = ParamsWriter::new();
     pw_unpin.write_int(1);
     pw_unpin.write_int(286); // ActionUnpin
@@ -14533,8 +15047,33 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
             max: [p0_pos[0] + 1.2, p0_pos[1] + 5.0, p0_pos[2] + 2.0],
         },
     ]);
+    // A wounded creature can die from a hit that would spare a fresh spawn.
+    let pos = [p0_pos[0] + 9.0, p0_pos[1], p0_pos[2]];
+    let cid = coord.creature_ai.spawn_agent(
+        dayz_world::CreatureKind::Infected, "ZmbM_HermitSkinny_Base", pos, 0.0, None,
+    ).unwrap();
+    let nid = coord.world_runtime.spawn_world_object(
+        NetworkObjectSpec {
+            kind: EntityKind::DayZCreature,
+            shape: "ZmbM_HermitSkinny_Base".to_owned(),
+            position: pos,
+            ..Default::default()
+        },
+        now_ms,
+    ).unwrap();
+    let oid = coord.world_runtime.registry().get(nid).unwrap().object_id;
+    coord.creature_ai.bind_net_id(cid, nid);
+    coord.creature_bindings.insert(cid, (nid, oid));
+    coord.creature_by_net_id.insert(nid, cid);
+    coord.creature_by_object_id.insert(oid, cid);
+    let health = coord.creature_ai.agent(cid).unwrap().health;
+    coord.creature_ai.apply_damage(cid, health - 1.0);
+    assert!(coord.creature_ai.agent(cid).unwrap().alive);
     let hp_before_shielded = coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health;
     coord.tick_armed_explosives(&mut input, now_ms + 5_000, &journal);
+    assert!(!coord.creature_ai.agent(cid).unwrap().alive);
+    assert!(coord.world_runtime.registry().get(nid).unwrap().is_destroyed);
+    assert!(coord.armed_explosives.is_empty());
     assert!(
         (coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health - hp_before_shielded).abs() < 0.01,
         "wall collider must shield blast"
@@ -14983,7 +15522,7 @@ fn p4_container_persistence_wildlife_drops_diseases_cli_mod_and_prometheus() {
                 deer_nid,
                 deer_oid,
                 deer_pos,
-                true,
+                None,
                 HitZone::Head,
                 &deer_kill_req,
                 Some(peers[0].source),
@@ -15051,8 +15590,13 @@ fn p4_container_persistence_wildlife_drops_diseases_cli_mod_and_prometheus() {
     assert_eq!(parsed_run.server_mods, vec!["@Admin"]);
 
     let info_pkt =
-        super::dedicated::build_a2s_info_bytes_with_clock(&cfg, 27016, 0, None, (18, 45)).unwrap();
+        super::dedicated::build_a2s_info_bytes(&cfg, 0, None, false, super::dedicated::listing_tags(&cfg, (18, 45), true)).unwrap();
     let info_str = String::from_utf8_lossy(&info_pkt);
+    assert!(info_str.contains("battleye,"));
+    let dayz_query::Reply::Info(info) = dayz_query::decode_reply(&info_pkt).unwrap() else {
+        panic!("expected INFO");
+    };
+    assert!(!info.secure);
     assert!(info_str.contains("18:45"));
     assert!(info_str.contains("shard"));
     let rules_pkt = super::dedicated::build_a2s_rules_bytes_with_meta(
@@ -16383,6 +16927,22 @@ fn melee_target_zero_hit_pos_hits_infected_staggers_and_emits_zombie_sync() {
     coord.force_replication_refresh = true;
     coord.tick_world(&mut input, 50, &journal);
 
+    coord.sessions.get_mut(&sess0).unwrap().spawn_yaw = std::f32::consts::PI;
+    let before = coord.creature_ai.agent(zmb_id).unwrap().health;
+    for invalid_target in [zmb_oid, u64::MAX] {
+        coord.handle_melee_target_udt(
+            &mut input,
+            sess0,
+            invalid_target,
+            Some(zmb_pos),
+            0,
+            0,
+            peers[0].source,
+            &journal,
+        );
+    }
+    assert_eq!(coord.creature_ai.agent(zmb_id).unwrap().health, before);
+    coord.sessions.get_mut(&sess0).unwrap().spawn_yaw = 0.0;
     let tx_start = tx_log.borrow().len();
     coord.handle_melee_target_udt(
         &mut input,
@@ -17000,6 +17560,7 @@ fn stage4_infected_hit_and_death_commands_match_retail_combat_agf_and_dr02_resto
         spawn_paired_multi_peers(1, 39260, &mut coord, &journal);
     let sess0 = peers[0].session;
     let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    coord.sessions.get_mut(&sess0).unwrap().spawn_yaw = std::f32::consts::FRAC_PI_2;
     let zmb_pos = [p_pos[0] + 1.2, p_pos[1], p_pos[2]];
     let now_ms = coord.elapsed_ms();
     let zmb_id = coord

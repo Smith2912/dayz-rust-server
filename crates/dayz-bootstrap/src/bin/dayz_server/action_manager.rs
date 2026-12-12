@@ -197,7 +197,7 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 37, ascii_id: 37, name: "ActionTurnOffWeaponFlashlight", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 38, ascii_id: 38, name: "ActionNextCombinationLockDial", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 39, ascii_id: 39, name: "ActionCombinationLockUnlock", category: ActionCategory::ComboLockDial, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 40, ascii_id: 40, name: "ActionAttachToConstruction", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 40, ascii_id: 40, name: "ActionAttachToConstruction", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 41, ascii_id: 41, name: "ActionClapBearTrapWithThisItem", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 42, ascii_id: 42, name: "ActionDisarmMine", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 43, ascii_id: 43, name: "ActionPlaceFireplaceIntoBarrel", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
@@ -1616,7 +1616,7 @@ impl PlayerActionState {
         &mut self,
         payload: &StandardActionStartPayload,
         main_item_classname: Option<&str>,
-        _target_classname: Option<&str>,
+        target_classname: Option<&str>,
         now_ms: u64,
     ) -> ResolvedActionKind {
         let meta = lookup_action_meta(payload.action_id);
@@ -1625,7 +1625,20 @@ impl PlayerActionState {
         let target_oid = payload.target_oid.unwrap_or(0);
         let static_target = is_static_wrp_bit63(target_oid);
 
+        let fire_target = target_classname.is_some_and(|c| {
+            c.eq_ignore_ascii_case("Fireplace") || c.to_ascii_lowercase().starts_with("barrelholes_")
+        });
         let kind = match category {
+            Some(ActionCategory::GenericSingleUse)
+                if fire_target && matches!(payload.action_id, 24 | 25 | 35) =>
+            {
+                ResolvedActionKind::PlaceFireplace
+            }
+            Some(ActionCategory::GenericContinuous)
+                if fire_target && matches!(payload.action_id, 133 | 134) =>
+            {
+                ResolvedActionKind::IgniteFireplace
+            }
             Some(ActionCategory::Field) => ResolvedActionKind::Field,
             Some(ActionCategory::Treatment) => ResolvedActionKind::Treatment,
             Some(ActionCategory::OpenDoor | ActionCategory::OpenFence) => {
@@ -2397,6 +2410,10 @@ mod tests {
             part_type: None,
         };
 
+        assert_eq!(st.resolve_start(&base(24), Some("Rag"), Some("Tent"), 0), ResolvedActionKind::NoOpAccepted);
+        assert_eq!(st.resolve_start(&base(24), Some("Rag"), Some("Fireplace"), 0), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(133), Some("Matchbox"), Some("Fireplace"), 0), ResolvedActionKind::IgniteFireplace);
+        assert_eq!(st.end_or_interrupt(), Some(ResolvedActionKind::IgniteFireplace));
         assert_eq!(st.resolve_start(&base(19), None, None, 100), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(21), None, None, 110), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(43), None, None, 120), ResolvedActionKind::PlaceFireplace);

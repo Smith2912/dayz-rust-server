@@ -25,7 +25,7 @@ impl<F: FnMut(&mut [u8]) -> BackendResult> ReceiveBackend for Fake<F> {
 
 /// Independent byte oracle: lay out known SDK memory bytes instead of encoding
 /// an address with the production conversion or a Rust native socket function.
-fn sdk_memory_source(ip: [u8; 4], port: [u8; 2], family: u16) -> SOCKADDR_IN {
+fn sdk_memory_source(ip: [u8; 4], port: [u8; 2], family: u16) -> SOCKADDR_INET {
     assert_eq!(size_of::<SOCKADDR_IN>(), 16);
     assert_eq!(offset_of!(SOCKADDR_IN, sin_family), 0);
     assert_eq!(offset_of!(SOCKADDR_IN, sin_port), 2);
@@ -45,7 +45,7 @@ fn sdk_memory_source(ip: [u8; 4], port: [u8; 2], family: u16) -> SOCKADDR_IN {
             memory.len(),
         );
     }
-    source
+    SOCKADDR_INET { Ipv4: source }
 }
 
 fn positive(count: i32) -> BackendResult {
@@ -73,7 +73,7 @@ fn exact_prefix_one_call_borrowed_bytes_and_untouched_suffix() {
         };
         assert_eq!(datagram.bytes(), [10, 20, 30]);
         assert_eq!(datagram.bytes().as_ptr(), original_pointer);
-        assert_eq!(datagram.source().ip().octets(), [203, 0, 113, 42]);
+        assert_eq!(datagram.source().ip(), Ipv4Addr::new(203, 0, 113, 42));
         assert_eq!(datagram.source().port(), 0xabcd);
         assert_eq!(backend.calls, 1);
     }
@@ -243,7 +243,7 @@ fn sdk_memory_oracle_decodes_network_ipv4_octets_and_port() {
     ] {
         let source = sdk_memory_source(ip_bytes, port_bytes, AF_INET);
         let converted = source_address(&source, 16).unwrap();
-        assert_eq!(converted.ip().octets(), ip_bytes);
+        assert_eq!(converted.ip(), Ipv4Addr::from(ip_bytes));
         assert_eq!(converted.port(), expected_port);
     }
 }
@@ -281,4 +281,25 @@ fn error_metadata_is_readable_and_os_error_is_preserved_as_source() {
     };
     assert!(too_small.to_string().contains("42"));
     assert!(too_small.to_string().contains("2047"));
+}
+
+#[test]
+fn ipv6_network_bytes_preserve_scope_and_port() {
+    let mut source = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: 0x1234_u16.to_be(),
+        sin6_flowinfo: 0x12345_u32.to_be(),
+        ..Default::default()
+    };
+    source.sin6_addr.u.Byte = "fe80::1234:5678"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    source.Anonymous.sin6_scope_id = 17;
+    let raw = SOCKADDR_INET { Ipv6: source };
+    let expected = SocketAddrV6::new("fe80::1234:5678".parse().unwrap(), 0x1234, 0x12345, 17);
+    assert_eq!(source_address(&raw, 28).unwrap(), SocketAddr::V6(expected));
+    for length in [16, 27, 29] {
+        assert!(source_address(&raw, length).is_err());
+    }
 }
