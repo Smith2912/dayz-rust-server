@@ -16585,6 +16585,8 @@ fn stage4_fixed_20hz_ai_cadence_and_inline_lod_override_parity() {
     coord.creature_by_net_id.insert(zmb_net, zmb_id);
     coord.creature_bindings.insert(zmb_id, (zmb_net, zmb_oid));
 
+    // Establish aggro independently of random spawn facing for this cadence test.
+    coord.creature_ai.alert_noise(p_pos, 15.0, Some(peers[0].dpnid as u64));
     coord.force_replication_refresh = true;
     coord.tick_world(&mut input, 16, &journal);
 
@@ -17947,5 +17949,313 @@ fn restored_ground_loot_keeps_root_state_and_spawnable_children_across_weather_t
         ) && world.item_quantity(id).unwrap().quantity == 50.));
         coord.weather_ground_loot(rain, seconds);
         coord.shutdown_persistence();
+    }
+}
+
+#[test]
+fn wildlife_hunt_cargo_and_timed_skinning_are_single_use() {
+    use super::action_manager::{
+        InventoryUdtMove, StandardActionStartPayload, WireInventoryLocation,
+    };
+    use dayz_enforce::combat::{BallisticProfile, HitDamageRequest, HitZone};
+    use dayz_world::{
+        CreatureKind,
+        entity::{EntityKind, NetworkObjectSpec},
+    };
+    use dayz_world::{PlayerSpawnRequest, wire_codec::CreateLocation};
+    let mut coord = Stage4Coordinator::new(
+        None,
+        PlayerSpawnPointsConfig::parse(FALLBACK_CHERNARUS_SPAWN_XML).unwrap(),
+        None,
+    );
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    // Test the gameplay coordinator independently of transport and Steam.
+    let (_, mut input, _, _, _) = spawn_paired_multi_peers(0, 38191, &mut coord, &journal);
+    let sid = dayz_session::SessionRegistry::new(1)
+        .unwrap()
+        .admit("127.0.0.1:38191".parse().unwrap(), ())
+        .unwrap();
+    let (p, _, _) = coord.prepare_character_for_session(sid, 12, 1, "hunter", "Hunter");
+    coord.world_runtime.register_client(12).unwrap();
+    let player = coord
+        .world_runtime
+        .spawn_player(
+            12,
+            PlayerSpawnRequest {
+                position: p,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let session = coord.sessions.get_mut(&sid).unwrap();
+    session.world_net_id = Some(player.net_id);
+    session.world_object_id = Some(player.object_id);
+    let pos = [p[0], p[1], p[2] + 1.5];
+    let mut spawn = |kind, name: &str, position| {
+        let nid = coord
+            .world_runtime
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind,
+                    shape: name.into(),
+                    position,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        (
+            nid,
+            coord.world_runtime.registry().get(nid).unwrap().object_id,
+        )
+    };
+    let (body, oid) = spawn(EntityKind::DayZCreature, "Animal_LepusEuropaeus", pos);
+    let cid = coord
+        .creature_ai
+        .spawn_agent(CreatureKind::Hare, "Animal_LepusEuropaeus", pos, 3., None)
+        .unwrap();
+    coord.creature_ai.bind_net_id(cid, body);
+    coord.creature_bindings.insert(cid, (body, oid));
+    coord.creature_by_net_id.insert(body, cid);
+    coord.creature_by_object_id.insert(oid, cid);
+    let req = HitDamageRequest::from_ballistic(
+        Some(12),
+        body.raw() as u32,
+        HitZone::Torso,
+        BallisticProfile::rifle_556(),
+        1.5,
+        1,
+    );
+    let hit = coord
+        .validate_and_apply_combat_hit(
+            &mut input,
+            12,
+            Some("hunter"),
+            true,
+            Some(player.net_id),
+            player.object_id,
+            p,
+            body,
+            oid,
+            pos,
+            true,
+            HitZone::Torso,
+            &req,
+            None,
+            &journal,
+        )
+        .unwrap();
+    assert!(hit.killed);
+    let registry = coord.world_runtime.registry();
+    assert!(registry.get(body).unwrap().is_destroyed);
+    let cargo = registry.children_of(body);
+    assert_eq!(cargo.len(), 1);
+    let meat = cargo[0];
+    assert_eq!(registry.get(meat).unwrap().shape, "HareLegMeat");
+    assert!(coord.world_runtime.item_quantity(meat).is_some());
+
+    let meat_oid = registry.get(meat).unwrap().object_id;
+    let take = InventoryUdtMove {
+        item_oid: meat_oid,
+        src: None,
+        dst: WireInventoryLocation::Hands {
+            parent_oid: player.object_id,
+            item_oid: meat_oid,
+        },
+    };
+    assert!(
+        coord
+            .validate_inventory_udt_move(
+                "hunter",
+                Some(player.net_id),
+                player.object_id,
+                [p[0] + 50., p[1], p[2]],
+                &take
+            )
+            .is_err()
+    );
+    coord
+        .validate_inventory_udt_move("hunter", Some(player.net_id), player.object_id, p, &take)
+        .unwrap();
+    coord
+        .world_runtime
+        .move_inventory_item(
+            meat,
+            CreateLocation::Hands {
+                parent_net_id: player.object_id,
+            },
+            1,
+        )
+        .unwrap();
+    coord
+        .world_runtime
+        .move_inventory_item(
+            meat,
+            CreateLocation::Cargo {
+                parent_net_id: player.object_id,
+                cargo_idx: 0,
+                row: 0,
+                col: 0,
+                flip: false,
+            },
+            2,
+        )
+        .unwrap();
+
+    let knife = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "KitchenKnife".into(),
+                position: p,
+                ..Default::default()
+            },
+            3,
+        )
+        .unwrap();
+    let tool = coord.world_runtime.registry().get(knife).unwrap().object_id;
+    let skin = StandardActionStartPayload {
+        action_id: 78,
+        main_item_oid: Some(tool),
+        target_oid: Some(oid),
+        target_parent_oid: None,
+        component_idx: None,
+        cursor_hit_pos: Some(pos),
+        ack_id: None,
+        recipe_id: None,
+        part_type: None,
+    };
+    let start = |c: &mut Stage4Coordinator, now| {
+        c.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .action_state
+            .resolve_start(&skin, Some("KitchenKnife"), None, now);
+    };
+    start(&mut coord, 10);
+    coord.tick_continuous_actions(&mut input, 2510);
+    assert!(coord.creature_ai.agent(cid).is_some(), "knife must be held");
+    coord
+        .world_runtime
+        .move_inventory_item(
+            knife,
+            CreateLocation::Hands {
+                parent_net_id: player.object_id,
+            },
+            2511,
+        )
+        .unwrap();
+    coord.session_hands_item.insert(sid, tool);
+    start(&mut coord, 3000);
+    coord.tick_continuous_actions(&mut input, 5499);
+    assert!(coord.creature_ai.agent(cid).is_some());
+    coord.tick_continuous_actions(&mut input, 5500);
+    assert!(coord.creature_ai.agent(cid).is_none());
+    assert!(!coord.creature_bindings.contains_key(&cid));
+    assert!(!coord.creature_by_net_id.contains_key(&body));
+    assert!(!coord.creature_by_object_id.contains_key(&oid));
+    assert_eq!(
+        coord
+            .world_runtime
+            .registry()
+            .get(meat)
+            .unwrap()
+            .parent_net_id,
+        Some(player.net_id)
+    );
+    start(&mut coord, 6000);
+    coord.tick_continuous_actions(&mut input, 8500);
+    assert_eq!(
+        coord
+            .world_runtime
+            .registry()
+            .iter_active()
+            .filter(|o| o.shape == "HareLegMeat")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn smoke_distracts_infected_without_blast_damage() {
+    use dayz_world::{CreatureKind, EntityKind, NetworkObjectSpec};
+    let mut coord = Stage4Coordinator::new(
+        None,
+        PlayerSpawnPointsConfig::parse(FALLBACK_CHERNARUS_SPAWN_XML).unwrap(),
+        None,
+    );
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_, mut input, _, _, _) = spawn_paired_multi_peers(0, 38192, &mut coord, &journal);
+    let p = [100., 10., 100.];
+    let smoke = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "M18SmokeGrenade_Green".into(),
+                position: p,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let oid = coord.world_runtime.registry().get(smoke).unwrap().object_id;
+    coord.armed_explosives.insert(oid, (smoke, p, 1, 20, 6.));
+    let cid = coord
+        .creature_ai
+        .spawn_agent(
+            CreatureKind::Infected,
+            "infected",
+            [100., 10., 103.],
+            5.,
+            None,
+        )
+        .unwrap();
+    let nid = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::DayZCreature,
+                shape: "infected".into(),
+                position: [100., 10., 103.],
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    coord.creature_ai.bind_net_id(cid, nid);
+    coord.creature_bindings.insert(
+        cid,
+        (
+            nid,
+            coord.world_runtime.registry().get(nid).unwrap().object_id,
+        ),
+    );
+    coord.tick_armed_explosives(&mut input, 20, &journal);
+    coord.step_creature_ai(&mut input, 70, 0.05, &journal);
+    let a = coord.creature_ai.agent(cid).unwrap();
+    assert_eq!(a.health, a.max_health);
+    assert_eq!(a.brain, dayz_world::AiBrainState::Alert);
+    assert_eq!(a.target_player_id, None);
+    assert!(a.position[2] < 103.);
+    assert!(coord.armed_explosives.is_empty());
+}
+
+#[test]
+fn wildlife_territories_select_the_matching_graph_and_species() {
+    use super::stage5::{default_creature_classname, infer_wildlife_kind};
+    use dayz_world::CreatureKind::*;
+    for (key, species) in [
+        ("wolf", Wolf),
+        ("bear", Bear),
+        ("reddeer", Deer),
+        ("wildboar", Boar),
+        ("hare", Hare),
+        ("hen", Hen),
+    ] {
+        assert_eq!(infer_wildlife_kind(key), species);
+        assert_eq!(infer_wildlife_kind(default_creature_classname(species)), species);
     }
 }

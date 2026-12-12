@@ -131,7 +131,7 @@ impl Features {
         self.cells
             .get(&(cell(a[0]), cell(a[2])))?
             .iter()
-            .find_map(|(k, wall)| {
+            .filter_map(|(k, wall)| {
                 if *k != Feature::Barrier || wall.min[1] > a[1] + 1.6 || wall.max[1] <= a[1] + 0.25
                 {
                     return None;
@@ -151,6 +151,7 @@ impl Features {
                     .contains(&along)
                     .then_some(wall.max[1] - a[1])
             })
+            .max_by(f32::total_cmp)
     }
 }
 fn cell(x: f32) -> i32 {

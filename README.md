@@ -79,7 +79,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
 | 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
-| 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
+| 8 | Infected AI & Wildlife | 🟡 Server implemented, retail checks pending | Directional detection, distractions, vaulting, crawling, six wildlife species, hunting and carcass loot. [Verification guide](docs/CREATURE_PLAYTEST.md) |
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
 | 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
 | 11 | Persistence, Modding & Enforce Scripting | 🟡 Clean-Room Custom | `players.bin`/`world_objects.bin` + `@CF`/`@VPPAdminTools` shims work; arbitrary Workshop `.c` mods & SQLite open |
@@ -153,9 +153,10 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ✅ **DONE** — Retail `infected.agr` `initialState` + `updateState` byte-for-byte replication (`MovementSpeed`, `MovementDirection`, `VariationsStance`, `IdleState`, `TurnDir`, `CMD_ATTACK/HIT/DEATH/TURN`)
 - ✅ **DONE** — `ZombieBase::scriptSynchronization` (`m_MindState` audio/aggro sync), navmesh A* pathing, door/wall LOS, EMA speed smoothing, per-session LOD cadence, and unreliable routine animation updates
 - ✅ **DONE** — Live playtest verified smooth infected movement (no stutter/jitter) and crash-free death/respawn flow
-- 🟡 **PARTIAL / PLAYTEST** — Tightened infected melee forward facing cone (`±55°` start / `±65°` impact) and `1.45m`/`1.65m` reach pending quick live re-check
-- ⏳ **TODO** — Infected `CMD_VAULT` over fences/obstacles, `CMD_CRAWL` (broken-leg zombies), stealth sight/sound cones, and lure/smoke distraction
-- ⏳ **TODO** — Wildlife `.agr` `updateState` locomotion encoders (`Wolf`, `Bear`, `Deer`, `Boar`, `Hare`, `Hen`) + live hunting, skinning, and corpse looting
+- ✅ **TESTED** — Infected melee checks facing and reach at swing start (±55°, 1.45 m) and impact (±65°, 1.65 m).
+- ✅ **IMPLEMENTED** — Infected vault mapped low obstacles with `CMD_VAULT` and crawl after leg damage with `CMD_CRAWL`. Stance, directional sight and hearing, last known positions, thrown items, vehicle sounds and smoke influence pursuit.
+- ✅ **IMPLEMENTED** — Wolf, bear, deer, boar, hare and hen use species-specific animation updates for movement, turns, alertness, injury and stopping. Wildlife deaths create lootable carcasses. Timed skinning releases remaining cargo and produces species-dependent items.
+- 🟡 **RETAIL PLAYTEST** — Recheck melee, traversal, stealth, wildlife animation, hunting and inventory behavior with two retail clients. See the [automated checks and LAN scenarios](docs/CREATURE_PLAYTEST.md).
 
 ### 9. Crafting, Fireplaces/Cooking, Base Building & Horticulture
 - ✅ **DONE** — Server state machines for crafting recipes, burning fireplaces/cooking slots, base building (fences/watchtowers/gates/combination locks), tents, and horticulture config
@@ -191,7 +192,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 1. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
 2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
-3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and verify loot turnover and dynamic events during an extended retail session.
+3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, and verify loot turnover and dynamic events during an extended retail session.
 4. **Enforce VM & Modding Parity:** Expand `.c` compilation/runtime and `@CF`/`@VPPAdminTools` loopback coverage.
 5. **Multi-Map & Linux Support:** Parameterize terrain bounds for Livonia/Sakhalin/custom maps and port platform layers to Linux.
 

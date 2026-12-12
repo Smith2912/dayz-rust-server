@@ -83,7 +83,7 @@ impl Stage4Coordinator {
             .then_some(other.session)
     }
 
-    pub(super) fn field_item_blocked(&self, oid: u64) -> bool {
+    pub(super) fn field_item_blocked(&self, oid: u64, player_pos: [f32; 3]) -> bool {
         if self.field.locked(oid) {
             return true;
         }
@@ -95,7 +95,22 @@ impl Stage4Coordinator {
             .is_some_and(|root| {
                 self.field.buried.contains_key(&root.object_id)
                     || self.throws.contains_key(&root.net_id)
+                    || (root.kind == EntityKind::DayZCreature
+                        && !self.can_loot_creature(root.net_id, player_pos))
             })
+    }
+
+    pub(super) fn can_loot_creature(&self, nid: NetId, p: [f32; 3]) -> bool {
+        let Some(body) = self.world_runtime.registry().get(nid) else {
+            return false;
+        };
+        let q = body.position;
+        body.kind == EntityKind::DayZCreature
+            && body.is_destroyed
+            && close(p, q)
+            && !self
+                .static_building_colliders
+                .segment_intersects_static([p[0], p[1] + 0.9, p[2]], [q[0], q[1] + 0.5, q[2]])
     }
 
     pub(super) fn accessible(&self, sid: SessionId, oid: u64) -> Option<(NetId, String)> {
@@ -107,7 +122,8 @@ impl Stage4Coordinator {
             if Some(root) != s.world_net_id {
                 return None;
             }
-        } else if !close(s.spawn_pos, pos)
+        } else if (kind == EntityKind::DayZCreature && !self.can_loot_creature(root, s.spawn_pos))
+            || !close(s.spawn_pos, pos)
             || self.field.buried.contains_key(&root_oid)
             || self.throws.contains_key(&root)
         {
@@ -179,13 +195,51 @@ impl Stage4Coordinator {
         }
         if matches!(kind, DropOrSwapItem { .. } | OpenItem) {
             return item.is_some_and(|oid| {
-                !self.field_item_blocked(oid) && self.accessible(sid, oid).is_some()
+                !self.field_item_blocked(oid, p) && self.accessible(sid, oid).is_some()
             });
         }
         if kind == NoOpAccepted {
             return !matches!(id, 2 | 3 | 110..=117 | 145..=147 | 163 | 164 | 176 | 239);
         }
         if kind == Field {
+            if matches!(id, 78 | 144) {
+                let Some(oid) = item.filter(|oid| self.session_hands_item.get(&sid) == Some(oid))
+                else {
+                    return false;
+                };
+                let Some((_, tool)) = self.accessible(sid, oid) else {
+                    return false;
+                };
+                let Some(body) =
+                    target.and_then(|o| self.world_runtime.registry().get_by_object_id(o))
+                else {
+                    return false;
+                };
+                if id == 78
+                    && !(tool.contains("knife") || tool.contains("machete") || tool == "hatchet")
+                {
+                    return false;
+                }
+                if id == 144
+                    && !matches!(
+                        tool.as_str(),
+                        "shovel" | "fieldshovel" | "pickaxe" | "farminghoe"
+                    )
+                {
+                    return false;
+                }
+                if body.kind == EntityKind::DayZPlayer {
+                    return body.is_destroyed && close(p, body.position);
+                }
+                return self.can_loot_creature(body.net_id, p)
+                    && self
+                        .creature_by_net_id
+                        .get(&body.net_id)
+                        .and_then(|cid| self.creature_ai.agent(*cid))
+                        .is_some_and(|a| {
+                            !a.alive && (id == 144 || a.kind != CreatureKind::Infected)
+                        });
+            }
             if !matches!(id, 22 | 56 | 193 | 197 | 212 | 249..=251 | 257 | 258)
                 && item.and_then(|oid| self.accessible(sid, oid)).is_none()
             {
@@ -671,40 +725,41 @@ impl Stage4Coordinator {
                 wear = 1.;
             }
             78 | 144 if (id == 78 && cut) || (id == 144 && dig) => {
-                let obj = self.world_runtime.registry().get_by_object_id(toid)?;
-                if !obj.is_destroyed
-                    || !close(p, obj.position)
-                    || !matches!(obj.kind, EntityKind::DayZCreature | EntityKind::DayZPlayer)
-                {
+                if !self.validate_use(sid, id, ResolvedActionKind::Field, main, target, hit) {
                     return None;
                 }
+                let obj = self.world_runtime.registry().get_by_object_id(toid)?;
                 let nid = obj.net_id;
+                let pos = obj.position;
+                let mut cuts = Vec::new();
                 if id == 78 {
-                    let low = obj.shape.to_ascii_lowercase();
-                    output = Some(if obj.kind == EntityKind::DayZPlayer {
-                        "HumanSteakMeat"
-                    } else if low.contains("hen")
-                        || low.contains("gallus")
-                        || low.contains("chicken")
-                    {
-                        "ChickenBreastMeat"
-                    } else if low.contains("boar") || low.contains("susscrofa") {
-                        "BoarSteakMeat"
-                    } else if low.contains("wolf") || low.contains("canislupus") {
-                        "WolfSteakMeat"
-                    } else if low.contains("bear") || low.contains("ursus") {
-                        "BearSteakMeat"
-                    } else if low.contains("deer")
-                        || low.contains("cervus")
-                        || low.contains("capreolus")
-                    {
-                        "DeerSteakMeat"
-                    } else if low.contains("hare") || low.contains("lepus") {
-                        "HareLegMeat"
+                    if obj.kind == EntityKind::DayZPlayer {
+                        cuts.extend(["HumanSteakMeat"; 2]);
                     } else {
-                        return None;
-                    });
-                    count = 2;
+                        let kind = self
+                            .creature_ai
+                            .agent(*self.creature_by_net_id.get(&nid)?)?
+                            .kind;
+                        let portions = match kind {
+                            CreatureKind::Hare | CreatureKind::Hen | CreatureKind::Fox => 1,
+                            CreatureKind::Bear | CreatureKind::Cow => 4,
+                            _ => 2,
+                        };
+                        cuts.extend(std::iter::repeat_n(creature_drop_classname(kind), portions));
+                        match kind {
+                            CreatureKind::Bear => cuts.push("BearPelt"),
+                            CreatureKind::Wolf => cuts.push("WolfPelt"),
+                            CreatureKind::Deer => cuts.push("DeerPelt"),
+                            CreatureKind::Boar => cuts.push("WildboarPelt"),
+                            _ => {}
+                        }
+                        cuts.push("Bone");
+                        match kind {
+                            CreatureKind::Hen => cuts.push("ChickenFeather"),
+                            CreatureKind::Hare | CreatureKind::Fox => cuts.push("SmallGuts"),
+                            _ => cuts.extend(["Guts", "Lard"]),
+                        }
+                    }
                 }
                 for child in self.world_runtime.registry().children_of(nid).to_vec() {
                     self.relocate(
@@ -712,11 +767,27 @@ impl Stage4Coordinator {
                         sid,
                         child,
                         CreateLocation::Ground {
-                            position: p,
+                            position: pos,
                             quat: quat_from_yaw(yaw),
                         },
                         now,
                     )?;
+                }
+                let mut products = Vec::new();
+                for (i, name) in cuts.into_iter().enumerate() {
+                    let angle = i as f32 * 2.4;
+                    let point = [
+                        pos[0] + 0.3 * angle.sin(),
+                        pos[1],
+                        pos[2] + 0.3 * angle.cos(),
+                    ];
+                    let Some(oid) = self.spawn_product(name, point, now) else {
+                        for product in products {
+                            self.despawn_and_broadcast_delete(server, product, None);
+                        }
+                        return None;
+                    };
+                    products.push(self.world_runtime.registry().get_by_object_id(oid)?.net_id);
                 }
                 self.despawn_and_broadcast_delete(server, nid, Some(sid));
                 wear = 3.;

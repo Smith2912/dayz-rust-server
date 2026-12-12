@@ -122,6 +122,9 @@ impl Stage4Coordinator {
             if let Some(entry) = self.armed_explosives.get_mut(&oid) {
                 entry.1 = pos;
             }
+            if landed {
+                self.creature_ai.alert_noise(pos, 18.0, None);
+            }
             !landed
         });
     }
