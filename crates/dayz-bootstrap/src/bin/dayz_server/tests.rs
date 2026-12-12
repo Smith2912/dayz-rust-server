@@ -13863,6 +13863,7 @@ fn p0_wave_c_persistence_inv3_doors_ce_and_static_los() {
                 energy_max: 1200.0,
                 qty_max: 20.0,
                 burn_elapsed_secs: 10.0,
+                radio_channel: 0,
                 burning_state: 1,
                 last_sync_ms: 1000,
             },

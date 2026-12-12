@@ -62,6 +62,9 @@ pub use navmesh::{
     POLY_FLAG_DOOR, POLY_FLAG_UNREACHABLE, TileKey, resolve_nav_surface_y,
 };
 pub use replication_wire::{
+    AttachObjectMsg, CreateHelicopterMsg, DetachObjectMsg, MessageDescriptor, MessageRegistry,
+    NETWORK_MESSAGES, NetworkMessageType, UpdateHelicopterMsg, UpdatePositionHelicopterMsg,
+    erpc_name, input_udt_name, sync_juncture_name,
     BuildingDoorState, CreateBuildingMsg, CreateDayZCreatureMsg, CreateEntityAiMsg,
     CreateObjectDestructedMsg, CreatePawnMsg, CreateShotMsg, CreateTransportMsg, CreateWeaponMsg,
     DAMAGE_VALUE_TYPE_BLOOD, DAMAGE_VALUE_TYPE_HEALTH, DEFAULT_ANIMAL_INITIAL_STATE_BYTES,
@@ -101,6 +104,7 @@ pub use replication_wire::{
 pub use terrain::{
     GridCoord, SurfaceNormal, SurfaceSample, TerrainError, TerrainHeightfield, WorldBounds,
 };
+pub use wire_codec::moves::{MoveBatch, MoveRecords, PlayerMove, TransportMove};
 pub use wire_codec::{
     ANIMAL_INITIAL_STATE_BYTES, ANIMAL_UPDATE_STATE_BYTES, AnimalAnimCommand, AnimalUpdateState,
     BOAT_SCRIPT_NET_SYNC_VAR_COUNT, CAR_SCRIPT_NET_SYNC_VAR_COUNT, CHEMLIGHT_NET_SYNC_VAR_COUNT,

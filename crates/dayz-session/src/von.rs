@@ -1,5 +1,5 @@
 //! Zero-allocation VoN (Voice over Network) proximity/radio relay and
-//! per-sender packet/byte rate limiting for DayZ `1.30.164423`.
+//! per-sender packet/byte rate limiting for DayZ `1.30.164446`.
 
 use std::collections::HashMap;
 
@@ -209,8 +209,18 @@ pub const fn retail_opus_bitrate_bps(quality: u32) -> i32 {
 pub enum VonChannel {
     /// Proximity speech routed within `direct_range_m` (`~40.0 m`).
     Direct,
-    /// Radio/megaphone speech routed to peers tuned to `freq_khz`.
+    /// Radio speech routed to peers tuned to `freq_khz`.
     Radio { freq_khz: u32 },
+}
+
+/// Snapshot derived from a powered item in the server inventory. Channel
+/// indices are opaque and are never interpreted as client-supplied ranges.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceDevice {
+    #[default]
+    None,
+    Radio(u8),
+    Megaphone,
 }
 
 /// Borrowed inbound VoN voice frame ready for fanout routing.
@@ -475,6 +485,46 @@ impl VonRelayEngine {
         Ok(sender_idx)
     }
 
+    /// Single quota charge and one delivery per eligible peer, including
+    /// peers reached through both the direct and radio paths. None from
+    /// the listener lookup means blocked or disconnected.
+    pub fn route_speech(
+        &mut self,
+        frame: &VonVoiceFrame<'_>,
+        now_us: u64,
+        level: i32,
+        device: VoiceDevice,
+        mut listener: impl FnMut(u32) -> Option<VoiceDevice>,
+        out: &mut Vec<u32>,
+    ) -> VonRouteOutcome {
+        out.clear();
+        let sender = match self.validate_and_consume_sender_quota(frame, now_us) {
+            Ok(idx) => self.peers[idx],
+            Err(outcome) => return outcome,
+        };
+        // Server policy relative to normal speech. The channel header and
+        // inputRange in an incoming UDP packet never extend this radius.
+        let scale: f64 = if device == VoiceDevice::Megaphone {
+            4.0
+        } else {
+            match level { 0 => 3.0 / 5.0, 2 => 8.0 / 5.0, _ => 1.0 }
+        };
+        let range_sq = self.config.direct_range_sq_f64() * scale * scale;
+        for peer in &self.peers {
+            if peer.dpnid == sender.dpnid { continue; }
+            let nearby = within_range_sq(sender.pos, peer.pos, range_sq);
+            if !nearby && !matches!(device, VoiceDevice::Radio(_)) { continue; }
+            if let Some(receiver) = listener(peer.dpnid)
+                && (nearby || receiver == device)
+            {
+                out.push(peer.dpnid);
+            }
+        }
+        self.stats.frames_relayed += 1;
+        self.stats.recipients_delivered += out.len() as u64;
+        VonRouteOutcome::Relayed { recipient_count: out.len() }
+    }
+
     /// Populates `out_recipients` with all eligible listeners without heap allocation.
     pub fn route_frame(
         &mut self,
@@ -573,6 +623,41 @@ impl VonRelayEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_uses_server_level_radio_and_megaphone_with_one_quota_charge() {
+        use VoiceDevice::*;
+        let mut relay = VonRelayEngine::default();
+        for (id, x) in [(1, 0.), (2, 24.), (3, 40.), (4, 64.), (5, 160.), (6, 300.), (7, 300.)] {
+            relay.register_peer(id, [x, 0., 0.]);
+        }
+        let frame = VonVoiceFrame::new(1, VonChannel::Direct, 7, 20, &[1, 2, 3]);
+        let mut out = Vec::new();
+        let devices = |id| match id {
+            2 | 6 => Some(Radio(0)),
+            7 => Some(Radio(1)),
+            3 => Option::None, // blocked
+            _ => Some(None),
+        };
+        for (level, device, expected) in [
+            (0, None, vec![2]),
+            (2, None, vec![2, 4]),
+            (1, Radio(0), vec![2, 6]),
+            (1, Radio(1), vec![2, 7]),
+            (1, Megaphone, vec![2, 4, 5]),
+        ] {
+            relay.route_speech(&frame, 1, level, device, devices, &mut out);
+            assert_eq!(out, expected);
+        }
+        assert_eq!(relay.stats().frames_relayed, 5);
+        assert_eq!(relay.stats().recipients_delivered, 10);
+        relay.unregister_peer(6);
+        relay.route_speech(&frame, 1, 1, Radio(0), devices, &mut out);
+        assert_eq!(out, [2]);
+        relay.set_config(VonRelayConfig { disable_von: true, ..Default::default() });
+        assert_eq!(relay.route_speech(&frame, 1, 1, Radio(0), devices, &mut out), VonRouteOutcome::Disabled);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn direct_proximity_excludes_sender_and_far_peers_and_clamps_quality() {

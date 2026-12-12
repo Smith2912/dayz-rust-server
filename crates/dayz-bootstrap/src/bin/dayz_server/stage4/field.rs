@@ -142,6 +142,22 @@ impl Stage4Coordinator {
             return false;
         }
         let p = self.sessions[&sid].spawn_pos;
+        if matches!(id, 17 | 18 | 130 | 192) {
+            let Some(oid) = item.filter(|oid| self.session_hands_item.get(&sid) == Some(oid)) else {
+                return false;
+            };
+            let Some((nid, name)) = self.accessible(sid, oid) else {
+                return false;
+            };
+            let correct_device = if id == 192 {
+                name == "megaphone"
+            } else {
+                matches!(name.as_str(), "personalradio" | "baseradio")
+            };
+            return correct_device && (!matches!(id, 130 | 192)
+                || self.active_energy_items.get(&nid)
+                    .is_some_and(|power| power.switched_on && power.energy_remaining > 0.0));
+        }
         if kind == DrinkWaterSource && id == 159 {
             return hit.is_some_and(|h| {
                 close(p, h)

@@ -899,13 +899,10 @@ fn zero_alloc_codec_helpers_and_children_hierarchy_bfs() {
     // 1. write_presence_mask_u64 / read_presence_mask_u64 parity for 0, bit 63, and trailing overflow checks
     let mut buf = Vec::new();
     write_presence_mask_u64(&mut buf, 0, 0);
-    assert_eq!(buf, [0x00]);
-    let mut rd = WireReader::new(&buf);
+    assert!(buf.is_empty());
+    let mut rd = WireReader::new(&[0x01]);
     assert_eq!(read_presence_mask_u64(&mut rd, 0).unwrap(), 0);
-    assert_eq!(
-        read_presence_mask_u64(&mut WireReader::new(&[0x01]), 0),
-        Err(WireError::InvalidPresenceMask)
-    );
+    assert_eq!(rd.read_u8().unwrap(), 1, "no mask precedes the mandatory field");
 
     buf.clear();
     let high_mask = (1u64 << 63) | 0x05;

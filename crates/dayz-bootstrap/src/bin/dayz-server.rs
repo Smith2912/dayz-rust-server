@@ -28,3 +28,7 @@ mod action_manager;
 #[cfg(all(test, not(windows)))]
 #[path = "dayz_server/field_rules.rs"]
 mod field_rules;
+
+#[cfg(all(test, not(windows)))]
+#[path = "dayz_server/input_window.rs"]
+mod input_window;
