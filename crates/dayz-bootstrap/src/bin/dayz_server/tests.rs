@@ -3917,6 +3917,10 @@ fn wave8_survival_combat_ai_creature_wire_and_rate_limiter() {
     let tf = TerrainHeightfield::from_heights(256, 256, 64.0, vec![12.0; 256 * 256]).unwrap();
     coord.terrain = Some(tf.clone());
     coord.world_runtime = coord.world_runtime.clone().with_terrain(tf.clone());
+    // Isolate this synthetic flat-12m test from any real ChernarusPlus navmesh on the host.
+    coord.creature_ai.clear_navmesh();
+    coord.navmesh_loaded = false;
+    coord.navmesh_tiles = 0;
 
     assert!(coord.creatures_spawned >= 2, "expected infected & wildlife seeded");
     assert!(coord.world_objects_persisted >= 1, "expected CE/door world objects persisted");
@@ -3995,6 +3999,7 @@ fn wave8_survival_combat_ai_creature_wire_and_rate_limiter() {
     coord.creature_by_net_id.insert(close_net_id, close_zmb_id);
     coord.creature_by_object_id.insert(close_oid, close_zmb_id);
     coord.creature_bindings.insert(close_zmb_id, (close_net_id, close_oid));
+    coord.force_replication_refresh = true;
 
     let tx_before_combat = tx_log.borrow().len();
     coord.last_ai_tick_ms = 0;
@@ -4002,7 +4007,7 @@ fn wave8_survival_combat_ai_creature_wire_and_rate_limiter() {
     for sess in coord.sessions.values_mut() {
         sess.spawn_protected_until_ms = 0;
     }
-    for _ in 0..16 {
+    for _ in 0..20 {
         coord.started_at -= std::time::Duration::from_millis(50);
         coord.tick_world(&mut input, 250, &journal);
     }

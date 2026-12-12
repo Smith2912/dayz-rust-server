@@ -7,7 +7,7 @@
 Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_x64.exe` / `DayZLauncher.exe`).
 
 - **Codebase:** 11 workspace crates · 251 `.rs` files · ~206,182 LOC · Rust `2024` edition
-- **Automated Tests:** `1,051` passed · `0` failed · `74` ignored (`cargo test --workspace --offline --locked`)
+- **Automated Tests:** `1,053` passed · `0` failed · `74` ignored (`cargo test --workspace --offline --locked`)
 - **License:** Dual-licensed under [`MIT OR Apache-2.0`](LICENSE-MIT)
 - **Current Status:** Playable ChernarusPlus LAN / direct-connect server supporting real retail `DayZ_x64.exe` joins, Steam ticket verification, DayZ Launcher `A2S` discovery, player movement, inventory, building doors, Central Economy loot, Recast/Detour `.navmesh` infected AI, melee combat, HUD/survival vitals, BERCon, and binary persistence — actively progressing toward full vanilla production parity.
 
@@ -79,11 +79,11 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Core Live | Startup CE loot (~19k objects) & weather sync live; multi-hour CE soak, heli crashes & gas zones open |
 | 6 | Player Movement, Inventory, Actions & Survival | 🟡 Core Playable | Movement, loadout, core actions, vitals & fall damage work live; ponds, remaining actions, full medical & swimming open |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Melee & damage work live; firearms, mag/chamber FSM & explosives implemented in Rust, pending live playtest |
-| 8 | Infected AI & Wildlife | 🟡 Infected Live / Wildlife TODO | `infected.agr` + `ZombieBase` NetSync + navmesh + LOS working; live sign-off & wildlife `.agr` open |
+| 8 | Infected AI & Wildlife | 🟡 Infected Verified / Wildlife TODO | Smooth infected movement, aggro, and crash-free death/respawn verified live; tightened `1.45m`/`1.65m` melee cone re-check & wildlife `.agr` open |
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Scaffolds / Partial Parity | State machines & NetSync byte order aligned; full vanilla recipes & live construction/cooking playtests open |
 | 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
 | 11 | Persistence, Modding & Enforce Scripting | 🟡 Clean-Room Custom | `players.bin`/`world_objects.bin` + `@CF`/`@VPPAdminTools` shims work; arbitrary Workshop `.c` mods & SQLite open |
-| 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,051` tests ready; multi-map, Linux port & multi-hour soak open |
+| 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,053` tests ready; multi-map, Linux port & multi-hour soak open |
 
 ---
 
@@ -150,7 +150,8 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 ### 8. Infected AI & Wildlife
 - ✅ **DONE** — Retail `infected.agr` `initialState` + `updateState` byte-for-byte replication (`MovementSpeed`, `MovementDirection`, `VariationsStance`, `IdleState`, `TurnDir`, `CMD_ATTACK/HIT/DEATH/TURN`)
 - ✅ **DONE** — `ZombieBase::scriptSynchronization` (`m_MindState` audio/aggro sync), navmesh A* pathing, door/wall LOS, EMA speed smoothing, per-session LOD cadence, and unreliable routine animation updates
-- 🟡 **PARTIAL / PLAYTEST** — Live playtest sign-off on smooth infected movement, aggro, melee combat, and player death/respawn flow
+- ✅ **DONE** — Live playtest verified smooth infected movement (no stutter/jitter) and crash-free death/respawn flow
+- 🟡 **PARTIAL / PLAYTEST** — Tightened infected melee forward facing cone (`±55°` start / `±65°` impact) and `1.45m`/`1.65m` reach pending quick live re-check
 - ⏳ **TODO** — Infected `CMD_VAULT` over fences/obstacles, `CMD_CRAWL` (broken-leg zombies), stealth sight/sound cones, and lure/smoke distraction
 - ⏳ **TODO** — Wildlife `.agr` `updateState` locomotion encoders (`Wolf`, `Bear`, `Deer`, `Boar`, `Hare`, `Hen`) + live hunting, skinning, and corpse looting
 
@@ -175,7 +176,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 ### 12. Operations, Multi-Map, Linux Port & QA / Soak Testing
 - ✅ **DONE** — Vanilla-compatible CLI flags (`-config`, `-port`, `-profiles`, `-mod`, `-dologs`, `-adminlog`, `-netlog`), ban/whitelist enforcement, timed shutdown scheduler, and Prometheus `/metrics`
-- ✅ **DONE** — `1,051` passing automated Rust unit & integration tests (`cargo test --workspace --offline --locked`)
+- ✅ **DONE** — `1,053` passing automated Rust unit & integration tests (`cargo test --workspace --offline --locked`)
 - ✅ **DONE** — GitHub Actions CI workflow (`.github/workflows/ci.yml`)
 - ⏳ **TODO** — Multi-map support (Livonia / Enoch, Sakhalin, and custom Workshop terrains — removing remaining Chernarus `15360x15360` world-bounds assumptions)
 - ⏳ **TODO** — Linux dedicated server port (replacing Windows-only socket, `steam_api64.dll`, and console APIs)
@@ -186,7 +187,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 ## Immediate Next Priorities
 
-1. **Live Playtest Sign-Off:** Verify smooth infected animation/aggro/combat and clean player death/respawn without client crashes against live `DayZ_x64.exe`.
+1. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
 2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
 3. **Remaining Actions, Doors & World Systems:** Wire pond drinking, edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and dynamic world events (heli crashes, gas zones).
 4. **Enforce VM & Modding Parity:** Expand `.c` compilation/runtime and `@CF`/`@VPPAdminTools` loopback coverage.

@@ -129,7 +129,7 @@ impl CreatureKind {
 
     pub const fn attack_range(self) -> f32 {
         match self {
-            Self::Infected => 1.65,
+            Self::Infected => 1.45,
             Self::Wolf => 2.1,
             Self::Bear => 2.6,
             Self::Deer
@@ -512,6 +512,11 @@ impl CreatureAiWorld {
 
     pub fn set_navmesh(&mut self, navmesh: Arc<DetourNavMesh>) {
         self.navmesh = Some(navmesh);
+    }
+
+    /// Clear any loaded navmesh (useful for synthetic terrain-only test harnesses).
+    pub fn clear_navmesh(&mut self) {
+        self.navmesh = None;
     }
 
     pub fn navmesh(&self) -> Option<&Arc<DetourNavMesh>> {
@@ -1283,14 +1288,15 @@ fn step_single_agent(
             agent.attack_cooldown_remaining_secs =
                 (agent.kind.attack_cooldown_secs() - INFECTED_SWING_WINDUP_SECS).max(0.0);
             if let Some(target_p) = players.iter().find(|p| p.player_id == pending_pid) {
-                let reach = agent.kind.attack_range() + 0.35;
+                let reach = agent.kind.attack_range() + 0.20;
                 let dx = target_p.position[0] - agent.position[0];
                 let dz = target_p.position[2] - agent.position[2];
+                let dist = (dx * dx + dz * dz).sqrt();
                 let dy_abs = (target_p.position[1] - agent.position[1]).abs();
                 let fx = agent.yaw_radians.sin();
                 let fz = agent.yaw_radians.cos();
-                let in_front = dx * fx + dz * fz >= -0.25 * reach;
-                let in_reach = in_front && dx * dx + dz * dz <= reach * reach && dy_abs <= 2.2;
+                let in_front = dist < 0.35 || (dx * fx + dz * fz) >= dist * 0.42;
+                let in_reach = in_front && dist <= reach && dy_abs <= 1.8;
                 let melee_los_clear = in_reach
                     && match navmesh {
                         Some(nm) => nm.is_walkable_segment_clear(
@@ -1373,7 +1379,7 @@ fn step_single_agent(
             let dz = target_pos[2] - agent.position[2];
             let dy_abs = (target_pos[1] - agent.position[1]).abs();
             let target_yaw = dx.atan2(dz);
-            let in_melee_range = dist_sq <= atk_range * atk_range && dy_abs <= 2.2;
+            let in_melee_range = dist_sq <= atk_range * atk_range && dy_abs <= 1.8;
             let melee_los_clear = in_melee_range
                 && match navmesh {
                     Some(nm) => nm.is_walkable_segment_clear(
@@ -1393,7 +1399,7 @@ fn step_single_agent(
             let recovering_swing = agent.kind == CreatureKind::Infected
                 && prev_brain == AiBrainState::Attack
                 && agent.attack_cooldown_remaining_secs > 0.65
-                && dy_abs <= 2.2
+                && dy_abs <= 1.8
                 && dist_sq <= (atk_range + 0.75) * (atk_range + 0.75);
             if finishing_swing || recovering_swing || (in_melee_range && melee_los_clear) {
                 agent.brain = AiBrainState::Attack;
@@ -1403,11 +1409,16 @@ fn step_single_agent(
                         agent.attack_cooldown_remaining_secs.max(0.45);
                 }
                 agent.velocity = [0.0, 0.0, 0.0];
-                steer_yaw(agent, target_yaw, 6.0, dt_secs);
+                steer_yaw(agent, target_yaw, 8.0, dt_secs);
+                let dist = dist_sq.sqrt();
+                let fx = agent.yaw_radians.sin();
+                let fz = agent.yaw_radians.cos();
+                let facing_target = dist < 0.35 || (dx * fx + dz * fz) >= dist * 0.57;
                 if !completed_swing_this_tick
                     && agent.attack_cooldown_remaining_secs <= 0.0
                     && agent.pending_attack_target_id.is_none()
                     && melee_los_clear
+                    && facing_target
                 {
                     agent.attack_sequence = agent.attack_sequence.wrapping_add(1);
                     let dmg = if agent.kind == CreatureKind::Infected
@@ -2523,9 +2534,10 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [100.0, 0.0, 100.0], 10.0, None)
             .unwrap();
+        world.agents.iter_mut().find(|a| a.id == id).unwrap().yaw_radians = 0.0;
         let close_target = [AiPlayerTarget {
             player_id: 1,
-            position: [101.5, 0.0, 100.0],
+            position: [100.0, 0.0, 101.35],
             noise_radius: 5.0,
         }];
         let out = world.step_ai(0.05, &close_target, None, None);
@@ -2535,10 +2547,10 @@ mod tests {
             .any(|e| matches!(e, CreatureAiEvent::AttackStarted { creature_id } if *creature_id == id)));
         assert!(world.agent(id).unwrap().pending_attack_target_id == Some(1));
 
-        // Player steps slightly out of attack_range (1.85m > 1.65m) mid-swing: zombie must finish swing in Attack, not sprint mid-swing!
+        // Player steps slightly out of attack_range (1.85m > 1.45m) mid-swing: zombie must finish swing in Attack, not sprint mid-swing!
         let step_back = [AiPlayerTarget {
             player_id: 1,
-            position: [101.85, 0.0, 100.0],
+            position: [100.0, 0.0, 101.85],
             noise_radius: 5.0,
         }];
         world.step_ai(0.05, &step_back, None, None);
@@ -2579,5 +2591,129 @@ mod tests {
             "EMA speed smoothing must prevent single-tick nudge from twitching anim_speed down to 1.0 or 0.0: actual={:?}",
             world.agent(id).unwrap().actual_speed_mps
         );
+    }
+
+    #[test]
+    fn infected_swing_whiffs_beyond_165m_and_behind_zombie() {
+        // 1. Beyond 1.65m max impact reach -> must whiff.
+        let mut world = CreatureAiWorld::new(4);
+        let id = world
+            .spawn_agent(
+                CreatureKind::Infected,
+                "ZmbM_HermitSkinny_Base",
+                [100.0, 0.0, 100.0],
+                10.0,
+                None,
+            )
+            .unwrap();
+        world.agents.iter_mut().find(|a| a.id == id).unwrap().yaw_radians = 0.0;
+        let front_close = [AiPlayerTarget {
+            player_id: 1,
+            position: [100.0, 0.0, 101.20],
+            noise_radius: 5.0,
+        }];
+        let out = world.step_ai(0.05, &front_close, None, None);
+        assert!(out
+            .events
+            .iter()
+            .any(|e| matches!(e, CreatureAiEvent::AttackStarted { creature_id } if *creature_id == id)));
+        let too_far = [AiPlayerTarget {
+            player_id: 1,
+            position: [100.0, 0.0, 101.85],
+            noise_radius: 5.0,
+        }];
+        for _ in 0..10 {
+            let step = world.step_ai(0.05, &too_far, None, None);
+            assert!(
+                step.combat_hits.is_empty(),
+                "infected swing must whiff when player steps out beyond 1.65m"
+            );
+        }
+
+        // 2. Directly behind the zombie while facing +Z -> must whiff at WasHit().
+        let mut world2 = CreatureAiWorld::new(4);
+        let id2 = world2
+            .spawn_agent(
+                CreatureKind::Infected,
+                "ZmbM_HermitSkinny_Base",
+                [100.0, 0.0, 100.0],
+                10.0,
+                None,
+            )
+            .unwrap();
+        world2.agents.iter_mut().find(|a| a.id == id2).unwrap().yaw_radians = 0.0;
+        let out2 = world2.step_ai(0.05, &front_close, None, None);
+        assert!(out2
+            .events
+            .iter()
+            .any(|e| matches!(e, CreatureAiEvent::AttackStarted { creature_id } if *creature_id == id2)));
+        let behind = [AiPlayerTarget {
+            player_id: 1,
+            position: [100.0, 0.0, 99.0],
+            noise_radius: 5.0,
+        }];
+        // Step just long enough for the already-started 0.45s swing to resolve before zombie turns 180°.
+        let mut hits = Vec::new();
+        for tick in 0..9 {
+            // Keep yaw locked +Z during swing to isolate the impact cone check from turn steering.
+            if let Some(a) = world2.agents.iter_mut().find(|a| a.id == id2) {
+                a.yaw_radians = 0.0;
+            }
+            let step = world2.step_ai(0.05, &behind, None, None);
+            hits.extend(step.combat_hits);
+            let _ = tick;
+        }
+        assert!(
+            hits.is_empty(),
+            "infected swing must NOT hit a player standing behind the zombie"
+        );
+    }
+
+    #[test]
+    fn infected_turns_to_face_player_before_swinging() {
+        let mut world = CreatureAiWorld::new(4);
+        let id = world
+            .spawn_agent(
+                CreatureKind::Infected,
+                "ZmbM_HermitSkinny_Base",
+                [100.0, 0.0, 100.0],
+                10.0,
+                None,
+            )
+            .unwrap();
+        world.agents.iter_mut().find(|a| a.id == id).unwrap().yaw_radians = std::f32::consts::PI; // facing -Z, directly away from player
+        let target_in_pos_z = [AiPlayerTarget {
+            player_id: 1,
+            position: [100.0, 0.0, 101.0],
+            noise_radius: 5.0,
+        }];
+
+        // Tick 1: facing away -> AttackStarted must NOT fire yet.
+        let first = world.step_ai(0.05, &target_in_pos_z, None, None);
+        assert!(
+            !first
+                .events
+                .iter()
+                .any(|e| matches!(e, CreatureAiEvent::AttackStarted { creature_id } if *creature_id == id)),
+            "infected facing away must turn before swinging"
+        );
+
+        // Over the next ticks (~1s), infected turns around to +Z, swings, and lands a hit.
+        let mut saw_started = false;
+        let mut saw_hit = false;
+        for _ in 0..25 {
+            let step = world.step_ai(0.05, &target_in_pos_z, None, None);
+            if step
+                .events
+                .iter()
+                .any(|e| matches!(e, CreatureAiEvent::AttackStarted { creature_id } if *creature_id == id))
+            {
+                saw_started = true;
+            }
+            if !step.combat_hits.is_empty() {
+                saw_hit = true;
+            }
+        }
+        assert!(saw_started && saw_hit, "infected must turn toward player, swing, and land hit");
     }
 }
