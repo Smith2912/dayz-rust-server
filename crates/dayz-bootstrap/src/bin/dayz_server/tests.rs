@@ -12323,6 +12323,18 @@ fn firearm_weapon_action_fire_weapon_noise_alert_and_shot_event_batch_hit_valida
     );
 }
 
+fn funded_fence(oid: u64, pos: [f32; 3]) -> dayz_enforce::BaseStructureState {
+    let mut st = dayz_enforce::BaseStructureState::new(oid, "Fence", pos, 0.);
+    st.deposit("woodenlog", 2);
+    st.deposit("woodenplank", 8);
+    st.deposit("nail", 16);
+    st.deposit("metalwire", 1);
+    st.construct("base", "shovel", false).unwrap();
+    st.construct("wall_base_down", "hammer", false).unwrap();
+    st.construct("wall_base_up", "hammer", false).unwrap();
+    st
+}
+
 #[test]
 fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
     use dayz_config::{
@@ -12440,10 +12452,11 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
 
     // 2. Fireplace ignite -> burn -> cook meat on stick -> extinguish.
     let (fp_nid, fp_oid) = spawn_item(&mut coord, "Fireplace");
+    let (_, matches_oid) = spawn_item(&mut coord, "Matchbox");
     let mut pw_ign = ParamsWriter::new();
     pw_ign.write_int(1);
-    pw_ign.write_int(132); // ActionIgniteFireplaceByAir
-    pw_ign.write_network_id(0);
+    pw_ign.write_int(133); // ActionLightItemOnFire
+    pw_ign.write_network_id(matches_oid);
     pw_ign.write_network_id(fp_oid);
     pw_ign.write_network_id(0);
     pw_ign.write_int(0);
@@ -12467,21 +12480,55 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
     advance_and_tick(&mut coord, &mut input, 3_000);
     assert_eq!(coord.fireplaces.get(&fp_nid).unwrap().cooking_slots.len(), 1);
     for _ in 0..30 {
-        coord.fireplaces.get_mut(&fp_nid).unwrap().tick(1.0, 0.0, 14.0);
+        coord.step_survival(&mut input, coord.elapsed_ms(), 1.0, &journal);
     }
     assert_eq!(
         coord.fireplaces.get(&fp_nid).unwrap().cooking_slots[0].stage,
         FoodStageType::Baked
     );
 
+    let (bottle, water) = spawn_item(&mut coord, "WaterBottle");
+    let mut extinguish = ParamsWriter::new();
+    extinguish.write_int(1);
+    extinguish.write_int(135);
+    extinguish.write_network_id(water);
+    extinguish.write_network_id(fp_oid);
+    extinguish.write_network_id(0);
+    extinguish.write_int(0);
+    extinguish.write_vec3(pos).unwrap();
+    extinguish.write_int(4);
+    coord.dispatch_client_udt_entry(&mut input, sess, &extinguish.into_bytes(), p0.source, &journal);
+    advance_and_tick(&mut coord, &mut input, 3_000);
+    assert!(!coord.fireplaces[&fp_nid].is_burning);
+    assert_eq!(coord.world_runtime.item_quantity(bottle).unwrap().quantity, 900.);
+
     // 3. Base Building: build Fence + gate -> lock with 4-digit ComboLock -> block OpenFence -> dial unlock -> OpenFence succeeds.
     let (fence_nid, fence_oid) = spawn_item(&mut coord, "Fence");
     let (hammer_nid, hammer_oid) = spawn_item(&mut coord, "Hammer");
-    for part in ["wall_gate", "wall_wood_down"] {
+    let (_, shovel) = spawn_item(&mut coord, "Shovel");
+    let (_, pliers) = spawn_item(&mut coord, "Pliers");
+    for (material, quantity) in [("WoodenLog", 1.), ("WoodenLog", 1.), ("WoodenPlank", 13.), ("Nail", 26.), ("MetalWire", 1.)] {
+        let (nid, oid) = spawn_item(&mut coord, material);
+        if quantity > 1. {
+            coord.world_runtime.set_item_quantity(nid, quantity, now_ms).unwrap();
+        }
+        let mut attach = ParamsWriter::new();
+        attach.write_int(1);
+        attach.write_int(40);
+        attach.write_network_id(oid);
+        attach.write_network_id(fence_oid);
+        attach.write_network_id(0);
+        attach.write_int(0);
+        attach.write_vec3(pos).unwrap();
+        attach.write_int(4);
+        coord.dispatch_client_udt_entry(&mut input, sess, &attach.into_bytes(), p0.source, &journal);
+        assert!(coord.world_runtime.registry().get(nid).is_none());
+    }
+    for (part, tool) in [("base", shovel), ("wall_base_down", hammer_oid), ("wall_base_up", hammer_oid), ("wall_gate", pliers), ("wall_wood_down", hammer_oid)] {
         let mut pw_bld = ParamsWriter::new();
         pw_bld.write_int(1);
         pw_bld.write_int(154); // ActionBuildPart
-        pw_bld.write_network_id(hammer_oid);
+        pw_bld.write_network_id(tool);
         pw_bld.write_network_id(fence_oid);
         pw_bld.write_network_id(0);
         pw_bld.write_int(0);
@@ -12491,6 +12538,7 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_bld.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
     }
+    assert_eq!(coord.base_structures[&fence_nid].attached_materials["nail"], 0);
     assert!(coord.item_health.get(&hammer_nid).copied().unwrap_or(100.0) < 100.0);
     coord
         .base_structures
@@ -12681,10 +12729,11 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
 
         // 4. Create Fireplace, Fence, and loaded M4A1 + flush to players.bin & world_objects.bin.
         let (_fp_nid, fp_oid) = spawn_item(&mut coord, "Fireplace", fp_pos);
+        let (_, matches_oid) = spawn_item(&mut coord, "Matchbox", fp_pos);
         let mut pw_ign = ParamsWriter::new();
         pw_ign.write_int(1);
-        pw_ign.write_int(132);
-        pw_ign.write_network_id(0);
+        pw_ign.write_int(133);
+        pw_ign.write_network_id(matches_oid);
         pw_ign.write_network_id(fp_oid);
         pw_ign.write_network_id(0);
         pw_ign.write_int(0);
@@ -12693,11 +12742,13 @@ fn medical_diseases_splint_restraint_and_extended_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_ign.into_bytes(), p0.source, &journal);
         advance_and_tick(&mut coord, &mut input, 3_000);
 
-        let (_fn_nid, fn_oid) = spawn_item(&mut coord, "Fence", fence_pos);
+        let (fn_nid, fn_oid) = spawn_item(&mut coord, "Fence", fence_pos);
+        let (_, pliers) = spawn_item(&mut coord, "Pliers", pos);
+        coord.base_structures.insert(fn_nid, funded_fence(fn_oid, fence_pos));
         let mut pw_bld = ParamsWriter::new();
         pw_bld.write_int(1);
         pw_bld.write_int(154);
-        pw_bld.write_network_id(0);
+        pw_bld.write_network_id(pliers);
         pw_bld.write_network_id(fn_oid);
         pw_bld.write_network_id(0);
         pw_bld.write_int(0);
@@ -14497,6 +14548,9 @@ fn p2_wave2_explosives_crafting_locks_cargo_and_autosave() {
         (nid, oid)
     };
     let (fence_nid, fence_oid) = spawn_at(&mut coord, "Fence", p0_pos);
+    let mut st = funded_fence(fence_oid, p0_pos);
+    st.construct("wall_gate", "pliers", false).unwrap();
+    coord.base_structures.insert(fence_nid, st);
     let (lock_nid, lock_oid) = spawn_at(&mut coord, "CombinationLock4", p0_pos);
     let mut pw_lock = ParamsWriter::new();
     pw_lock.write_int(1);

@@ -25,7 +25,7 @@ pub struct CraftIngredientInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CraftExecutionOutcome {
     pub recipe_id: i32,
-    pub recipe_name: &'static str,
+    pub recipe_name: String,
     pub output_classname: String,
     pub output_count: u16,
     pub output_quantity: Option<f32>,
@@ -37,18 +37,28 @@ pub struct CraftExecutionOutcome {
     pub damage_b_hp: f32,
 }
 
+mod catalog;
+pub use catalog::RecipeCatalog;
+
 const KNIFE_OR_BLADE_TOKENS: &[&str] = &[
-    "knife",
-    "blade",
+    "kitchenknife",
+    "huntingknife",
+    "combatknife",
+    "steakknife",
+    "stoneknife",
+    "boneknife",
+    "crudemachete",
+    "orientalmachete",
     "machete",
     "kukri",
-    "fange",
-    "bayonet",
+    "fangeknife",
     "cleaver",
     "sickle",
-    "sword",
     "screwdriver",
-    "axe",
+    "firefighteraxe",
+    "woodaxe",
+    "hatchet",
+    "knife",
 ];
 
 const CLOTHING_FOR_RAGS_TOKENS: &[&str] = &[
@@ -56,40 +66,161 @@ const CLOTHING_FOR_RAGS_TOKENS: &[&str] = &[
     "shirt",
     "hoodie",
     "jacket",
-    "coat",
+    "raincoat",
+    "tracksuitjacket",
+    "fieldjacket",
+    "huntingjacket",
     "sweater",
     "blouse",
     "dress",
     "skirt",
     "jeans",
     "pants",
-    "trousers",
+    "cargopants",
+    "tracksuitpants",
+    "hunterpants",
     "shorts",
     "bandana",
-    "burlap",
     "armband",
-    "usanka",
-    "cap",
-    "beanie",
+    "ushanka",
+    "baseballcap",
+    "beaniehat",
     "balaclava",
+    "balaclava3holes",
+    "woolcoat",
 ];
 
-/// Vanilla `1.30.164446` crafting recipes indexed by `PluginRecipesManagerBase` `recipe_id`
-/// (`scripts.pbo` `RegisterRecipies`).
-pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
+const KINDLING: &[&str] = &[
+    "oakbark",
+    "birchbark",
+    "palmbark",
+    "bark_oak",
+    "bark_birch",
+    "bark_palm",
+    "rag",
+    "paper",
+    "giftwrappaper",
+    "bandagedressing",
+    "itembook",
+];
+
+const fn combine(
+    id: i32,
+    name: &'static str,
+    a: &'static [&'static str],
+    qa: f32,
+    b: &'static [&'static str],
+    qb: f32,
+    output: &'static str,
+) -> CraftingRecipe {
     CraftingRecipe {
-        id: 1,
-        name: "CraftFireplace",
-        input_a_tokens: &["woodenstick", "oakbark", "birchbark", "palmbark", "rag", "paper", "bandagedressing"],
-        input_b_tokens: &["woodenstick", "oakbark", "birchbark", "palmbark", "rag", "paper", "bandagedressing"],
-        consume_a_qty: 1.0,
-        damage_a_hp: 0.0,
-        consume_b_qty: 1.0,
-        damage_b_hp: 0.0,
-        output_classname: "Fireplace",
+        id,
+        name,
+        input_a_tokens: a,
+        input_b_tokens: b,
+        consume_a_qty: qa,
+        consume_b_qty: qb,
+        damage_a_hp: 0.,
+        damage_b_hp: 0.,
+        output_classname: output,
         output_count: 1,
         output_quantity: None,
-    },
+    }
+}
+
+/// Built-in rules. The installed registration table determines the wire IDs when available.
+pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
+    combine(0, "CraftTorch", &["rag"], 1., &["woodenstick"], 1., "Torch"),
+    combine(
+        1,
+        "CraftFireplace",
+        &["woodenstick", "firewood"],
+        1.,
+        KINDLING,
+        1.,
+        "Fireplace",
+    ),
+    combine(
+        2,
+        "CraftLongTorch",
+        &["rag"],
+        1.,
+        &["longwoodenstick"],
+        1.,
+        "LongTorch",
+    ),
+    combine(
+        9,
+        "CraftGhillieHood",
+        &["burlapstrip"],
+        2.,
+        &["netting"],
+        1.,
+        "GhillieHood_Tan",
+    ),
+    combine(
+        13,
+        "CraftGhillieBushrag",
+        &["burlapstrip"],
+        4.,
+        &["netting"],
+        2.,
+        "GhillieBushrag_Tan",
+    ),
+    combine(
+        15,
+        "CraftGhillieTop",
+        &["burlapstrip"],
+        6.,
+        &["netting"],
+        3.,
+        "GhillieTop_Tan",
+    ),
+    combine(
+        17,
+        "CraftGhillieSuit",
+        &["burlapstrip"],
+        10.,
+        &["netting"],
+        4.,
+        "GhillieSuit_Tan",
+    ),
+    combine(
+        25,
+        "CraftBoneHook",
+        KNIFE_OR_BLADE_TOKENS,
+        0.,
+        &["bone"],
+        1.,
+        "BoneHook",
+    ),
+    combine(
+        26,
+        "CraftWoodenHook",
+        KNIFE_OR_BLADE_TOKENS,
+        0.,
+        &["woodenstick"],
+        1.,
+        "WoodenHook",
+    ),
+    combine(
+        29,
+        "CraftCourierBag",
+        &["burlapsack"],
+        1.,
+        &["rope"],
+        1.,
+        "CourierBag",
+    ),
+    combine(
+        30,
+        "CraftImprovisedBag",
+        &["courierbag"],
+        1.,
+        &["woodenstick"],
+        3.,
+        "ImprovisedBag",
+    ),
     CraftingRecipe {
         id: 4,
         name: "SharpenLongStick",
@@ -117,7 +248,7 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
         output_quantity: None,
     },
     CraftingRecipe {
-        id: 22,
+        id: 20,
         name: "CraftRagRope",
         input_a_tokens: &["rag"],
         input_b_tokens: &["rag"],
@@ -130,7 +261,7 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
         output_quantity: None,
     },
     CraftingRecipe {
-        id: 33,
+        id: 27,
         name: "CraftBurlapStrips",
         input_a_tokens: KNIFE_OR_BLADE_TOKENS,
         input_b_tokens: &["burlapsack"],
@@ -143,7 +274,7 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
         output_quantity: None,
     },
     CraftingRecipe {
-        id: 49,
+        id: 43,
         name: "SplitLongWoodenStick",
         input_a_tokens: KNIFE_OR_BLADE_TOKENS,
         input_b_tokens: &["longwoodenstick"],
@@ -152,7 +283,7 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
         consume_b_qty: 1.0,
         damage_b_hp: 0.0,
         output_classname: "WoodenStick",
-        output_count: 3,
+        output_count: 1,
         output_quantity: Some(3.0),
     },
     CraftingRecipe {
@@ -171,7 +302,7 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
     CraftingRecipe {
         id: 54,
         name: "CraftHandDrillKit",
-        input_a_tokens: &["oakbark", "birchbark", "palmbark"],
+        input_a_tokens: &["oakbark", "bark_oak", "palmbark", "bark_palm"],
         input_b_tokens: &["woodenstick"],
         consume_a_qty: 1.0,
         damage_a_hp: 0.0,
@@ -184,7 +315,7 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
     CraftingRecipe {
         id: 55,
         name: "CraftHandDrillKitBirch",
-        input_a_tokens: &["birchbark"],
+        input_a_tokens: &["birchbark", "bark_birch"],
         input_b_tokens: &["woodenstick"],
         consume_a_qty: 1.0,
         damage_a_hp: 0.0,
@@ -224,10 +355,46 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
         id: 74,
         name: "OpenCan",
         input_a_tokens: &[
-            "canopener", "knife", "machete", "bayonet", "screwdriver", "axe", "pickaxe", "shovel",
-            "crowbar", "hammer", "pipe", "wrench", "smallstone",
+            "canopener",
+            "knife",
+            "kitchenknife",
+            "huntingknife",
+            "combatknife",
+            "steakknife",
+            "stoneknife",
+            "boneknife",
+            "hatchet",
+            "machete",
+            "bayonet",
+            "screwdriver",
+            "axe",
+            "pickaxe",
+            "shovel",
+            "crowbar",
+            "hammer",
+            "pipe",
+            "wrench",
+            "smallstone",
         ],
-        input_b_tokens: &["tacticalbaconcan", "bakedbeanscan", "peachescan", "spaghettican", "sardinescan", "tunacan", "pate", "lunchmeat"],
+        input_b_tokens: &[
+            "tacticalbaconcan",
+            "bakedbeanscan",
+            "peachescan",
+            "spaghettican",
+            "sardinescan",
+            "tunacan",
+            "pate",
+            "lunchmeat",
+            "unknownfoodcan",
+            "dogfoodcan",
+            "catfoodcan",
+            "porkcan",
+            "crabcan",
+            "halvacan",
+            "sarmacan",
+            "pajka",
+            "brisketspread",
+        ],
         consume_a_qty: 0.0,
         damage_a_hp: 3.0,
         consume_b_qty: 1.0,
@@ -370,32 +537,28 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
 
 fn matches_tokens(classname: &str, tokens: &[&str]) -> bool {
     let low = classname.trim().to_ascii_lowercase();
-    !low.is_empty() && tokens.iter().any(|tok| low.contains(tok))
-}
-
-fn opened_can_classname(closed_can: &str) -> (String, f32) {
-    let low = closed_can.trim().to_ascii_lowercase();
-    if low == "sardinescan" {
-        ("SardinesCan_Opened".to_owned(), 100.0)
-    } else if low == "tunacan" {
-        ("TunaCan_Opened".to_owned(), 250.0)
-    } else if low == "bakedbeanscan" {
-        ("BakedBeansCan_Opened".to_owned(), 400.0)
-    } else if low == "peachescan" {
-        ("PeachesCan_Opened".to_owned(), 400.0)
-    } else if low == "spaghettican" {
-        ("SpaghettiCan_Opened".to_owned(), 400.0)
-    } else if low == "pate" {
-        ("Pate_Opened".to_owned(), 200.0)
-    } else if low == "lunchmeat" {
-        ("Lunchmeat_Opened".to_owned(), 200.0)
-    } else {
-        ("TacticalBaconCan_Opened".to_owned(), 400.0)
+    if tokens.contains(&low.as_str()) {
+        return true;
     }
+    tokens == CLOTHING_FOR_RAGS_TOKENS
+        && low
+            .split_once('_')
+            .is_some_and(|(base, color)| tokens.contains(&base) && !color.is_empty())
 }
 
 pub fn lookup_recipe_by_id(recipe_id: i32) -> Option<&'static CraftingRecipe> {
     CRAFTING_RECIPES.iter().find(|r| r.id == recipe_id)
+}
+
+impl CraftIngredientInput {
+    fn sufficient(&self, cost: f32) -> bool {
+        let qty = self.quantity.unwrap_or(1.);
+        self.health_hp.is_finite()
+            && self.health_hp > 0.
+            && qty.is_finite()
+            && qty > 0.
+            && qty >= cost
+    }
 }
 
 pub fn execute_crafting(
@@ -403,73 +566,122 @@ pub fn execute_crafting(
     a: Option<&CraftIngredientInput>,
     b: Option<&CraftIngredientInput>,
 ) -> Option<CraftExecutionOutcome> {
-    let a_cls = a.map(|x| x.classname.as_str()).unwrap_or("");
-    let b_cls = b.map(|x| x.classname.as_str()).unwrap_or("");
-
-    let (recipe, swapped) = if let Some(id) = recipe_id
-        && let Some(rec) = lookup_recipe_by_id(id)
-    {
-        let sw = !a_cls.is_empty()
-            && !b_cls.is_empty()
-            && !matches_tokens(a_cls, rec.input_a_tokens)
-            && matches_tokens(a_cls, rec.input_b_tokens)
-            && matches_tokens(b_cls, rec.input_a_tokens);
-        (rec, sw)
-    } else {
-        // Infer recipe from input pair when explicit recipe_id is absent or unrecognized.
-        let mut found = None;
-        for rec in CRAFTING_RECIPES {
-            if matches_tokens(a_cls, rec.input_a_tokens) && matches_tokens(b_cls, rec.input_b_tokens) {
-                found = Some((rec, false));
-                break;
-            }
-            if matches_tokens(a_cls, rec.input_b_tokens) && matches_tokens(b_cls, rec.input_a_tokens) {
-                found = Some((rec, true));
-                break;
-            }
-        }
-        found?
-    };
-
-    let (output_classname, output_quantity) = if recipe.id == 74 {
-        let can_name = if swapped { a_cls } else { b_cls };
-        let (opened, qty) = opened_can_classname(can_name);
-        (opened, Some(qty))
-    } else {
-        (recipe.output_classname.to_owned(), recipe.output_quantity)
-    };
-
-    let (consume_a_qty, damage_a_hp, consume_b_qty, damage_b_hp) = if swapped {
-        (
-            recipe.consume_b_qty,
-            recipe.damage_b_hp,
-            recipe.consume_a_qty,
-            recipe.damage_a_hp,
-        )
-    } else {
-        (
-            recipe.consume_a_qty,
-            recipe.damage_a_hp,
-            recipe.consume_b_qty,
-            recipe.damage_b_hp,
-        )
-    };
-
-    let consume_all_a = consume_a_qty > 0.0 && a.and_then(|x| x.quantity).is_none();
-    let consume_all_b = consume_b_qty > 0.0 && b.and_then(|x| x.quantity).is_none();
-
+    let (a, b) = (a?, b?);
+    let mut candidates = CRAFTING_RECIPES
+        .iter()
+        .filter(|r| recipe_id.is_none_or(|id| id == r.id))
+        .filter_map(|r| {
+            [(a, b, false), (b, a, true)]
+                .into_iter()
+                .find_map(|(x, y, swapped)| {
+                    (matches_tokens(&x.classname, r.input_a_tokens)
+                        && matches_tokens(&y.classname, r.input_b_tokens)
+                        && x.sufficient(r.consume_a_qty)
+                        && y.sufficient(r.consume_b_qty))
+                    .then_some((r, swapped))
+                })
+        });
+    let (r, swapped) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let (mut x, mut y) = (
+        (r.consume_a_qty, r.damage_a_hp),
+        (r.consume_b_qty, r.damage_b_hp),
+    );
+    if swapped {
+        std::mem::swap(&mut x, &mut y);
+    }
+    let mut output_classname = r.output_classname.to_owned();
+    let mut output_quantity = r.output_quantity;
+    if r.name == "OpenCan" {
+        let can = if swapped { a } else { b };
+        let name = [
+            "SardinesCan",
+            "TunaCan",
+            "BakedBeansCan",
+            "PeachesCan",
+            "SpaghettiCan",
+            "Pate",
+            "Lunchmeat",
+            "TacticalBaconCan",
+            "UnknownFoodCan",
+            "DogFoodCan",
+            "CatFoodCan",
+            "PorkCan",
+            "CrabCan",
+            "HalvaCan",
+            "SarmaCan",
+            "Pajka",
+            "BrisketSpread",
+        ]
+        .into_iter()
+        .find(|n| can.classname.eq_ignore_ascii_case(n))?;
+        output_classname = format!("{name}_Opened");
+        output_quantity = Some(match name {
+            "SardinesCan" => 100.,
+            "TunaCan" => 250.,
+            "BakedBeansCan" | "PeachesCan" | "SpaghettiCan" | "TacticalBaconCan"
+            | "UnknownFoodCan" => 400.,
+            _ => 200.,
+        });
+    }
+    let whole = matches!(
+        r.name,
+        "CraftSalineBagIV"
+            | "CraftBloodBagIV"
+            | "PrepareCarp"
+            | "PrepareMackerel"
+            | "PrepareChicken"
+            | "CraftGutsRope"
+            | "CraftRag"
+    );
     Some(CraftExecutionOutcome {
-        recipe_id: recipe.id,
-        recipe_name: recipe.name,
+        recipe_id: r.id,
+        recipe_name: r.name.into(),
         output_classname,
-        output_count: recipe.output_count,
+        output_count: r.output_count,
         output_quantity,
-        consume_a_qty,
-        consume_all_a,
-        damage_a_hp,
-        consume_b_qty,
-        consume_all_b,
-        damage_b_hp,
+        consume_a_qty: x.0,
+        consume_all_a: x.0 > 0. && (a.quantity.is_none() || whole),
+        damage_a_hp: x.1,
+        consume_b_qty: y.0,
+        consume_all_b: y.0 > 0. && (b.quantity.is_none() || whole),
+        damage_b_hp: y.1,
+    })
+}
+
+/// Single-item actions have their own action IDs, independent of recipe registration.
+pub fn craft_from_action(id: i32, input: &CraftIngredientInput) -> Option<CraftExecutionOutcome> {
+    let (class, cost, result) = match id {
+        65 => ("rag", 2., "HandsCover_Improvised"),
+        66 => ("rag", 2., "HeadCover_Improvised"),
+        67 => ("rag", 2., "FeetCover_Improvised"),
+        68 => ("rag", 1., "FaceCover_Improvised"),
+        69 => ("rag", 6., "TorsoCover_Improvised"),
+        70 => ("rag", 6., "LegsCover_Improvised"),
+        71 => ("rag", 1., "EyePatch_Improvised"),
+        72 => ("rope", 1., "RopeBelt"),
+        73 => ("ropebelt", 1., "Rope"),
+        74 => ("bone", 2., "BoneKnife"),
+        75 => ("rag", 1., "Armband_White"),
+        _ => return None,
+    };
+    if !input.classname.eq_ignore_ascii_case(class) || !input.sufficient(cost) {
+        return None;
+    }
+    Some(CraftExecutionOutcome {
+        recipe_id: -1,
+        recipe_name: result.into(),
+        output_classname: result.into(),
+        output_count: 1,
+        output_quantity: None,
+        consume_a_qty: cost,
+        consume_all_a: input.quantity.is_none(),
+        damage_a_hp: 0.,
+        consume_b_qty: 0.,
+        consume_all_b: false,
+        damage_b_hp: 0.,
     })
 }
 
@@ -522,7 +734,8 @@ mod tests {
             quantity: Some(10.0),
             health_hp: 100.0,
         };
-        let crate_out = execute_crafting(None, Some(&nail), Some(&plank)).expect("CraftWoodenCrate");
+        let crate_out =
+            execute_crafting(None, Some(&nail), Some(&plank)).expect("CraftWoodenCrate");
         assert_eq!(crate_out.output_classname, "WoodenCrate");
         assert_eq!(crate_out.consume_a_qty, 16.0);
         assert_eq!(crate_out.consume_b_qty, 8.0);
@@ -545,5 +758,64 @@ mod tests {
         assert_eq!(out.output_quantity, Some(100.0));
         assert!(out.consume_all_a);
         assert!(out.damage_b_hp > 0.0);
+    }
+
+    #[test]
+    fn recipes_require_valid_inputs_even_for_known_ids() {
+        let input = |name: &str, quantity| CraftIngredientInput {
+            classname: name.into(),
+            health_hp: 100.,
+            quantity,
+        };
+        let rag = input("Rag", Some(6.));
+        let stick = input("WoodenStick", Some(6.));
+        assert!(execute_crafting(Some(109), None, None).is_none());
+        assert!(execute_crafting(Some(109), Some(&rag), Some(&stick)).is_none());
+        assert!(execute_crafting(Some(999), Some(&rag), Some(&stick)).is_none());
+        assert!(execute_crafting(None, Some(&rag), Some(&stick)).is_none());
+        for bad in [None, Some(3.), Some(f32::NAN), Some(f32::INFINITY)] {
+            assert!(execute_crafting(Some(52), Some(&input("Rag", bad)), Some(&stick)).is_none());
+        }
+        for bad in ["RaggedBag", "Rag_Used", "CraftedRag"] {
+            assert!(
+                execute_crafting(Some(52), Some(&input(bad, Some(6.))), Some(&stick)).is_none()
+            );
+        }
+        let mut tool = input("KitchenKnife", None);
+        let fish = input("Carp", Some(200.));
+        let fillet = execute_crafting(Some(69), Some(&tool), Some(&fish)).unwrap();
+        assert!(fillet.consume_all_b);
+        assert!(
+            execute_crafting(
+                Some(69),
+                Some(&tool),
+                Some(&input("CarpFilletMeat", Some(200.)))
+            )
+            .is_none()
+        );
+        tool.health_hp = 0.;
+        assert!(execute_crafting(Some(69), Some(&tool), Some(&fish)).is_none());
+        assert!(craft_from_action(65, &input("Rag", Some(1.))).is_none());
+        assert_eq!(craft_from_action(65, &rag).unwrap().consume_a_qty, 2.);
+    }
+
+    #[test]
+    fn builtins_have_unique_ids_and_work_in_both_orders() {
+        let mut ids = std::collections::HashSet::new();
+        for rule in CRAFTING_RECIPES {
+            assert!(ids.insert(rule.id));
+            let input = |name: &str| CraftIngredientInput {
+                classname: name.into(),
+                health_hp: 100.,
+                quantity: Some(99.),
+            };
+            let a = input(rule.input_a_tokens[0]);
+            let b = input(rule.input_b_tokens[0]);
+            let forward = execute_crafting(Some(rule.id), Some(&a), Some(&b)).unwrap();
+            let reverse = execute_crafting(Some(rule.id), Some(&b), Some(&a)).unwrap();
+            assert_eq!(forward.output_classname, reverse.output_classname);
+            assert_eq!(forward.consume_a_qty, reverse.consume_b_qty);
+            assert_eq!(forward.damage_a_hp, reverse.damage_b_hp);
+        }
     }
 }
