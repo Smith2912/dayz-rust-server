@@ -958,3 +958,163 @@ class Missions {
         })
     ));
 }
+
+#[test]
+fn mission_economy_loads_declared_files_and_merges_partial_overrides_in_order() {
+    let tmp = TempDirGuard::new("mission_economy");
+    let root = tmp.path();
+    let dir = root.join("mpmissions/dayzOffline.chernarusplus");
+    fs::create_dir_all(dir.join("db")).unwrap();
+    fs::create_dir_all(dir.join("extra")).unwrap();
+    fs::write(
+        root.join("serverDZ.cfg"),
+        format!("{BASE_SERVER_CFG}\nenableCfgGameplayFile = 1;"),
+    )
+    .unwrap();
+    let write = |file: &str, text: &str| fs::write(dir.join(file), text).unwrap();
+    write("db/types.xml", BASE_TYPES_XML);
+    write("cfgplayerspawnpoints.xml", BASE_SPAWNS_XML);
+    write(
+        "cfglimitsdefinition.xml",
+        r#"<lists><categories><category name="tools"/></categories></lists>"#,
+    );
+    write(
+        "cfglimitsdefinitionuser.xml",
+        r#"<user_lists><usageflags><user name="Aid"><usage name="Medic"/><usage name="Town"/></user></usageflags></user_lists>"#,
+    );
+    write(
+        "cfgenvironment.xml",
+        r#"<env><territories><file path="extra/cat_territories.xml"/></territories></env>"#,
+    );
+    write(
+        "extra/cat_territories.xml",
+        r#"<territory-type><territory color="1"><zone name="Rest" smin="0" smax="1" dmin="0" dmax="1" x="1" z="2" r="3"/></territory></territory-type>"#,
+    );
+    write(
+        "db/globals.xml",
+        r#"<variables><var name="LootDamageMin" type="1" value="0"/><var name="LootDamageMax" type="1" value="0.6"/></variables>"#,
+    );
+    write(
+        "cfgspawnabletypes.xml",
+        r#"<spawnabletypes><type name="Bag"><damage min="0.1" max="0.5"/><hoarder/><cargo><item name="Apple" chance="1"/></cargo><attachments preset="Kit"/></type></spawnabletypes>"#,
+    );
+    write(
+        "db/events.xml",
+        r#"<events><event name="StaticTrain">
+        <nominal>2</nominal><min>1</min><max>3</max><lifetime>600</lifetime><restock>30</restock>
+        <saferadius>10</saferadius><distanceradius>20</distanceradius><cleanupradius>25</cleanupradius>
+        <flags deletable="1" init_random="0" remove_damaged="0"/><position>fixed</position><limit>child</limit><active>1</active>
+        <children><child type="Box" min="1" max="2" lootmin="1" lootmax="3"/></children>
+    </event></events>"#,
+    );
+    write(
+        "cfgeventspawns.xml",
+        r#"<eventposdef><event name="StaticTrain"><zone r="5"/><pos x="1" y="10" z="2" group="Freight" a="90"/></event></eventposdef>"#,
+    );
+    write(
+        "cfgeventgroups.xml",
+        r#"<eventgroupdef><group name="Freight"><child x="2" z="1" type="Box" deloot="1" lootmin="1" lootmax="2"/></group></eventgroupdef>"#,
+    );
+    write(
+        "cfgEffectArea.json",
+        r#"{"Areas":[{"AreaName":"Fog","Data":{"Pos":[12,0,15],"Radius":45}}],"SafePositions":[[0,10]]}"#,
+    );
+    write(
+        "cfgundergroundtriggers.json",
+        r#"{"Triggers":[{"Position":[12,0,15],"Size":[10,6,4],"Orientation":[90,0,0]}]}"#,
+    );
+    write(
+        "cfggameplay.json",
+        r#"{"version":1,"WorldsData":{"environmentMinTemps":[1,2,3,4,5,6,7,8,9,10,11,12],"environmentMaxTemps":[11,12,13,14,15,16,17,18,19,20,21,22]}}"#,
+    );
+    write(
+        "cfgeconomycore.xml",
+        r#"<economycore><ce folder="extra">
+        <file name="types.xml" type="types"/><file name="events.xml" type="events"/>
+        <file name="late.xml" type="events"/><file name="items.xml" type="spawnabletypes"/>
+        <file name="globals.xml" type="globals"/>
+    </ce></economycore>"#,
+    );
+    write(
+        "extra/types.xml",
+        r#"<types><type name="BandageDressing"><usage user="Aid"/><flags deloot="1"/></type></types>"#,
+    );
+    write(
+        "extra/events.xml",
+        r#"<events><event name="StaticTrain"><lifetime>20</lifetime><flags init_random="1"/><children><child type="Box" lootmax="5"/></children></event></events>"#,
+    );
+    write(
+        "extra/late.xml",
+        r#"<events><event name="StaticTrain"><lifetime>60</lifetime></event></events>"#,
+    );
+    write(
+        "extra/items.xml",
+        r#"<spawnabletypes><type name="Bag"><damage max="0.4"/><cargo/></type></spawnabletypes>"#,
+    );
+    write(
+        "extra/globals.xml",
+        r#"<variables><var name="LootDamageMin" value="0.25"/></variables>"#,
+    );
+    let load = || DedicatedServerConfig::load_from_server_root(root, DedicatedCliArgs::default());
+    let cfg = load().unwrap();
+    let ce = cfg.mission_economy();
+    assert_eq!(ce.global("LootDamageMin", 0.), 0.25);
+    assert_eq!(ce.limits["category"], ["tools"]);
+    assert_eq!(ce.sites["StaticTrain"][0].y, Some(10.));
+    assert!(ce.groups["Freight"][0].deloot);
+    assert_eq!(ce.areas[0].radius, 45.);
+    assert!(ce.underground[0].contains([12., 0., 19.]));
+    assert!(!ce.underground[0].contains([16., 0., 15.]));
+    assert_eq!(ce.ambient_temp(3, 14.), Some(13.));
+    assert_eq!(cfg.wildlife_territories()[0].0, "cat");
+    let ty = cfg.types_db().get("BandageDressing").unwrap();
+    assert_eq!(ty.usages, ["Medic", "Town"]);
+    assert!(ty.flags.deloot && ty.flags.count_in_map);
+    let bag = cfg.spawnable_types().get("Bag").unwrap();
+    assert!(bag.hoarder && bag.cargo.is_empty());
+    assert_eq!(bag.attachments[0].preset.as_deref(), Some("Kit"));
+    assert_eq!((bag.damage_min, bag.damage_max), (Some(0.1), Some(0.4)));
+    let train = cfg.events_config().get("StaticTrain").unwrap();
+    assert!(train.flags.deletable && train.flags.init_random);
+    assert_eq!((train.lifetime, train.restock), (60, 30));
+    assert_eq!(
+        (train.children[0].loot_min, train.children[0].loot_max),
+        (1, 5)
+    );
+
+    for (path, bad) in [
+        (
+            "cfgenvironment.xml",
+            r#"<env><territories><file path="..\escape.xml"/></territories></env>"#,
+        ),
+        (
+            "cfgeventspawns.xml",
+            r#"<eventposdef><event name="Bad"><pos x="NaN" z="1"/></event></eventposdef>"#,
+        ),
+        (
+            "extra/items.xml",
+            r#"<spawnabletypes><type name="Bag"><damage max="0.01"/></type></spawnabletypes>"#,
+        ),
+        (
+            "extra/late.xml",
+            r#"<events><event name="Unknown"><active>1</active></event></events>"#,
+        ),
+        (
+            "cfgEffectArea.json",
+            r#"{"Areas":[{"Data":{"Radius":-1}}]}"#,
+        ),
+        (
+            "cfgundergroundtriggers.json",
+            r#"{"Triggers":[{"Size":[1,0,1],"Position":[0,0,0]}]}"#,
+        ),
+        (
+            "cfggameplay.json",
+            r#"{"WorldsData":{"environmentMinTemps":[0]}}"#,
+        ),
+    ] {
+        let original = fs::read_to_string(dir.join(path)).unwrap();
+        write(path, bad);
+        assert!(load().is_err(), "{path}");
+        write(path, &original);
+    }
+}

@@ -1,0 +1,908 @@
+//! Authoritative item interactions. Object ids are bound at action start and
+//! checked again at completion, including after hand changes and disconnects.
+use super::super::action_manager::{consumable_from_classname, lookup_action_meta};
+use super::*;
+use dayz_world::traversal::Feature;
+
+#[derive(Default, Debug)]
+pub(super) struct FieldState {
+    pub(super) food_stages: HashMap<u64, FoodStageType>,
+    pub(super) blood: HashMap<u64, BloodType>,
+    pub(super) contaminated: HashSet<u64>,
+    buried: HashMap<u64, u64>,
+    traps: HashMap<u64, u64>,
+    pub(super) deployed: HashSet<u64>,
+    plots: HashMap<u64, [Option<Crop>; 9]>,
+    harvested: HashMap<u64, u64>,
+}
+
+use super::super::field_rules::{Crop, transfer};
+
+impl FieldState {
+    pub(super) fn locked(&self, oid: u64) -> bool {
+        self.buried.contains_key(&oid)
+            || self.deployed.contains(&oid)
+            || self.plots.contains_key(&oid)
+    }
+    pub(super) fn remove(&mut self, oid: u64) {
+        self.food_stages.remove(&oid);
+        self.blood.remove(&oid);
+        self.contaminated.remove(&oid);
+        self.buried.remove(&oid);
+        self.deployed.remove(&oid);
+        self.traps.remove(&oid);
+        self.plots.remove(&oid);
+    }
+}
+
+pub(super) fn warmth(low: &str) -> Option<f32> {
+    if low.contains("jacket") || low.contains("coat") {
+        Some(0.42)
+    } else if low.contains("shirt") || low.contains("hoodie") || low.contains("sweater") {
+        Some(0.25)
+    } else if low.contains("pants") || low.contains("jeans") || low.contains("trousers") {
+        Some(0.22)
+    } else if ["gloves", "boots", "shoes", "hat", "cap", "balaclava"]
+        .iter()
+        .any(|s| low.contains(s))
+    {
+        Some(0.09)
+    } else {
+        None
+    }
+}
+
+fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+    (a[0] - b[0]).hypot(a[2] - b[2]).hypot(a[1] - b[1]) <= 3.0
+}
+
+pub(super) fn vessel(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "canteen" | "waterbottle" | "pot"
+    )
+}
+
+impl Stage4Coordinator {
+    pub(super) fn patient(
+        &self,
+        actor: SessionId,
+        id: i32,
+        target: Option<u64>,
+    ) -> Option<SessionId> {
+        if !lookup_action_meta(id)?.has_target {
+            return Some(actor);
+        }
+        let p = self.sessions.get(&actor)?.spawn_pos;
+        let oid = target.filter(|&o| o != 0)?;
+        let other = self
+            .sessions
+            .values()
+            .find(|s| s.world_object_id == Some(oid) && s.session != actor)?;
+        (close(p, other.spawn_pos) && self.enforce_mission.player_sim(&other.uid)?.is_alive())
+            .then_some(other.session)
+    }
+
+    pub(super) fn field_item_blocked(&self, oid: u64) -> bool {
+        if self.field.locked(oid) {
+            return true;
+        }
+        let registry = self.world_runtime.registry();
+        registry
+            .get_by_object_id(oid)
+            .and_then(|obj| self.root_entity_of(obj.net_id))
+            .and_then(|(nid, _, _)| registry.get(nid))
+            .is_some_and(|root| {
+                self.field.buried.contains_key(&root.object_id)
+                    || self.throws.contains_key(&root.net_id)
+            })
+    }
+
+    pub(super) fn accessible(&self, sid: SessionId, oid: u64) -> Option<(NetId, String)> {
+        let s = self.sessions.get(&sid)?;
+        let obj = self.world_runtime.registry().get_by_object_id(oid)?;
+        let (root, kind, pos) = self.root_entity_of(obj.net_id)?;
+        let root_oid = self.world_runtime.registry().get(root)?.object_id;
+        if kind == EntityKind::DayZPlayer {
+            if Some(root) != s.world_net_id {
+                return None;
+            }
+        } else if !close(s.spawn_pos, pos)
+            || self.field.buried.contains_key(&root_oid)
+            || self.throws.contains_key(&root)
+        {
+            return None;
+        }
+        if obj.kind != EntityKind::Item || obj.is_destroyed {
+            return None;
+        }
+        Some((obj.net_id, obj.shape.to_ascii_lowercase()))
+    }
+
+    pub(super) fn can_act(&self, sid: SessionId, id: i32) -> bool {
+        self.sessions
+            .get(&sid)
+            .and_then(|s| self.enforce_mission.player_sim(&s.uid))
+            .is_some_and(|s| s.is_alive() && !s.is_unconscious && (!s.is_restrained || id == 123))
+    }
+
+    // Both instantaneous and timed actions use this check. Never infer a
+    // patient from an invalid network id or substitute a new item mid-action.
+    pub(super) fn validate_use(
+        &self,
+        sid: SessionId,
+        id: i32,
+        kind: ResolvedActionKind,
+        item: Option<u64>,
+        target: Option<u64>,
+        hit: Option<[f32; 3]>,
+    ) -> bool {
+        use ResolvedActionKind::*;
+        if !self.can_act(sid, id) {
+            return false;
+        }
+        let p = self.sessions[&sid].spawn_pos;
+        if kind == DrinkWaterSource && id == 159 {
+            return hit.is_some_and(|h| {
+                close(p, h)
+                    && self
+                        .water_at(h)
+                        .is_some_and(|w| w.fresh && (w.level - h[1]).abs() < 0.65)
+            });
+        }
+        if kind == DrinkWaterSource {
+            return hit.is_some_and(|h| {
+                close(p, h)
+                    && (self
+                        .static_building_colliders
+                        .features
+                        .at(Feature::Pump, h, target, 1.0)
+                        .is_some()
+                        || target
+                            .and_then(|o| self.world_runtime.registry().get_by_object_id(o))
+                            .is_some_and(|obj| {
+                                let name = obj.shape.to_ascii_lowercase();
+                                close(p, obj.position)
+                                    && (name.contains("well")
+                                        || name.contains("waterpump")
+                                        || name.contains("trough"))
+                            }))
+            });
+        }
+        if matches!(id, 215 | 216) {
+            return item
+                .and_then(|o| self.accessible(sid, o))
+                .is_some_and(|(_, tool)| tool.contains("sewingkit") || tool.contains("ducttape"))
+                && target
+                    .and_then(|o| self.accessible(sid, o))
+                    .is_some_and(|(_, name)| name.contains("tent"));
+        }
+        if matches!(kind, DropOrSwapItem { .. } | OpenItem) {
+            return item.is_some_and(|oid| {
+                !self.field_item_blocked(oid) && self.accessible(sid, oid).is_some()
+            });
+        }
+        if kind == NoOpAccepted {
+            return !matches!(id, 2 | 3 | 110..=117 | 145..=147 | 163 | 164 | 176 | 239);
+        }
+        if kind == Field {
+            if !matches!(id, 22 | 56 | 193 | 197 | 212 | 249..=251 | 257 | 258)
+                && item.and_then(|oid| self.accessible(sid, oid)).is_none()
+            {
+                return false;
+            }
+            if matches!(id,13..=15|26|57|87..=90|139|142|148|181|187|188|193|210|249..=251|257|258)
+                && target.and_then(|oid| self.accessible(sid, oid)).is_none()
+            {
+                return false;
+            }
+        }
+        if kind == EnterLadder {
+            let session = &self.sessions[&sid];
+            return session.seated_vehicle_oid.is_none()
+                && self
+                    .enforce_mission
+                    .player_sim(&session.uid)
+                    .is_some_and(|sim| sim.medical.movement_limit().is_none())
+                && self.is_near_ladder_structure(p, target);
+        }
+        if matches!(
+            kind,
+            BandageTarget
+                | ForceFeedTarget(_)
+                | Treatment
+                | GiveBloodOrSaline
+                | Splint
+                | Restrain
+                | Unrestrain
+                | CheckPulse
+        ) && self.patient(sid, id, target).is_none()
+        {
+            return false;
+        }
+        if matches!(kind, CheckPulse | Unrestrain) || id == 158 {
+            return true;
+        }
+        if !matches!(
+            kind,
+            Consumable(_)
+                | BandageTarget
+                | ForceFeedTarget(_)
+                | Treatment
+                | GiveBloodOrSaline
+                | Splint
+                | Restrain
+        ) {
+            return true;
+        }
+        let Some((nid, low)) = item.and_then(|o| self.accessible(sid, o)) else {
+            return false;
+        };
+        if self
+            .world_runtime
+            .item_quantity(nid)
+            .is_some_and(|q| q.quantity <= 0.)
+        {
+            return false;
+        }
+        match kind {
+            BandageTarget | Consumable(ConsumableEffect::Medical(_)) => {
+                consumable_from_classname(&low) == Some(ConsumableEffect::medical_bandage())
+            }
+            ForceFeedTarget(e) | Consumable(e) => consumable_from_classname(&low) == Some(e),
+            Splint => low == "splint",
+            Restrain => {
+                ["handcuffs", "rope", "ducttape", "metalwire", "barbedwire"].contains(&low.as_str())
+            }
+            GiveBloodOrSaline if matches!(id, 96 | 97) => {
+                low == "bloodbagiv" && item.is_some_and(|o| self.field.blood.contains_key(&o))
+            }
+            GiveBloodOrSaline => low == "salinebagiv",
+            Treatment => match id {
+                4 | 5 => low.contains("thermometer"),
+                6 | 7 => {
+                    low.contains("disinfect") || low.contains("iodine") || low.contains("alcohol")
+                }
+                29 | 30 => ["epinephrine", "morphine", "anticheminjector", "poxantidote"]
+                    .contains(&low.as_str()),
+                31 | 32 => low == "epinephrine",
+                33 | 34 => low == "morphine",
+                62 | 63 => {
+                    low.contains("tablet")
+                        || low.contains("vitamin")
+                        || low.contains("tetracycline")
+                }
+                92 | 93 => low.contains("defibrillator"),
+                94 | 95 => low.contains("bloodtest"),
+                100 | 101 => low == "bloodbagempty",
+                102 | 103 => low.contains("syringe") || low.contains("collectionkit"),
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+
+    pub(super) fn finish_field<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        &mut self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        sid: SessionId,
+        id: i32,
+        main: Option<u64>,
+        target: Option<u64>,
+        hit: Option<[f32; 3]>,
+        component: Option<i32>,
+        now: u64,
+    ) -> Option<()> {
+        let s = self.sessions.get(&sid)?;
+        let (p, yaw) = (s.spawn_pos, s.spawn_yaw);
+        let oid = main.unwrap_or_default();
+        let toid = target.unwrap_or_default();
+        let held = self.accessible(sid, oid);
+        let item = held.as_ref().map_or("", |(_, c)| c.as_str());
+        let other = self.accessible(sid, toid);
+        let target_name = other.as_ref().map_or("", |(_, c)| c.as_str());
+        let point = hit.filter(|&h| close(p, h));
+        let ahead = [p[0] + yaw.sin(), p[1], p[2] + yaw.cos()];
+        if hit.is_some() && point.is_none() && hit != Some([0.; 3]) {
+            return None;
+        }
+        let dig = matches!(item, "shovel" | "fieldshovel" | "pickaxe" | "farminghoe");
+        let cut = item.contains("knife") || item.contains("machete") || item == "hatchet";
+        let mut wear = 0.;
+        let mut consume = 0.;
+        let mut output = None;
+        let mut count = 1;
+        match id {
+            56 | 197 => {
+                let (nid, device) = self
+                    .world_runtime
+                    .collect_children_bfs(s.world_net_id?, MAX_INVENTORY_ITEMS)
+                    .into_iter()
+                    .filter_map(|nid| self.world_runtime.registry().get(nid))
+                    .find(|obj| {
+                        obj.shape.to_ascii_lowercase().contains("nvg")
+                            && matches!(
+                                self.world_runtime.item_location(obj.net_id),
+                                Some(
+                                    CreateLocation::Attachment { .. }
+                                        | CreateLocation::Hands { .. }
+                                )
+                            )
+                    })
+                    .map(|obj| (obj.net_id, obj.object_id))?;
+                let on = !self
+                    .active_energy_items
+                    .get(&nid)
+                    .is_some_and(|v| v.switched_on);
+                self.execute_toggle_energy_item(server, sid, Some(device), None, on, now);
+            }
+            79..=81 if item.contains("tent") || item.contains("trap") => {
+                let (nid, _) = held.as_ref()?;
+                let pos = point.unwrap_or(ahead);
+                let pos = self.snap_pos_to_terrain(pos[0], p[1], pos[2]);
+                if !close(p, pos) || self.field.locked(oid) {
+                    return None;
+                }
+                self.relocate(
+                    server,
+                    sid,
+                    *nid,
+                    CreateLocation::Ground {
+                        position: pos,
+                        quat: quat_from_yaw(yaw),
+                    },
+                    now,
+                )?;
+                self.field.deployed.insert(oid);
+                if item.contains("tent") {
+                    let shape = &self.world_runtime.registry().get(*nid)?.shape;
+                    let mut st = BaseStructureState::new(oid, shape, pos, yaw);
+                    st.has_base = true;
+                    self.save_tent(&st);
+                    self.broadcast_base_structure_sync(server, *nid, &st, Some(sid));
+                    self.base_structures.insert(*nid, st);
+                } else {
+                    self.field.traps.insert(oid, now + 300_000);
+                }
+            }
+            26 | 57 if self.field.deployed.contains(&toid) && oid != toid => {
+                let nid = held.as_ref()?.0;
+                if (id == 26 && !target_name.contains("trap"))
+                    || (id == 57 && !target_name.contains("tent"))
+                {
+                    return None;
+                }
+                let slot_id = component.filter(|&c| c >= 0)?;
+                self.relocate(
+                    server,
+                    sid,
+                    nid,
+                    CreateLocation::Attachment {
+                        parent_net_id: toid,
+                        slot_id,
+                    },
+                    now,
+                )?;
+            }
+            193 if target_name.contains("trap") => {
+                if self
+                    .world_runtime
+                    .registry()
+                    .get(other.as_ref()?.0)?
+                    .parent_net_id
+                    .is_some()
+                {
+                    return None;
+                }
+                self.field.deployed.insert(toid);
+                self.field.traps.entry(toid).or_insert(now + 300_000);
+            }
+            257 | 258 if target_name.contains("tent") => {
+                let nid = other.as_ref()?.0;
+                let st = self.base_structures.get_mut(&nid)?;
+                if id == 257 {
+                    st.is_opened = !st.is_opened;
+                    st.sync_parts_01 = i32::from(st.is_opened);
+                    let snap = st.clone();
+                    self.save_tent(&snap);
+                    self.broadcast_base_structure_sync(server, nid, &snap, Some(sid));
+                } else {
+                    if !self.world_runtime.registry().children_of(nid).is_empty() {
+                        return None;
+                    }
+                    let mut packed = self.base_structures.remove(&nid)?;
+                    packed.sync_parts_01 = 0;
+                    packed.is_opened = false;
+                    packed.has_base = false;
+                    self.broadcast_base_structure_sync(server, nid, &packed, Some(sid));
+                    if let Some(store) = self.world_store.as_mut() {
+                        store.remove(toid);
+                        self.world_store_dirty = true;
+                    }
+                    self.field.deployed.remove(&toid);
+                }
+            }
+            82..=85 | 165 | 212 => {
+                let (feature, product) = match id {
+                    82 if item.contains("axe") || item == "hatchet" => (Feature::Tree, "WoodenLog"),
+                    83 if cut || item.contains("axe") => (Feature::Bush, "LongWoodenStick"),
+                    84 | 85 if item == "pickaxe" || item == "sledgehammer" => {
+                        (Feature::Rock, "Stone")
+                    }
+                    165 if cut => (Feature::Tree, "Bark_Oak"),
+                    212 => (Feature::Bush, "WoodenStick"),
+                    _ => return None,
+                };
+                let source = self
+                    .static_building_colliders
+                    .features
+                    .at(feature, point?, target, 0.6)?
+                    .building_oid;
+                if self
+                    .field
+                    .harvested
+                    .get(&source)
+                    .is_some_and(|&until| until > now)
+                {
+                    return None;
+                }
+                self.field.harvested.insert(source, now + 60_000);
+                output = Some(product);
+                if id != 212 {
+                    wear = 4.
+                }
+            }
+            166 if dig || cut => {
+                output = Some("Worm");
+                wear = 1.
+            }
+            213 if item == "longwoodenstick" => {
+                consume = 1.;
+                output = Some("WoodenStick");
+                count = 2;
+            }
+            142 if item.contains("saw") && target_name == "woodenlog" => {
+                self.apply_item_wear_or_consume(server, sid, toid, 1., true, 0., now);
+                output = Some("WoodenPlank");
+                count = 4;
+                wear = 3.;
+            }
+            214 if item.contains("fishingrod") => {
+                let h = point?;
+                let water = self.water_at(h)?;
+                if (water.level - h[1]).abs() > 0.75 {
+                    return None;
+                }
+                output = Some(if water.fresh { "Carp" } else { "Mackerel" });
+                wear = 3.;
+            }
+            91 | 124 | 127 | 187 | 188 | 194 | 195 => {
+                if !vessel(item) {
+                    return None;
+                }
+                let nid = held.as_ref()?.0;
+                let q = self.world_runtime.item_quantity(nid)?;
+                match id {
+                    194 | 195 => self.set_volume(server, sid, nid, 0., now)?,
+                    187 | 188 => {
+                        if !vessel(target_name) || oid == toid {
+                            return None;
+                        }
+                        let second = other.as_ref()?.0;
+                        let (src, dst) = if id == 187 {
+                            (second, nid)
+                        } else {
+                            (nid, second)
+                        };
+                        let a = self.world_runtime.item_quantity(src)?;
+                        let b = self.world_runtime.item_quantity(dst)?;
+                        let (remaining, filled) = transfer(a.quantity, b.quantity, b.quantity_max)?;
+                        let dirty = self
+                            .field
+                            .contaminated
+                            .contains(&self.world_runtime.registry().get(src)?.object_id);
+                        self.set_volume(server, sid, src, remaining, now)?;
+                        self.set_volume(server, sid, dst, filled, now)?;
+                        if dirty {
+                            self.field
+                                .contaminated
+                                .insert(self.world_runtime.registry().get(dst)?.object_id);
+                        }
+                    }
+                    _ => {
+                        let h = point?;
+                        let dirty = if id == 127 {
+                            if self.environment.weather().snowfall <= 0.0 {
+                                return None;
+                            }
+                            false
+                        } else if self
+                            .static_building_colliders
+                            .features
+                            .at(Feature::Pump, h, target, 1.0)
+                            .is_some()
+                        {
+                            false
+                        } else {
+                            let w = self.water_at(h)?;
+                            if !w.fresh || (w.level - h[1]).abs() > 0.6 {
+                                return None;
+                            }
+                            true
+                        };
+                        if q.quantity >= q.quantity_max {
+                            return None;
+                        }
+                        self.set_volume(server, sid, nid, q.quantity_max, now)?;
+                        if dirty {
+                            self.field.contaminated.insert(oid);
+                        }
+                    }
+                }
+            }
+            22 | 86 if dig || id == 22 => {
+                let h = if id == 86 {
+                    point.unwrap_or(ahead)
+                } else {
+                    let h = point?;
+                    let (_, model) = self.static_building_doors.get_building(toid)?;
+                    if !model.class_name.to_ascii_lowercase().contains("greenhouse") {
+                        return None;
+                    }
+                    h
+                };
+                if self
+                    .field
+                    .plots
+                    .keys()
+                    .filter_map(|&id| self.world_runtime.registry().get_by_object_id(id))
+                    .any(|o| close(o.position, h))
+                {
+                    return None;
+                }
+                let pos = self.snap_pos_to_terrain(h[0], p[1], h[2]);
+                if !close(p, pos) || self.water_at(pos).is_some() {
+                    return None;
+                }
+                let plot = self.spawn_product("GardenPlot", pos, now)?;
+                self.field.plots.insert(plot, [None; 9]);
+                if id == 86 {
+                    wear = 3.;
+                }
+            }
+            28 if item.ends_with("seedspack") => {
+                output = Some(Crop::plant(item.strip_suffix("pack")?)?.seed);
+                consume = 1.;
+                count = 3;
+            }
+            87 if dig && other.is_some() && self.field.plots.contains_key(&toid) => {
+                self.apply_item_wear_or_consume(server, sid, toid, 1., true, 0., now);
+                wear = 2.;
+            }
+            13..=15 | 88..=90 | 148 | 249..=251 if other.is_some() => {
+                let slot = self
+                    .field
+                    .plots
+                    .get_mut(&toid)?
+                    .get_mut(usize::try_from(component.unwrap_or(0)).ok()?)?;
+                match id {
+                    13 | 14 if slot.is_none() => {
+                        *slot = Some(Crop::plant(item)?);
+                        consume = 1.;
+                    }
+                    88 | 148 if vessel(item) => {
+                        let nid = held.as_ref()?.0;
+                        let q = self.world_runtime.item_quantity(nid)?;
+                        if q.quantity < 100. || slot.as_ref()?.watered.is_some() {
+                            return None;
+                        }
+                        slot.as_mut()?.watered = Some(now);
+                        self.set_volume(server, sid, nid, q.quantity - 100., now)?;
+                    }
+                    89 if item.contains("fertilizer") || item == "lime" => {
+                        slot.as_mut()?.fertilized = true;
+                        consume = 1.;
+                    }
+                    15 | 90 if item.contains("disinfect") || item.contains("spray") => {
+                        slot.as_mut()?.treated = true;
+                        consume = 1.;
+                    }
+                    249 if slot.as_ref()?.watered.is_none() => {
+                        output = Some(slot.take()?.seed);
+                    }
+                    250 => {
+                        slot.take()?;
+                    }
+                    251 => {
+                        count = slot.as_ref()?.yield_at(now);
+                        if count == 0 {
+                            return None;
+                        }
+                        output = Some(slot.take()?.produce);
+                    }
+                    _ => return None,
+                }
+            }
+            149 | 179..=181 if warmth(item).is_some() => {
+                if id == 179 {
+                    self.water_at(point?)?;
+                }
+                if id == 180 {
+                    self.static_building_colliders.features.at(
+                        Feature::Pump,
+                        point?,
+                        target,
+                        1.,
+                    )?;
+                }
+                if id == 181 {
+                    if !vessel(target_name) {
+                        return None;
+                    }
+                    let n = other.as_ref()?.0;
+                    let q = self.world_runtime.item_quantity(n)?;
+                    if q.quantity < 100. {
+                        return None;
+                    }
+                    self.set_volume(server, sid, n, q.quantity - 100., now)?;
+                }
+                let nid = held.as_ref()?.0;
+                let wet = if id == 149 {
+                    self.world_runtime.item_wetness(nid).min(0.25)
+                } else {
+                    1.0
+                };
+                self.world_runtime.set_item_wetness(nid, wet);
+            }
+            139 if dig => {
+                let nid = other.as_ref()?.0;
+                let fp = self.fireplaces.get_mut(&nid)?;
+                if fp.is_burning || !fp.has_ashes {
+                    return None;
+                }
+                fp.has_ashes = false;
+                let snap = fp.clone();
+                self.broadcast_fireplace_sync(server, nid, &snap, Some(sid));
+                wear = 1.;
+            }
+            78 | 144 if (id == 78 && cut) || (id == 144 && dig) => {
+                let obj = self.world_runtime.registry().get_by_object_id(toid)?;
+                if !obj.is_destroyed
+                    || !close(p, obj.position)
+                    || !matches!(obj.kind, EntityKind::DayZCreature | EntityKind::DayZPlayer)
+                {
+                    return None;
+                }
+                let nid = obj.net_id;
+                if id == 78 {
+                    let low = obj.shape.to_ascii_lowercase();
+                    output = Some(if obj.kind == EntityKind::DayZPlayer {
+                        "HumanSteakMeat"
+                    } else if low.contains("hen")
+                        || low.contains("gallus")
+                        || low.contains("chicken")
+                    {
+                        "ChickenBreastMeat"
+                    } else if low.contains("boar") || low.contains("susscrofa") {
+                        "BoarSteakMeat"
+                    } else if low.contains("wolf") || low.contains("canislupus") {
+                        "WolfSteakMeat"
+                    } else if low.contains("bear") || low.contains("ursus") {
+                        "BearSteakMeat"
+                    } else if low.contains("deer")
+                        || low.contains("cervus")
+                        || low.contains("capreolus")
+                    {
+                        "DeerSteakMeat"
+                    } else if low.contains("hare") || low.contains("lepus") {
+                        "HareLegMeat"
+                    } else {
+                        return None;
+                    });
+                    count = 2;
+                }
+                for child in self.world_runtime.registry().children_of(nid).to_vec() {
+                    self.relocate(
+                        server,
+                        sid,
+                        child,
+                        CreateLocation::Ground {
+                            position: p,
+                            quat: quat_from_yaw(yaw),
+                        },
+                        now,
+                    )?;
+                }
+                self.despawn_and_broadcast_delete(server, nid, Some(sid));
+                wear = 3.;
+            }
+            210 if dig
+                && ["crate", "chest", "case", "drybag", "drypack"]
+                    .iter()
+                    .any(|c| target_name.contains(c)) =>
+            {
+                let nid = other.as_ref()?.0;
+                if self
+                    .world_runtime
+                    .registry()
+                    .get(nid)?
+                    .parent_net_id
+                    .is_some()
+                {
+                    return None;
+                }
+                let pos = self.world_runtime.registry().get(nid)?.position;
+                let marker = self.spawn_product("UndergroundStash", pos, now)?;
+                self.relocate(
+                    server,
+                    sid,
+                    nid,
+                    CreateLocation::Cargo {
+                        parent_net_id: marker,
+                        cargo_idx: 0,
+                        row: 0,
+                        col: 0,
+                        flip: false,
+                    },
+                    now,
+                )?;
+                self.field.buried.insert(marker, toid);
+                wear = 3.;
+            }
+            211 if dig => {
+                let stash = *self.field.buried.get(&toid)?;
+                let marker = self.world_runtime.registry().get_by_object_id(toid)?;
+                if !close(p, marker.position) {
+                    return None;
+                }
+                let (mn, pos) = (marker.net_id, marker.position);
+                let nid = self
+                    .world_runtime
+                    .registry()
+                    .get_by_object_id(stash)?
+                    .net_id;
+                self.relocate(
+                    server,
+                    sid,
+                    nid,
+                    CreateLocation::Ground {
+                        position: pos,
+                        quat: quat_from_yaw(yaw),
+                    },
+                    now,
+                )?;
+                self.despawn_and_broadcast_delete(server, mn, Some(sid));
+                wear = 3.;
+            }
+            _ => return None,
+        }
+        if consume > 0. || wear > 0. {
+            let nid = held.as_ref()?.0;
+            let all = consume > 0. && self.world_runtime.item_quantity(nid).is_none();
+            self.apply_item_wear_or_consume(server, sid, oid, consume, all, wear, now);
+        }
+        if let Some(product) = output {
+            for i in 0..count {
+                self.spawn_product(product, [p[0] + 0.15 * f32::from(i), p[1], p[2]], now)?;
+            }
+        }
+        self.db_dirty = true;
+        Some(())
+    }
+
+    fn save_tent(&mut self, tent: &BaseStructureState) {
+        if let Some(store) = self.world_store.as_mut() {
+            let _ = store.upsert(PersistedWorldObject {
+                object_id: tent.entity_oid,
+                kind: WorldObjectKind::BaseStructure,
+                classname: tent.classname.clone(),
+                position: tent.position,
+                yaw: tent.yaw,
+                health01: 1.0,
+                state_flags: tent.sync_parts_01 as u32,
+                payload: encode_world_base_structure_payload(
+                    tent.sync_parts_01,
+                    0,
+                    0,
+                    0,
+                    true,
+                    tent.is_opened,
+                    None,
+                ),
+            });
+            self.world_store_dirty = true;
+        }
+    }
+
+    pub(super) fn tick_field(&mut self, now: u64) {
+        self.field.harvested.retain(|_, until| *until > now);
+        let mut catches = Vec::new();
+        self.field.traps.retain(|&oid, until| {
+            let Some(trap) = self.world_runtime.registry().get_by_object_id(oid) else {
+                return false;
+            };
+            if *until > now {
+                return true;
+            }
+            catches.push((
+                oid,
+                trap.position,
+                trap.shape.to_ascii_lowercase().contains("fish"),
+            ));
+            false
+        });
+        for (oid, p, fish) in catches {
+            self.field.deployed.remove(&oid);
+            let product = if fish {
+                let Some(w) = self.water_at(p) else { continue };
+                if w.fresh { "Carp" } else { "Mackerel" }
+            } else {
+                "HareLegMeat"
+            };
+            self.spawn_product(product, p, now);
+        }
+    }
+
+    fn relocate<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServices>(
+        &mut self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        sid: SessionId,
+        nid: NetId,
+        loc: CreateLocation,
+        now: u64,
+    ) -> Option<()> {
+        let oid = self.world_runtime.registry().get(nid)?.object_id;
+        let pkt = self.world_runtime.move_inventory_item(nid, loc, now).ok()?;
+        if self.session_hands_item.get(&sid) == Some(&oid) {
+            self.session_hands_item.remove(&sid);
+        }
+        self.broadcast_bubble_reliable_for_net_id(server, nid, Some(sid), &pkt);
+        self.force_replication_refresh = true;
+        Some(())
+    }
+
+    fn set_volume<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        &mut self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        sid: SessionId,
+        nid: NetId,
+        qty: f32,
+        now: u64,
+    ) -> Option<()> {
+        let pkt = self.world_runtime.set_item_quantity(nid, qty, now).ok()??;
+        if qty <= 0. {
+            self.field
+                .contaminated
+                .remove(&self.world_runtime.registry().get(nid)?.object_id);
+        }
+        self.broadcast_bubble_reliable_for_net_id(server, nid, Some(sid), &pkt);
+        Some(())
+    }
+
+    pub(super) fn spawn_product(&mut self, name: &str, pos: [f32; 3], now: u64) -> Option<u64> {
+        let nid = self
+            .world_runtime
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    shape: name.to_owned(),
+                    kind: EntityKind::Item,
+                    position: pos,
+                    ..Default::default()
+                },
+                now,
+            )
+            .ok()?;
+        self.force_replication_refresh = true;
+        Some(self.world_runtime.registry().get(nid)?.object_id)
+    }
+}

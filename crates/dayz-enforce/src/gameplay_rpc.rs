@@ -585,6 +585,10 @@ impl GameplayRpcHandler {
         self.ground_items.insert(item.object_net_id, item);
     }
 
+    pub fn unregister_ground_item(&mut self, object_net_id: u64) {
+        self.ground_items.remove(&object_net_id);
+    }
+
     pub fn ground_item(&self, object_net_id: u64) -> Option<&GroundItemEntry> {
         self.ground_items.get(&object_net_id)
     }

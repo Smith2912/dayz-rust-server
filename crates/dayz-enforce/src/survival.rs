@@ -649,6 +649,27 @@ pub struct MedicalTickOutcome {
     pub hemolytic_or_poison_damage: f32,
 }
 
+pub fn garment_wetness(
+    wetness: f32,
+    immersed: bool,
+    near_heat: bool,
+    drying_rate: f32,
+    rain: f32,
+    dt: f32,
+) -> f32 {
+    if immersed {
+        return 1.0;
+    }
+    let rate = if near_heat {
+        -drying_rate.max(0.02)
+    } else if rain > 0.05 {
+        rain * 0.025
+    } else {
+        -0.004
+    };
+    (wetness + rate * dt.max(0.0)).clamp(0.0, 1.0)
+}
+
 impl MedicalStatusState {
     pub fn has_any_disease(&self) -> bool {
         self.cholera_level > 0.01
@@ -702,7 +723,10 @@ impl MedicalStatusState {
     }
 
     pub fn trigger_disease(&mut self, kind: DiseaseKind, amount01: f32) {
-        let amt = amount01.clamp(0.05, 1.0);
+        if !amount01.is_finite() || amount01 <= 0.0 {
+            return;
+        }
+        let amt = amount01.min(1.0);
         match kind {
             DiseaseKind::Cholera => self.cholera_level = (self.cholera_level + amt).min(1.0),
             DiseaseKind::Salmonella => {
@@ -720,6 +744,63 @@ impl MedicalStatusState {
                 self.chemical_poisoning_level = (self.chemical_poisoning_level + amt).min(1.0)
             }
         }
+    }
+
+    pub fn movement_limit(&self) -> Option<f32> {
+        match self.broken_legs_state {
+            1 => Some(0.7),
+            2 => Some(2.0),
+            _ => None,
+        }
+    }
+
+    pub fn ingest(&mut self, classname: &str, contaminated_water: bool, fraction: f32) {
+        self.ingest_with_stage(classname, None, contaminated_water, fraction);
+    }
+
+    pub fn ingest_with_stage(
+        &mut self,
+        classname: &str,
+        stage: Option<crate::fireplace::FoodStageType>,
+        contaminated_water: bool,
+        fraction: f32,
+    ) {
+        use crate::fireplace::FoodStageType;
+        if !fraction.is_finite() || fraction <= 0.0 {
+            return;
+        }
+        let low = classname.to_ascii_lowercase();
+        if contaminated_water {
+            self.trigger_disease(DiseaseKind::Cholera, 0.35 * fraction);
+        }
+        if low.starts_with("human") && (low.contains("meat") || low.contains("steak")) {
+            self.trigger_disease(DiseaseKind::Kuru, 1.0);
+        }
+        let cooked = match stage {
+            Some(FoodStageType::Baked | FoodStageType::Boiled | FoodStageType::Dried) => true,
+            None | Some(FoodStageType::None) => ["baked", "boiled", "dried", "cooked"]
+                .iter()
+                .any(|s| low.contains(s)),
+            _ => false,
+        };
+        if !cooked && (low.contains("meat") || low == "guts" || low == "smallguts") {
+            self.trigger_disease(DiseaseKind::Salmonella, 0.35 * fraction);
+        }
+    }
+
+    /// Hysteresis prevents repeated wake / collapse near the shock threshold.
+    pub fn unconscious(&self, vitals: &PlayerVitals, was_unconscious: bool) -> bool {
+        vitals.is_alive()
+            && (vitals.shock >= UNCONSCIOUS_SHOCK_THRESHOLD
+                || (was_unconscious && (vitals.shock > 25.0 || vitals.blood < 2000.0)))
+    }
+
+    pub fn collect_blood(&self, vitals: &mut PlayerVitals) -> Option<BloodType> {
+        if !vitals.is_alive() || vitals.blood < 3000.0 {
+            return None;
+        }
+        vitals.blood -= 500.0;
+        Some(self.blood_type)
     }
 
     pub fn inflict_leg_fracture(&mut self) -> bool {
@@ -811,7 +892,10 @@ impl MedicalStatusState {
         donor_blood_type: Option<BloodType>,
         volume_ml: f32,
     ) -> bool {
-        let vol = volume_ml.max(0.0);
+        if !vitals.is_alive() || !volume_ml.is_finite() || volume_ml <= 0.0 {
+            return false;
+        }
+        let vol = volume_ml.min(500.0);
         match donor_blood_type {
             None => {
                 // Saline IV
@@ -842,6 +926,27 @@ impl MedicalStatusState {
         drying_rate_per_s: f32,
         dt_secs: f32,
     ) -> MedicalTickOutcome {
+        if vitals.is_alive() && dt_secs.is_finite() && dt_secs > 0.0 {
+            self.clothing_wetness01 = garment_wetness(
+                self.clothing_wetness01,
+                false,
+                near_heat,
+                drying_rate_per_s,
+                rain_01,
+                dt_secs,
+            );
+        }
+        self.step_with_worn_clothing(vitals, rain_01, near_heat, dt_secs)
+    }
+
+    /// Use the measured wetness of equipped garments without applying rain twice.
+    pub fn step_with_worn_clothing(
+        &mut self,
+        vitals: &mut PlayerVitals,
+        rain_01: f32,
+        near_heat: bool,
+        dt_secs: f32,
+    ) -> MedicalTickOutcome {
         let mut outcome = MedicalTickOutcome {
             modifier_sync_mask: self.modifier_sync_mask(),
             triggered_symptom: None,
@@ -852,17 +957,14 @@ impl MedicalStatusState {
             return outcome;
         }
 
-        // Clothing wetness/drying & thermal insulation effect.
-        if near_heat {
-            let dry = drying_rate_per_s.max(0.02) * dt_secs;
-            self.clothing_wetness01 = (self.clothing_wetness01 - dry).max(0.0);
-        } else if rain_01 > 0.05 {
-            self.clothing_wetness01 =
-                (self.clothing_wetness01 + rain_01 * 0.025 * dt_secs).min(1.0);
-        } else {
-            self.clothing_wetness01 = (self.clothing_wetness01 - 0.004 * dt_secs).max(0.0);
+        let protection = self.clothing_insulation
+            * self.clothing_durability01
+            * (1.0 - 0.8 * self.clothing_wetness01);
+        if !near_heat {
+            let cooling = (1.0 - protection.clamp(0.0, 1.0))
+                * (0.18 * self.clothing_wetness01 + 0.04 * rain_01);
+            vitals.temperature_c = (vitals.temperature_c - cooling * dt_secs).max(30.0);
         }
-
         if self.clothing_wetness01 > 0.45 && vitals.temperature_c < 35.8 {
             vitals.temperature_c = (vitals.temperature_c - 0.03 * dt_secs).max(30.0);
             if self.vitamin_secs_remaining <= 0.0 {
@@ -902,6 +1004,11 @@ impl MedicalStatusState {
         }
 
         // Disease effects.
+        if self.influenza_level > 0.05 {
+            vitals.water = (vitals.water - self.influenza_level * dt_secs).max(0.0);
+            vitals.temperature_c =
+                (vitals.temperature_c + 0.08 * self.influenza_level * dt_secs).min(40.5);
+        }
         if self.cholera_level > 0.05 {
             vitals.water = (vitals.water - 3.5 * self.cholera_level * dt_secs).max(0.0);
             vitals.temperature_c = (vitals.temperature_c + 0.05 * self.cholera_level * dt_secs)
@@ -2277,5 +2384,49 @@ mod tests {
         }
         assert_eq!(med.broken_legs_state, 0);
         assert!(med.clothing_wetness01 < 0.05);
+    }
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+    #[test]
+    fn collected_blood_preserves_donor_and_recovery_requires_stable_vitals() {
+        let mut donor = MedicalStatusState::default();
+        donor.blood_type = BloodType::ABPos;
+        let mut v = PlayerVitals::default();
+        let bag = donor.collect_blood(&mut v);
+        assert_eq!(v.blood, 4500.0);
+        let mut recipient = MedicalStatusState::default();
+        assert!(!recipient.apply_transfusion(&mut v, bag, 500.0));
+        assert!(recipient.unconscious(&v, false));
+        v.shock = 40.0;
+        assert!(recipient.unconscious(&v, true));
+        v.shock = 20.0;
+        assert!(!recipient.unconscious(&v, true));
+        v.blood = 1900.0;
+        assert!(recipient.unconscious(&v, true));
+        assert!(donor.collect_blood(&mut v).is_none());
+    }
+
+    #[test]
+    fn ingestion_cooking_and_thermal_protection() {
+        let mut m = MedicalStatusState::default();
+        m.ingest("HumanSteakMeat_Baked", false, 1.0);
+        assert!(m.kuru_active && m.salmonella_level == 0.0);
+        for stage in [crate::FoodStageType::Baked, crate::FoodStageType::Boiled, crate::FoodStageType::Dried] {
+            m.ingest_with_stage("ChickenBreastMeat", Some(stage), false, 1.0);
+            assert_eq!(m.salmonella_level, 0.0);
+        }
+        m.ingest("CarpFilletMeat", false, 1.0);
+        m.ingest("WaterBottle", true, 1.0);
+        assert!(m.salmonella_level > 0.0 && m.cholera_level > 0.0);
+        let mut v = PlayerVitals::default();
+        let mut cold = v;
+        m.clothing_wetness01 = 1.0;
+        m.step(&mut v, 1.0, false, 0.0, 1.0);
+        m.clothing_durability01 = 0.0;
+        m.step(&mut cold, 1.0, false, 0.0, 1.0);
+        assert!(cold.temperature_c < v.temperature_c);
     }
 }
