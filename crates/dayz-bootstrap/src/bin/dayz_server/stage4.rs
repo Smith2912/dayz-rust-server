@@ -4197,6 +4197,14 @@ impl Stage4Coordinator {
             return;
         };
         if let Some(store) = self.world_store.as_mut() {
+            let (payload, children) = vehicle_world::save(
+                &self.world_runtime,
+                &self.item_health,
+                &self.weapon_states,
+                &self.magazine_ammo,
+                vehicle_net_id,
+                v,
+            );
             let result = store.upsert(PersistedWorldObject {
                 object_id: self
                     .ce_persisted_ids
@@ -4209,16 +4217,17 @@ impl Stage4Coordinator {
                 yaw: v.yaw,
                 health01: v.chassis_health01,
                 state_flags: u32::from(v.parts.doors_open_mask),
-                payload: vehicle_world::save(
-                    &self.world_runtime,
-                    &self.item_health,
-                    vehicle_net_id,
-                    v,
-                ),
+                payload,
             });
             if let Err(err) = result {
                 eprintln!("[vehicles] could not save {}: {err:?}", v.object_id);
             } else {
+                // Otherwise nested cargo and attachments could also respawn as ground loot.
+                for child in children {
+                    if let Some(saved) = self.ce_persisted_ids.remove(&child) {
+                        store.remove(saved);
+                    }
+                }
                 self.world_store_dirty = true;
             }
         }
@@ -5353,7 +5362,15 @@ impl Stage4Coordinator {
                     );
                     if let Some(snap) = decode_vehicle_payload(&persisted.payload) {
                         v.apply_persisted_snapshot(&snap);
-                        vehicle_world::restore(&mut self.world_runtime, &mut self.item_health, net_id, &mut v, &persisted.payload);
+                        vehicle_world::restore(
+                            &mut self.world_runtime,
+                            &mut self.item_health,
+                            &mut self.weapon_states,
+                            &mut self.magazine_ammo,
+                            net_id,
+                            &mut v,
+                            &persisted.payload,
+                        );
                         self.ce_persisted_ids.insert(net_id, persisted.object_id);
                     }
                     self.vehicles.insert(net_id, v);
@@ -5714,10 +5731,12 @@ impl Stage4Coordinator {
         if let Some(w) = self.weapon_states.get(&net_id) {
             self.item_health.insert(net_id, w.durability_hp);
         }
-        let in_player_inventory = matches!(
-            self.root_entity_of(net_id),
-            Some((_, EntityKind::DayZPlayer, _))
-        );
+        let root = self.root_entity_of(net_id);
+        if let Some((vehicle, EntityKind::Vehicle, _)) = root {
+            self.persist_vehicle_state(vehicle);
+            return;
+        }
+        let in_player_inventory = matches!(root, Some((_, EntityKind::DayZPlayer, _)));
         let Some(store) = self.world_store.as_mut() else {
             return;
         };
@@ -11623,12 +11642,6 @@ impl Stage4Coordinator {
                                 let next_vehicle = self.vehicle_root(mv.item_oid);
                                 if previous_vehicle.is_some() || next_vehicle.is_some() {
                                     self.broadcast_bubble_reliable_for_net_id(server, item_net_id, Some(session), &packet);
-                                    if next_vehicle.is_some()
-                                        && let Some(saved) = self.ce_persisted_ids.remove(&item_net_id)
-                                        && let Some(store) = self.world_store.as_mut()
-                                    {
-                                        store.remove(saved);
-                                    }
                                     for root in [previous_vehicle, next_vehicle].into_iter().flatten() {
                                         self.persist_vehicle_state(root);
                                     }

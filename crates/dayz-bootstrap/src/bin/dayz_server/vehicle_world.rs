@@ -1,5 +1,6 @@
 //! Shared by the Windows coordinator and portable vehicle integration tests.
 use dayz_enforce::{
+    WeaponRuntimeState,
     player_sim::{PlayerInputFrame, PlayerStance},
     vehicles::{
         VehicleBody, VehicleDriverInput, VehicleRuntimeState, VehicleSurface,
@@ -109,14 +110,57 @@ enum Slot {
     Cargo(bool, u8, u8, u8, bool),
 }
 #[derive(Serialize, Deserialize)]
-struct Child(usize, String, Slot, f32, Option<f32>, f32);
+struct Child(
+    usize,
+    String,
+    Slot,
+    f32,
+    Option<f32>,
+    f32,
+    // VC01 records end after wetness.
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<ItemState>,
+);
 
+#[derive(Serialize, Deserialize)]
+enum ItemState {
+    Magazine(u16),
+    Weapon {
+        durability_hp: f32,
+        chambered: bool,
+        chamber_fired_out: bool,
+        chamber_ammo: Option<String>,
+        internal_ammo_count: u16,
+        fire_mode_idx: u8,
+        is_jammed: bool,
+        jam_chance: f32,
+        fsm_state_id: i32,
+        magazine: Option<usize>,
+        optic: Option<usize>,
+        suppressor: Option<usize>,
+    },
+}
+
+fn is_attachment(world: &WorldReplicationRuntime, parent: NetId, child: NetId) -> bool {
+    world
+        .registry()
+        .get(child)
+        .is_some_and(|obj| obj.parent_net_id == Some(parent))
+        && matches!(
+            world.item_location(child),
+            Some(CreateLocation::Attachment { .. })
+        )
+}
+
+/// Return the payload and the child IDs it covers, so the caller can retire
+/// their standalone records once the store accepts the vehicle.
 pub(super) fn save(
     world: &WorldReplicationRuntime,
     hp: &HashMap<NetId, f32>,
+    weapons: &HashMap<NetId, WeaponRuntimeState>,
+    magazines: &HashMap<NetId, u16>,
     root: NetId,
     v: &VehicleRuntimeState,
-) -> Vec<u8> {
+) -> (Vec<u8>, impl Iterator<Item = NetId> + use<>) {
     let mut payload = encode_vehicle_payload(v);
     let mut indices = HashMap::from([(root, 0)]);
     let mut records = Vec::new();
@@ -161,18 +205,56 @@ pub(super) fn save(
             hp.get(&id).copied().unwrap_or(100.),
             world.item_quantity(id).map(|q| q.quantity),
             world.item_wetness(id),
+            None,
         ));
         indices.insert(id, records.len());
     }
-    payload.extend_from_slice(b"VC01");
+    // Attachments come after their owner in breadth-first order.
+    indices.remove(&root);
+    let mut version = b"VC01";
+    for (&id, &index) in &indices {
+        let state = &mut records[index - 1].6;
+        let Some(w) = weapons.get(&id) else {
+            if let Some(&count) = magazines.get(&id) {
+                *state = Some(ItemState::Magazine(count));
+                version = b"VC02";
+            }
+            continue;
+        };
+        version = b"VC02";
+        let local = |oid: Option<u64>| {
+            let child = world.registry().get_by_object_id(oid?)?.net_id;
+            indices
+                .get(&child)
+                .copied()
+                .filter(|_| is_attachment(world, id, child))
+        };
+        *state = Some(ItemState::Weapon {
+            durability_hp: w.durability_hp,
+            chambered: w.chambered,
+            chamber_fired_out: w.chamber_fired_out,
+            chamber_ammo: w.chamber_ammo.clone(),
+            internal_ammo_count: w.internal_ammo_count,
+            fire_mode_idx: w.fire_mode_idx,
+            is_jammed: w.is_jammed,
+            jam_chance: w.jam_chance,
+            fsm_state_id: w.fsm_state_id,
+            magazine: local(w.attached_mag_oid),
+            optic: local(w.attached_optic_oid),
+            suppressor: local(w.attached_suppressor_oid),
+        });
+    }
+    payload.extend_from_slice(version);
     payload.push(v.parts.headlight_bulbs);
     serde_json::to_writer(&mut payload, &records).expect("vehicle inventory uses primitive fields");
-    payload
+    (payload, indices.into_keys())
 }
 
 pub(super) fn restore(
     world: &mut WorldReplicationRuntime,
     hp: &mut HashMap<NetId, f32>,
+    weapons: &mut HashMap<NetId, WeaponRuntimeState>,
+    magazines: &mut HashMap<NetId, u16>,
     root: NetId,
     v: &mut VehicleRuntimeState,
     payload: &[u8],
@@ -181,7 +263,10 @@ pub(super) fn restore(
         return;
     };
     let offset = 40 + 4 * usize::from(wheels);
-    let Some(extra) = payload.get(offset..).and_then(|s| s.strip_prefix(b"VC01")) else {
+    let Some(extra) = payload
+        .get(offset..)
+        .and_then(|s| s.strip_prefix(b"VC02").or_else(|| s.strip_prefix(b"VC01")))
+    else {
         return;
     };
     let Some((&bulbs, bytes)) = extra.split_first() else {
@@ -192,7 +277,8 @@ pub(super) fn restore(
     };
     v.parts.headlight_bulbs = bulbs.min(2);
     let mut parents = vec![(root, v.object_id)];
-    for Child(parent, name, slot, health, quantity, wet) in records {
+    let mut pending = Vec::new();
+    for Child(parent, name, slot, health, quantity, wet, state) in records {
         let Some(&(nid, parent_net_id)) = parents.get(parent) else {
             break;
         };
@@ -235,6 +321,9 @@ pub(super) fn restore(
         };
         let oid = world.registry().get(id).unwrap().object_id;
         parents.push((id, oid));
+        if let Some(state) = state {
+            pending.push((id, state));
+        }
         if parent == 0 && matches!(loc, CreateLocation::Attachment { .. }) {
             if let Some(i) = wheel
                 && let Some(id) = v.parts.wheel_oids.get_mut(i)
@@ -251,6 +340,52 @@ pub(super) fn restore(
         let _ = world.set_entity_health(id, level, ruined, 0);
         if let Some(q) = quantity {
             let _ = world.set_item_quantity(id, q, 0);
+        }
+    }
+    // Resolve forward references only after all surviving children have new IDs.
+    for (id, state) in pending {
+        let resolve = |index: Option<usize>| {
+            let &(child, oid) = parents.get(index?)?;
+            is_attachment(world, id, child).then_some(oid)
+        };
+        match state {
+            ItemState::Magazine(count) => {
+                magazines.insert(id, count);
+            }
+            ItemState::Weapon {
+                durability_hp,
+                chambered,
+                chamber_fired_out,
+                chamber_ammo,
+                internal_ammo_count,
+                fire_mode_idx,
+                is_jammed,
+                jam_chance,
+                fsm_state_id,
+                magazine,
+                optic,
+                suppressor,
+            } => {
+                let classname = &world.registry().get(id).unwrap().shape;
+                weapons.insert(
+                    id,
+                    WeaponRuntimeState {
+                        durability_hp,
+                        chambered,
+                        chamber_fired_out,
+                        chamber_ammo,
+                        internal_ammo_count,
+                        fire_mode_idx,
+                        is_jammed,
+                        jam_chance,
+                        fsm_state_id,
+                        attached_mag_oid: resolve(magazine),
+                        attached_optic_oid: resolve(optic),
+                        attached_suppressor_oid: resolve(suppressor),
+                        ..WeaponRuntimeState::new(classname, false)
+                    },
+                );
+            }
         }
     }
 }
@@ -355,13 +490,24 @@ mod tests {
             .update_entity_transform(root, v.position, None, 10)
             .unwrap();
         assert_eq!(world.registry().get(can).unwrap().position, v.position);
-        let data = save(&world, &hp, root, &v);
+        let mut weapons = HashMap::new();
+        let mut magazines = HashMap::new();
+        let (data, _) = save(&world, &hp, &weapons, &magazines, root, &v);
+        assert!(data[encode_vehicle_payload(&v).len()..].starts_with(b"VC01"));
         let copy = spawn(&mut world, "OffroadHatchback", None);
         let new_oid = world.registry().get(copy).unwrap().object_id;
         let mut restored =
             VehicleRuntimeState::new_with_defaults(new_oid, "OffroadHatchback", v.position, 0.);
         restored.apply_persisted_snapshot(&decode_vehicle_payload(&data).unwrap());
-        restore(&mut world, &mut hp, copy, &mut restored, &data);
+        restore(
+            &mut world,
+            &mut hp,
+            &mut weapons,
+            &mut magazines,
+            copy,
+            &mut restored,
+            &data,
+        );
         assert_eq!(restored.parts.wheel_healths, vec![0., 0.67, 0., 0.]);
         assert_eq!(restored.parts.headlight_bulbs, 0);
         assert_eq!(restored.parts.attached_items.len(), 2);
@@ -391,8 +537,110 @@ mod tests {
         );
         assert_eq!(restored.parts.wheel_healths[1], 0.67);
         let old = encode_vehicle_payload(&v);
-        restore(&mut world, &mut hp, copy, &mut restored, &old);
+        restore(
+            &mut world,
+            &mut hp,
+            &mut weapons,
+            &mut magazines,
+            copy,
+            &mut restored,
+            &old,
+        );
         assert_eq!(world.collect_children_bfs(copy, 10), ids);
+    }
+
+    #[test]
+    fn vehicle_cargo_restores_item_state_and_remaps_only_direct_attachments() {
+        let mut world = WorldReplicationRuntime::new(20, 500.).unwrap();
+        let root = spawn(&mut world, "OffroadHatchback", None);
+        let oid = |world: &WorldReplicationRuntime, id| world.registry().get(id).unwrap().object_id;
+        let v = VehicleRuntimeState::new_with_defaults(
+            oid(&world, root),
+            "OffroadHatchback",
+            [20., 10., 20.],
+            0.,
+        );
+        let bag = spawn(&mut world, "Bag", Some(root));
+        let item = spawn(&mut world, "TestItem", Some(bag));
+        for (child, parent) in [(bag, root), (item, bag)] {
+            world.set_item_location(
+                child,
+                CreateLocation::Cargo {
+                    parent_net_id: oid(&world, parent),
+                    cargo_idx: 0,
+                    row: 0,
+                    col: 0,
+                    flip: false,
+                },
+            );
+        }
+        let mag = spawn(&mut world, "TestMagazine", Some(item));
+        let optic = spawn(&mut world, "TestOptic", Some(item));
+        for (child, slot_id) in [(mag, 1), (optic, 2)] {
+            world.set_item_location(
+                child,
+                CreateLocation::Attachment {
+                    parent_net_id: oid(&world, item),
+                    slot_id,
+                },
+            );
+        }
+        let mut state = WeaponRuntimeState {
+            durability_hp: 43.5,
+            chamber_ammo: Some("TestRound".into()),
+            internal_ammo_count: 3,
+            is_jammed: true,
+            fire_mode_idx: 1,
+            fsm_state_id: 7,
+            attached_mag_oid: Some(oid(&world, mag)),
+            attached_optic_oid: Some(oid(&world, optic)),
+            attached_suppressor_oid: Some(oid(&world, bag)), // stale reference
+            last_shot_ms: 1234,
+            ..WeaponRuntimeState::new("TestItem", true)
+        };
+        let mut hp = HashMap::from([(item, 55.)]);
+        let (data, saved) = save(
+            &world,
+            &hp,
+            &HashMap::from([(item, state.clone())]),
+            &HashMap::from([(mag, 0)]),
+            root,
+            &v,
+        );
+        let saved: std::collections::HashSet<_> = saved.collect();
+        assert_eq!(saved, [bag, item, mag, optic].into_iter().collect());
+        assert!(data[encode_vehicle_payload(&v).len()..].starts_with(b"VC02"));
+
+        // Keep the original objects alive so no ID can be reused.
+        let copy = spawn(&mut world, "OffroadHatchback", None);
+        let mut restored = VehicleRuntimeState::new_with_defaults(
+            oid(&world, copy),
+            "OffroadHatchback",
+            v.position,
+            0.,
+        );
+        let mut weapons = HashMap::new();
+        let mut magazines = HashMap::new();
+        restore(
+            &mut world,
+            &mut hp,
+            &mut weapons,
+            &mut magazines,
+            copy,
+            &mut restored,
+            &data,
+        );
+        let ids = world.collect_children_bfs(copy, 10);
+        assert_eq!(ids.len(), 4);
+        let new_item = ids[1];
+        assert_ne!(item, new_item);
+        assert_eq!(hp[&new_item], 55.);
+        state.attached_mag_oid = Some(oid(&world, ids[2]));
+        state.attached_optic_oid = Some(oid(&world, ids[3]));
+        state.attached_suppressor_oid = None;
+        state.last_shot_ms = 0;
+        assert_eq!(weapons, HashMap::from([(new_item, state)]));
+        assert_eq!(magazines, HashMap::from([(ids[2], 0)]));
     }
 
     #[test]
