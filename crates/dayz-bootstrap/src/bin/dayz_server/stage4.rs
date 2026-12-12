@@ -1,6 +1,7 @@
 mod camp;
 mod field;
 mod mobility;
+mod protection;
 use super::{
     action_manager::{
         CMD_ACTIONINT_INTERRUPT, DecodedUdt, PlayerActionState, ResolvedActionKind,
@@ -113,6 +114,7 @@ use dayz_pbo::{
     wire::PboManifestMessage,
 };
 use dayz_session::{
+    battleye::Protection,
     SessionId,
     handshake::{
         WindowsHandshakeCrypto,
@@ -344,9 +346,16 @@ pub(super) fn apply_steam_validation_and_advance_with_owner<
     );
     let ready_session = match outcome {
         Ok(AdmissionProgress::AwaitingContent) => {
-            input.session_for_steam_id(steam_id).or_else(|| input.active_auth_session())
+            input.session_for_steam_id(steam_id)
         }
         Ok(AdmissionProgress::ReadyForAdmission(req)) => Some(req.session),
+        Ok(AdmissionProgress::Denied) => {
+            if let Some(session) = input.session_for_steam_id(steam_id) {
+                let _ = input.disconnect(session);
+                stage4.on_session_disconnected(session);
+            }
+            None
+        }
         _ => None,
     };
     if let Some(session) = ready_session {
@@ -527,6 +536,7 @@ pub(super) use dayz_bootstrap::ce_events::DynamicEventKind;
 use dayz_bootstrap::ce_events::{EventScheduler, initialize_condition};
 
 pub(super) struct Stage4Coordinator {
+    pub battleye: Option<Protection>,
     pub pbo_engine: Option<PboVerificationEngine>,
     pub pbo_verifiers: HashMap<SessionId, PboSessionVerifier>,
     pub pbo_config: PboSessionVerifierConfig,
@@ -841,6 +851,7 @@ impl Stage4Coordinator {
         }
         Self {
             pbo_engine,
+            battleye: None,
             pbo_verifiers: HashMap::new(),
             pbo_config: PboSessionVerifierConfig {
                 mode: SigVerMode::Disabled,
@@ -1877,7 +1888,7 @@ impl Stage4Coordinator {
         let Some(auth_req) = server.active_auth_request_details(session) else {
             return;
         };
-        let Some((dpid, steam_id, uid, _)) = server.pending_stage4_identity_summary(session)
+        let Some((dpid, steam_id, uid, name)) = server.pending_stage4_identity_summary(session)
         else {
             return;
         };
@@ -2026,8 +2037,21 @@ impl Stage4Coordinator {
             });
             let _ = server.try_complete_admission(session);
         }
-        if server.is_session_admitted(session)
-            && let Ok(Some((bytes, sent_state))) =
+        if !server.is_session_admitted(session) {
+            return;
+        }
+        let now = self.elapsed_ms();
+        if let Some(be) = self.battleye.as_mut() {
+            let registered = matches!(
+                server.session_peer(session),
+                Some(SocketAddr::V4(peer)) if be.register(auth_req, peer, &name, now)
+            );
+            if !registered {
+                self.reject_protection(server, session, "registration_failed", journal);
+                return;
+            }
+        }
+        if let Ok(Some((bytes, sent_state))) =
                 server.try_send_stage4_identity_and_server_state(session, self.server_state)
         {
             record(
@@ -2125,7 +2149,10 @@ impl Stage4Coordinator {
         }
     }
 
-    fn is_pbo_approved_for_spawn(&self, session: SessionId) -> Result<bool, (u32, String)> {
+    fn approved_for_spawn(&self, session: SessionId) -> Result<bool, (u32, String)> {
+        if !self.protection_ready(session) {
+            return Ok(false);
+        }
         if self.sig_ver_required == 0 {
             if let Some(verifier) = self.pbo_verifiers.get(&session)
                 && let Some(PboSessionVerdict::Rejected { code, reason, .. }) = verifier.verdict()
@@ -2512,7 +2539,7 @@ impl Stage4Coordinator {
         source: SocketAddr,
         journal: &Journal,
     ) {
-        if !matches!(self.is_pbo_approved_for_spawn(session), Ok(true)) {
+        if !matches!(self.approved_for_spawn(session), Ok(true)) {
             return;
         }
         let Some((dpid, steam_id, uid, name)) = server.pending_stage4_identity_summary(session) else {
@@ -3189,6 +3216,9 @@ impl Stage4Coordinator {
     }
 
     pub(super) fn on_session_disconnected(&mut self, session: SessionId) {
+        if let Some(be) = self.battleye.as_mut() {
+            be.remove(session);
+        }
         self.sync_player_inventory_to_sim(session);
         self.pbo_verifiers.remove(&session);
         self.pending_pbo_spawn.remove(&session);
@@ -9107,6 +9137,10 @@ impl Stage4Coordinator {
                             let _ = self.world_runtime.unregister_client(dpnid_u32);
                             self.force_replication_refresh = true;
                         }
+                        if let Some(be) = self.battleye.as_mut() {
+                            be.remove(session);
+                        }
+                        self.pending_pbo_spawn.remove(&session);
                         self.pbo_verifiers.remove(&session);
                         self.db_dirty = true;
                     }
@@ -9196,6 +9230,9 @@ impl Stage4Coordinator {
             let Some(&sender_sess) = self.dpnid_to_session.get(&sender_dpnid) else {
                 continue;
             };
+            if !self.protection_ready(sender_sess) {
+                continue;
+            }
             if let Ok(vc) = VonClientVoiceData::decode(body) {
                 if vc.dpnid != 0 && vc.dpnid != sender_dpnid {
                     continue;
@@ -12471,7 +12508,7 @@ impl Stage4Coordinator {
                 if !server.is_session_admitted(session) {
                     return;
                 }
-                match self.is_pbo_approved_for_spawn(session) {
+                match self.approved_for_spawn(session) {
                     Ok(true) => {
                         self.complete_world_spawn(server, session, source, journal);
                     }
@@ -12501,6 +12538,8 @@ impl Stage4Coordinator {
                     }
                 }
             }
+            Stage4ClientMessageRef::RequestRespawn(_) | Stage4ClientMessageRef::Chat(_)
+                if !self.protection_ready(session) => {}
             Stage4ClientMessageRef::RequestRespawn(_) => {
                 self.handle_request_respawn(server, session, source, journal);
             }
@@ -12755,7 +12794,7 @@ impl Stage4Coordinator {
                             self.server_state = 4;
                         }
                         let _ = server.send_stage4_server_state(session, self.server_state);
-                        match self.is_pbo_approved_for_spawn(session) {
+                        match self.approved_for_spawn(session) {
                             Ok(true) => {
                                 self.complete_world_entry_in_game(server, session, source, journal);
                             }
@@ -12780,7 +12819,7 @@ impl Stage4Coordinator {
                         {
                             self.broadcast_player_client_state(server, dpnid, 10);
                         }
-                        match self.is_pbo_approved_for_spawn(session) {
+                        match self.approved_for_spawn(session) {
                             Ok(true) => {
                                 self.complete_world_entry_in_game(server, session, source, journal);
                             }
@@ -13019,27 +13058,7 @@ impl Stage4Coordinator {
                 );
             }
             self.try_advance_post_auth_admission(server, session, Some(source), journal);
-            if let Some(spawn_source) = self.pending_pbo_spawn.remove(&session) {
-                let needs_spawn = self
-                    .sessions
-                    .get(&session)
-                    .is_none_or(|s| s.world_object_id.is_none());
-                if needs_spawn {
-                    self.complete_world_spawn(server, session, spawn_source, journal);
-                }
-                if self
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|s| s.client_state >= 9)
-                {
-                    self.complete_world_entry_in_game(
-                        server,
-                        session,
-                        spawn_source,
-                        journal,
-                    );
-                }
-            }
+            self.resume_pending_spawn(server, session, journal);
         } else if let Some(PboSessionVerdict::Rejected { code, reason, .. }) = step.verdict {
             if !was_terminal {
                 self.pbo_verifications_rejected += 1;
@@ -13153,6 +13172,17 @@ impl Stage4Coordinator {
             return;
         }
 
+        if let Some(be) = self.battleye.as_mut()
+            && eid == be.client_eid()
+        {
+            if server.is_session_admitted(session) && !be.receive(session, payload) {
+                self.reject_protection(server, session, "invalid_frame", journal);
+            }
+            return;
+        }
+        if !self.protection_ready(session) {
+            return;
+        }
         if eid == 39 {
             // Retail 1.30 clients emit 14-byte eid=39 updates immediately after spawn
             // before UpdateNetworkInputActions(9); ignore cleanly without stderr noise.

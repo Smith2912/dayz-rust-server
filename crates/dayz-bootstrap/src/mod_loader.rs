@@ -215,6 +215,10 @@ impl ModEnvironmentScan {
 /// Resolves `-mod=` / `-serverMod=` entries against `server_root`, normalizing cross-platform
 /// relative path separators and falling back to `<server_root>/!Workshop/<mod>` when present.
 pub fn resolve_mod_paths(server_root: &Path, entries: &[String]) -> Vec<PathBuf> {
+    // The catalog joins relative paths to the root. Avoid joining a relative
+    // server root twice, including for Workshop fallback paths.
+    let absolute_root = std::path::absolute(server_root);
+    let server_root = absolute_root.as_deref().unwrap_or(server_root);
     let mut out = Vec::new();
     for entry in entries {
         for raw in entry.split(';').map(str::trim).filter(|s| !s.is_empty()) {
@@ -324,6 +328,15 @@ pub fn scan_server_mods(
                 client_meta,
             )
         }
+        Err(err) if sig_ver > 0 => {
+            eprintln!("[dayz-server] required PBO/mod scan failed ({err})");
+            return ModEnvironmentScan {
+                config,
+                resolved_client_mod_paths: client_paths,
+                resolved_server_mod_paths: server_paths,
+                ..ModEnvironmentScan::empty(sig_ver)
+            };
+        }
         Err(err) => {
             eprintln!(
                 "[dayz-server] PBO/mod scan failed ({err}); falling back to vanilla dta/addons"
@@ -339,14 +352,9 @@ pub fn scan_server_mods(
             )
             .ok()
             .filter(|c| !c.is_empty());
-            let bikeys = if sig_ver > 0 {
-                load_server_keys_allowlist(server_root, config.max_keys).unwrap_or_default()
-            } else {
-                Default::default()
-            };
             (
                 catalog,
-                bikeys,
+                Default::default(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -1732,6 +1740,25 @@ mod tests {
         assert!(locked.scripts[0].source.contains("Print(1)"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strict_scan_does_not_discard_a_missing_required_mod() {
+        let root = unique_temp_dir("required_mod");
+        for dir in ["addons", "dta"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let pbo = SyntheticPboBuilder::new()
+            .with_prefix("Test")
+            .add_file("config.cpp", b"class CfgPatches {};")
+            .build();
+        fs::write(root.join("dta/test.pbo"), &pbo.pbo_bytes).unwrap();
+        assert!(scan_server_mods(&root, 2, &[], &[]).engine.is_some());
+        let missing = ["@Missing".to_owned()];
+        assert!(scan_server_mods(&root, 2, &missing, &[]).engine.is_none());
+        assert!(scan_server_mods(&root, 2, &[], &missing).engine.is_none());
+        assert!(scan_server_mods(&root, 0, &missing, &[]).engine.is_some());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

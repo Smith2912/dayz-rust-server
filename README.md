@@ -53,11 +53,11 @@ cargo test --workspace --offline --locked -- --quiet
 # Start the LAN playtest server (creates/uses a local serverDZ.cfg and storage_1 directory)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-lan-playtest.ps1
 
-# Verify A2S_INFO / A2S_RULES / A2S_PLAYER responses
+# Verify A2S_INFO on loopback
 .\target\release\dayz-query-probe.exe 127.0.0.1:27016
 ```
 
-Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with BattlEye disabled (BattlEye anti-cheat driver/heartbeat integration is not currently enabled).
+Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with BattlEye disabled for this LAN script. For public listing or licensed protection, see [Authentication and Community discovery](docs/AUTH_AND_DISCOVERY.md).
 
 ---
 
@@ -73,7 +73,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | # | Area | Status | Notes |
 |---:|---|---|---|
 | 1 | Transport, Framing, Crypto & Session Handshake | 🟡 Retail checks pending | IPv4 and IPv6, Extended-ACK, and login queue updates tested over UDP. [Verification guide](docs/TRANSPORT.md) |
-| 2 | Auth, PBO Signatures, Query & Anti-Cheat | ✅ Functional (LAN/Direct) | Steam auth, PBO SigVer, `A2S`, BERCon, and server-side AC work; public Steam Master & BattlEye open |
+| 2 | Auth, PBO Signatures, Query & Anti-Cheat | 🟡 External verification pending | LAN and direct connect supported. [Steam public listing and BattlEye adapter setup](docs/AUTH_AND_DISCOVERY.md) |
 | 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Active Parity Work | Core `1.30.164446` messages & NetSync aligned; rarer message/ERPC IDs & live VoN playtest open |
 | 4 | World, Terrain, Static Doors & NavMesh | ✅ Mostly Done | WRP32, ~90% P3D doors, and Recast/Detour `.navmesh` work; remaining edge-case doors & Bullet P3D raycasts open |
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
@@ -98,13 +98,13 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - 🟡 **RETAIL PLAYTEST** — Verify IPv6 client joins, queue display, and sustained packet loss with retail clients. See [transport verification](docs/TRANSPORT.md).
 
 ### 2. Authentication, PBO Signatures, Query & Anti-Cheat
-- ✅ **DONE** — `steamclient64.dll` Steam auth ticket verification and Family Sharing owner handling
-- ✅ **DONE** — PBO/EBO archive parsing, LZSS decompression, and `.bikey`/`.bisign` v2/v3 RSA signature verification (`verifySignatures=2`)
+- ✅ **DONE** — Steam GameServer ticket verification, Family Sharing owner ban checks and revocation of previously approved tickets
+- ✅ **DONE** — PBO/EBO archive parsing, LZSS decompression, and `.bikey`/`.bisign` v2/v3 RSA signature verification (`verifySignatures=2`). Required catalog and key failures stop startup.
 - ✅ **DONE** — UDP `27016` `A2S_INFO`, `A2S_RULES`, and `A2S_PLAYER` matching DayZ Launcher `1.30.164446` (`shard<id>` prefix, shared Steam query-port handling, BattlEye tag omitted when disabled)
 - ✅ **DONE** — BattlEye RCON (`UDP 2306`) BERCon v2 protocol with IP-based lockout and UTF-8 safe response chunking
 - ✅ **DONE** — Server-side anti-cheat sanity checks (inventory validator wired to `INPUT_UDT_INVENTORY`, ladder proximity, speed/reach bounds)
-- ⏳ **TODO** — Full BattlEye anti-cheat driver/heartbeat integration (currently disabled; no proprietary BE server SDK binary integration)
-- ⏳ **TODO** — Public Steam Master Server registration, heartbeats, and multi-region Community server browser verification beyond LAN / Direct Connect
+- 🟡 **VENDOR INTEGRATION** — The optional `--battleye-adapter` host handles registration, game messages, approval deadlines, kicks and shutdown. A licensed adapter, vendor framing validation and protected retail playtest are still required.
+- 🟡 **LIVE CHECK** — `--steam-public` enables Steamworks master registration, SDK heartbeats and shared query-port traffic after logon. [Multi-region Community browser verification](docs/AUTH_AND_DISCOVERY.md#acceptance-checks) remains pending.
 
 ### 3. Wire Protocol, Replication & Spatial Bubble
 - ✅ **DONE** — `.423` wire primitives (ULEB128, zigzag `i32`, 7-bit presence masks, quantized vectors/matrices/quats, `RString`, `ParamsWriter`/`QStreamWriter`)

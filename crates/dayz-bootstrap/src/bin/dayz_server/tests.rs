@@ -1176,6 +1176,8 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
             profiles: Some(PathBuf::from("profiles")),
             bind_ip: Ipv4Addr::LOCALHOST.into(),
             steam_auth: true,
+            steam_public: false,
+            battleye_adapter: None,
             verify_signatures: Some(2),
             max_players: Some(40),
             synthetic_peers: 0,
@@ -2200,7 +2202,7 @@ class Missions {
     .unwrap();
 
     // Verify dynamic A2S_INFO serialization.
-    let info_wire = build_a2s_info_bytes(&cfg, 29416, 3, Some(9007199254740993)).unwrap();
+    let info_wire = build_a2s_info_bytes(&cfg, 3, Some(9007199254740993), true, super::dedicated::listing_tags(&cfg, (12, 0), false)).unwrap();
     let dayz_query::Reply::Info(decoded_info) = dayz_query::decode_reply(&info_wire).unwrap() else {
         panic!("expected INFO");
     };
@@ -4936,6 +4938,35 @@ fn long_soak_120_peers_1000_ticks() {
 
 #[test]
 fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
+    exercise_spawn_gate(false);
+}
+
+#[test]
+fn protected_login_needs_both_approvals_and_honors_steam_revocation() {
+    exercise_spawn_gate(true);
+}
+
+fn exercise_spawn_gate(protected: bool) {
+    use dayz_session::battleye::{Event as ProviderEvent, Protection, Provider};
+
+    // Synthetic provider, scoped to this test. Release a fresh approval only
+    // when the test explicitly queues one after PBO completion.
+    struct TestProvider(Rc<RefCell<Option<ProviderEvent>>>);
+    impl Provider for TestProvider {
+        fn tick(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn add(&mut self, _: u64, _: u64, _: std::net::SocketAddrV4, _: &str) -> bool {
+            true
+        }
+        fn remove(&mut self, _: u64) {}
+        fn receive(&mut self, _: u64, frame: &[u8]) -> bool {
+            frame == [42, 1]
+        }
+        fn poll(&mut self) -> std::io::Result<Option<ProviderEvent>> {
+            Ok(self.0.borrow_mut().take())
+        }
+    }
     use dayz_config::{
         admin_lists::{AccessControlLists, BeServerConfig},
         beta_config::DedicatedServerConfig,
@@ -5038,7 +5069,11 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         Some(expected_gproj)
     );
 
-    // Helper closure to create one paired client at AuthTicketComplete.
+    let event = Rc::new(RefCell::new(None));
+    if protected {
+        coord.battleye = Some(Protection::start(TestProvider(event.clone()), 42).unwrap());
+    }
+    // Create one paired client at AuthTicketComplete.
     let setup_peer = |port: u16, steam_id: u64| {
         let client_rsa_provider = RsaBindingProvider::new(1).unwrap();
         let rsa_provider = RsaBindingProvider::new(1).unwrap();
@@ -5400,6 +5435,20 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
         coord.handle_game_message(&mut input1, sess1, source1, frame, &journal);
     }
     assert_eq!(coord.pbo_verifications_passed, 1);
+    if protected {
+        assert_eq!(coord.players_spawned, 0);
+        coord.handle_game_message(&mut input1, sess1, source1, &[42, 1], &journal);
+        coord.pump_protection(&mut input1, &journal).unwrap();
+        assert_eq!(coord.players_spawned, 0);
+        let id = input1
+            .active_auth_request_details(sess1)
+            .unwrap()
+            .request_id
+            .get();
+        *event.borrow_mut() = Some(ProviderEvent::Verified(id));
+        coord.pump_protection(&mut input1, &journal).unwrap();
+        assert!(!coord.pending_pbo_spawn.contains_key(&sess1));
+    }
     assert_eq!(coord.players_spawned, 1);
     assert!(coord.pbo_verifiers.get(&sess1).unwrap().is_approved());
 
@@ -5421,6 +5470,26 @@ fn wave9_live_fix_nonblocking_admission_clientstate3_and_spawn_gate() {
                 "must NEVER send Channel 2 Verdict on Approved"
             );
         }
+    }
+
+    if protected {
+        super::stage4::apply_steam_validation_and_advance(
+            steam1,
+            6,
+            &mut input1,
+            &mut coord,
+            &journal,
+        );
+        assert!(!input1.is_session_admitted(sess1));
+        assert!(!coord.sessions.contains_key(&sess1));
+        assert!(!coord.pbo_verifiers.contains_key(&sess1));
+        assert!(
+            !coord
+                .battleye
+                .as_ref()
+                .unwrap()
+                .verified(sess1, coord.elapsed_ms())
+        );
     }
 
     // Case 2: Client sends Channel 2 hard-fail verdict -> rejected with 0x86, no spawn.
@@ -7032,20 +7101,29 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
 #[test]
 fn a2s_rules_and_player_roundtrip_match_dayz_launcher_v2() {
     use super::dedicated::{
-        a2s_challenge_for, build_a2s_player_bytes, build_a2s_rules_bytes,
+        build_a2s_player_bytes, build_a2s_rules_bytes,
     };
     use dayz_config::{beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs};
     use std::net::SocketAddr;
 
-    // 1. Challenge generation is deterministic per source IP + salt and never emits 0xFFFFFFFF.
+    // Source ports may change on retry.
+    let challenges = dayz_query::responder::Challenges::default();
+    let challenge = |addr: SocketAddr| {
+        let dayz_query::responder::Request::Challenge(cookie) =
+            challenges.classify(addr.ip(), 1, true, dayz_query::INFO_REQUEST)
+        else {
+            panic!("expected challenge")
+        };
+        cookie
+    };
     let src_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
     let src_a2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
     let src_b: SocketAddr = "10.0.0.5:41001".parse().unwrap();
-    let ch_a = a2s_challenge_for(src_a, 0x1234_5678);
-    assert_eq!(ch_a, a2s_challenge_for(src_a2, 0x1234_5678));
+    let ch_a = challenge(src_a);
+    assert_eq!(ch_a, challenge(src_a2));
     assert_ne!(ch_a, [0xFF, 0xFF, 0xFF, 0xFF]);
     assert_ne!(ch_a, [0, 0, 0, 0]);
-    assert_ne!(ch_a, a2s_challenge_for(src_b, 0x1234_5678));
+    assert_ne!(ch_a, challenge(src_b));
 
     let ch_reply = dayz_query::encode_reply(&dayz_query::Reply::Challenge(ch_a)).unwrap();
     assert_eq!(&ch_reply[..5], &[0xFF, 0xFF, 0xFF, 0xFF, 0x41]);
@@ -14477,7 +14555,14 @@ Mission CreateCustomMission(string path) {
     assert!(!stopped.mission.mission_lifecycle_running);
 
     // 2. A2S INFO and RULES dynamically report active map "enoch".
-    let info_bytes = super::dedicated::build_a2s_info_bytes(&cfg, 27016, 0, None).unwrap();
+    let info_bytes = super::dedicated::build_a2s_info_bytes(
+        &cfg,
+        0,
+        None,
+        false,
+        super::dedicated::listing_tags(&cfg, (12, 0), false),
+    )
+    .unwrap();
     let dayz_query::Reply::Info(info) = dayz_query::decode_reply(&info_bytes).unwrap() else {
         panic!("expected A2S_INFO reply");
     };
@@ -15504,8 +15589,13 @@ fn p4_container_persistence_wildlife_drops_diseases_cli_mod_and_prometheus() {
     assert_eq!(parsed_run.server_mods, vec!["@Admin"]);
 
     let info_pkt =
-        super::dedicated::build_a2s_info_bytes_with_clock(&cfg, 27016, 0, None, (18, 45)).unwrap();
+        super::dedicated::build_a2s_info_bytes(&cfg, 0, None, false, super::dedicated::listing_tags(&cfg, (18, 45), true)).unwrap();
     let info_str = String::from_utf8_lossy(&info_pkt);
+    assert!(info_str.contains("battleye,"));
+    let dayz_query::Reply::Info(info) = dayz_query::decode_reply(&info_pkt).unwrap() else {
+        panic!("expected INFO");
+    };
+    assert!(!info.secure);
     assert!(info_str.contains("18:45"));
     assert!(info_str.contains("shard"));
     let rules_pkt = super::dedicated::build_a2s_rules_bytes_with_meta(

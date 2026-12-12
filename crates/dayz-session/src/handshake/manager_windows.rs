@@ -2108,6 +2108,10 @@ impl<N> WindowsInputManager<N> {
         self.admission_gate.active_request(session)
     }
 
+    pub fn session_peer(&self, session: SessionId) -> Option<SocketAddr> {
+        self.owner.sessions.peer(session)
+    }
+
     pub fn is_session_admitted(&self, session: SessionId) -> bool {
         self.admission_gate.is_admitted(session)
     }
