@@ -746,6 +746,7 @@ impl MedicalStatusState {
         }
     }
 
+    #[inline]
     pub fn movement_limit(&self) -> Option<f32> {
         match self.broken_legs_state {
             1 => Some(0.7),
@@ -918,6 +919,7 @@ impl MedicalStatusState {
         }
     }
 
+    #[inline]
     pub fn step(
         &mut self,
         vitals: &mut PlayerVitals,
@@ -940,6 +942,7 @@ impl MedicalStatusState {
     }
 
     /// Use the measured wetness of equipped garments without applying rain twice.
+    #[inline]
     pub fn step_with_worn_clothing(
         &mut self,
         vitals: &mut PlayerVitals,
@@ -947,15 +950,46 @@ impl MedicalStatusState {
         near_heat: bool,
         dt_secs: f32,
     ) -> MedicalTickOutcome {
+        if dt_secs <= 0.0 || !dt_secs.is_finite() || !vitals.is_alive() {
+            return MedicalTickOutcome {
+                modifier_sync_mask: self.modifier_sync_mask(),
+                triggered_symptom: None,
+                broken_legs_changed: false,
+                hemolytic_or_poison_damage: 0.0,
+            };
+        }
+        // Fast-path for healthy dry players with no active diseases, medications, or fractures.
+        if self.clothing_wetness01 <= 0.0
+            && rain_01 <= 0.0
+            && self.antibiotic_secs_remaining <= 0.0
+            && self.charcoal_secs_remaining <= 0.0
+            && self.vitamin_secs_remaining <= 0.0
+            && self.painkiller_secs_remaining <= 0.0
+            && self.epinephrine_secs_remaining <= 0.0
+            && self.influenza_level <= 0.05
+            && self.cholera_level <= 0.05
+            && self.salmonella_level <= 0.05
+            && self.wound_infection_stage == 0
+            && self.chemical_poisoning_level <= 0.05
+            && self.broken_legs_state == 0
+            && !self.kuru_active
+        {
+            if self.symptom_cooldown_s > 0.0 {
+                self.symptom_cooldown_s = (self.symptom_cooldown_s - dt_secs).max(0.0);
+            }
+            return MedicalTickOutcome {
+                modifier_sync_mask: self.modifier_sync_mask(),
+                triggered_symptom: None,
+                broken_legs_changed: false,
+                hemolytic_or_poison_damage: 0.0,
+            };
+        }
         let mut outcome = MedicalTickOutcome {
             modifier_sync_mask: self.modifier_sync_mask(),
             triggered_symptom: None,
             broken_legs_changed: false,
             hemolytic_or_poison_damage: 0.0,
         };
-        if dt_secs <= 0.0 || !dt_secs.is_finite() || !vitals.is_alive() {
-            return outcome;
-        }
 
         let protection = self.clothing_insulation
             * self.clothing_durability01
@@ -1646,6 +1680,7 @@ impl SurvivalEngine {
     }
 
     /// Advances `vitals` and `stamina` by `dt_secs` under `env`, `activity`, and nearby heat.
+    #[inline]
     pub fn step_player(
         &self,
         vitals: &mut PlayerVitals,
@@ -1677,22 +1712,22 @@ impl SurvivalEngine {
             };
         }
 
-        // 1. Stamina & effective activity
-        let (effective_activity, sprint_allowed) = match activity {
+        // 1. Stamina & effective activity (single match yielding activity_mult + sprint_allowed)
+        let (activity_mult, sprint_allowed) = match activity {
             ActivityLevel::Sprint if *stamina > 0.0 => {
                 *stamina = (*stamina - self.config.sprint_stamina_drain_per_sec * dt_secs)
                     .clamp(0.0, MAX_STAMINA);
-                (ActivityLevel::Sprint, *stamina > 0.0)
+                (2.6f32, *stamina > 0.0)
             }
             ActivityLevel::Sprint | ActivityLevel::Walk => {
                 *stamina = (*stamina + self.config.walk_stamina_recovery_per_sec * dt_secs)
                     .clamp(0.0, MAX_STAMINA);
-                (ActivityLevel::Walk, *stamina > 5.0)
+                (1.5f32, *stamina > 5.0)
             }
             ActivityLevel::Idle => {
                 *stamina = (*stamina + self.config.idle_stamina_recovery_per_sec * dt_secs)
                     .clamp(0.0, MAX_STAMINA);
-                (ActivityLevel::Idle, *stamina > 5.0)
+                (1.0f32, *stamina > 5.0)
             }
         };
 
@@ -1700,40 +1735,32 @@ impl SurvivalEngine {
         let target_core_c = compute_target_core_temp_c(env, near_heat_source, &self.config);
         let temp_rate = if near_heat_source { 0.25 } else { 0.08 };
         let alpha = (temp_rate * dt_secs).clamp(0.0, 1.0);
-        vitals.temperature_c = (vitals.temperature_c + (target_core_c - vitals.temperature_c) * alpha)
+        let next_temp = (vitals.temperature_c + (target_core_c - vitals.temperature_c) * alpha)
             .clamp(30.0, 42.0);
-        let thermal_stress = classify_thermal_stress(vitals.temperature_c);
+        vitals.temperature_c = next_temp;
+        let thermal_stress = classify_thermal_stress(next_temp);
 
         // 3. Calorie & water metabolism scaled by activity + thermal stress
-        let activity_mult = match effective_activity {
-            ActivityLevel::Idle => 1.0,
-            ActivityLevel::Walk => 1.5,
-            ActivityLevel::Sprint => 2.6,
-        };
-        let cold_energy_mult = if thermal_stress == ThermalStress::Hypothermia {
-            1.6
-        } else {
-            1.0
-        };
-        let heat_water_mult = if thermal_stress == ThermalStress::Hyperthermia {
-            1.75
-        } else {
-            1.0
+        let (cold_energy_mult, heat_water_mult, thermal_drain) = match thermal_stress {
+            ThermalStress::Normal => (1.0f32, 1.0f32, 0.0f32),
+            ThermalStress::Hypothermia => (1.6f32, 1.0f32, 0.25f32),
+            ThermalStress::Hyperthermia => (1.0f32, 1.75f32, 0.25f32),
         };
 
-        vitals.energy = (vitals.energy
-            - self.config.base_energy_burn_per_sec * activity_mult * cold_energy_mult * dt_secs)
-            .clamp(0.0, MAX_ENERGY);
-        vitals.water = (vitals.water
-            - self.config.base_water_burn_per_sec * activity_mult * heat_water_mult * dt_secs)
-            .clamp(0.0, MAX_WATER);
+        let act_dt = activity_mult * dt_secs;
+        vitals.energy =
+            (vitals.energy - self.config.base_energy_burn_per_sec * cold_energy_mult * act_dt)
+                .clamp(0.0, MAX_ENERGY);
+        vitals.water =
+            (vitals.water - self.config.base_water_burn_per_sec * heat_water_mult * act_dt)
+                .clamp(0.0, MAX_WATER);
 
         // 4. Bleeding blood loss
-        let bleed_rate = self.config.bleed_loss_per_source_per_sec.clamp(
-            BLEED_LOSS_MIN_PER_SOURCE_PER_SEC,
-            BLEED_LOSS_MAX_PER_SOURCE_PER_SEC,
-        );
         let bleed_blood_loss = if vitals.bleeding_sources > 0 {
+            let bleed_rate = self.config.bleed_loss_per_source_per_sec.clamp(
+                BLEED_LOSS_MIN_PER_SOURCE_PER_SEC,
+                BLEED_LOSS_MAX_PER_SOURCE_PER_SEC,
+            );
             let loss = (vitals.bleeding_sources as f32 * bleed_rate * dt_secs).min(vitals.blood);
             vitals.blood = (vitals.blood - loss).clamp(0.0, MAX_BLOOD);
             loss
@@ -1745,12 +1772,13 @@ impl SurvivalEngine {
         let mut blood_regen = 0.0;
         if vitals.bleeding_sources == 0
             && vitals.blood > 0.0
+            && vitals.blood < MAX_BLOOD
             && vitals.energy >= 250.0
             && vitals.water >= 250.0
         {
             let before = vitals.blood;
             let hydr_factor =
-                ((vitals.energy / 1000.0).min(1.5) + (vitals.water / 1000.0).min(1.5)) * 0.5;
+                ((vitals.energy * 0.001).min(1.5) + (vitals.water * 0.001).min(1.5)) * 0.5;
             vitals.blood = (vitals.blood
                 + self.config.blood_regen_per_sec * hydr_factor.max(0.5) * dt_secs)
                 .clamp(0.0, MAX_BLOOD);
@@ -1758,7 +1786,7 @@ impl SurvivalEngine {
         }
 
         let mut health_regen = 0.0;
-        let mut health_drain = 0.0;
+        let mut health_drain = thermal_drain;
         if vitals.energy <= 0.0 {
             health_drain += 0.35;
         }
@@ -1768,13 +1796,11 @@ impl SurvivalEngine {
         if vitals.blood < 2500.0 {
             health_drain += 0.4;
         }
-        if thermal_stress != ThermalStress::Normal {
-            health_drain += 0.25;
-        }
 
         if health_drain > 0.0 {
             vitals.health = (vitals.health - health_drain * dt_secs).clamp(0.0, MAX_HEALTH);
-        } else if vitals.bleeding_sources == 0
+        } else if vitals.health < MAX_HEALTH
+            && vitals.bleeding_sources == 0
             && vitals.blood >= 3500.0
             && vitals.energy >= 350.0
             && vitals.water >= 350.0
@@ -1938,6 +1964,7 @@ impl SurvivalEngine {
     }
 }
 
+#[inline]
 fn classify_thermal_stress(temp_c: f32) -> ThermalStress {
     if temp_c < 35.0 {
         ThermalStress::Hypothermia
@@ -1948,21 +1975,13 @@ fn classify_thermal_stress(temp_c: f32) -> ThermalStress {
     }
 }
 
+#[inline]
 fn compute_target_core_temp_c(
     env: &WorldEnvironment,
     near_heat_source: bool,
     cfg: &SurvivalConfig,
 ) -> f32 {
-    let w = env.weather();
-    let is_night = env.date_time().is_nighttime();
-    let mut ambient_chill = 0.0f32;
-    if is_night {
-        ambient_chill += 1.6;
-    }
-    ambient_chill += w.rain * 1.8;
-    ambient_chill += w.snowfall * 2.5;
-    ambient_chill += (w.wind_speed / 20.0).clamp(0.0, 1.0) * 0.9;
-
+    let ambient_chill = env.ambient_chill_c();
     let heat_offset = if near_heat_source {
         cfg.heat_source_warmth_bonus_c
     } else {

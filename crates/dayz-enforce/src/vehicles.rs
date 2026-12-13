@@ -125,11 +125,45 @@ static DEFAULT_MOTORBIKE_ATTACHMENTS: &[&str] = &[
 ];
 static DEFAULT_BOAT_ATTACHMENTS: &[&str] = &["SparkPlug"];
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if hb.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < nlen && hb[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 impl VehicleSpec {
     /// Resolve vanilla DayZ `1.30` vehicle specs from entity classname.
     pub fn for_classname(classname: &str) -> Self {
-        let low = classname.trim().to_ascii_lowercase();
-        if low.starts_with("boat_") || low == "boatscript" {
+        let name = classname.trim();
+        if starts_with_ignore_ascii_case(name, "boat_") || name.eq_ignore_ascii_case("boatscript") {
             return Self {
                 kind: VehicleKind::Boat,
                 seat_count: 4,
@@ -158,7 +192,7 @@ impl VehicleSpec {
                 default_attachments: DEFAULT_BOAT_ATTACHMENTS,
             };
         }
-        if low.starts_with("motorbike_") {
+        if starts_with_ignore_ascii_case(name, "motorbike_") {
             return Self {
                 kind: VehicleKind::Motorbike,
                 seat_count: 2,
@@ -182,7 +216,7 @@ impl VehicleSpec {
                 default_attachments: DEFAULT_MOTORBIKE_ATTACHMENTS,
             };
         }
-        if low.starts_with("truck_01") {
+        if starts_with_ignore_ascii_case(name, "truck_01") {
             return Self {
                 kind: VehicleKind::Truck,
                 seat_count: 4,
@@ -211,7 +245,7 @@ impl VehicleSpec {
                 default_attachments: DEFAULT_TRUCK01_ATTACHMENTS,
             };
         }
-        if low.starts_with("offroad_02") {
+        if starts_with_ignore_ascii_case(name, "offroad_02") {
             return Self {
                 kind: VehicleKind::Car,
                 seat_count: 4,
@@ -240,7 +274,7 @@ impl VehicleSpec {
                 default_attachments: DEFAULT_OFFROAD02_ATTACHMENTS,
             };
         }
-        if low.starts_with("civiliansedan") {
+        if starts_with_ignore_ascii_case(name, "civiliansedan") {
             return Self {
                 kind: VehicleKind::Car,
                 seat_count: 4,
@@ -269,7 +303,7 @@ impl VehicleSpec {
                 default_attachments: DEFAULT_CIVSEDAN_ATTACHMENTS,
             };
         }
-        if low.starts_with("hatchback_02") {
+        if starts_with_ignore_ascii_case(name, "hatchback_02") {
             return Self {
                 kind: VehicleKind::Car,
                 seat_count: 4,
@@ -298,7 +332,7 @@ impl VehicleSpec {
                 default_attachments: DEFAULT_HATCHBACK02_ATTACHMENTS,
             };
         }
-        if low.starts_with("sedan_02") {
+        if starts_with_ignore_ascii_case(name, "sedan_02") {
             return Self {
                 kind: VehicleKind::Car,
                 seat_count: 4,
@@ -405,6 +439,16 @@ impl VehiclePartsState {
         parts
     }
 
+    #[inline]
+    pub(crate) fn wheel_healths_hash(&self) -> u64 {
+        let mut h = self.wheel_healths.len() as u64;
+        for &w in &self.wheel_healths {
+            h = h.rotate_left(17) ^ u64::from(w.to_bits());
+        }
+        h
+    }
+
+    #[inline]
     pub fn accepts(spec: &VehicleSpec, name: &str) -> bool {
         spec.default_attachments
             .iter()
@@ -412,30 +456,29 @@ impl VehiclePartsState {
             || (name.eq_ignore_ascii_case("NivaWheel")
                 && spec.default_attachments.contains(&"HatchbackWheel"))
             || (spec.door_count > 0
-                && ["door", "hood", "trunk"]
-                    .iter()
-                    .any(|part| name.to_ascii_lowercase().contains(part)))
+                && (contains_ignore_ascii_case(name, b"door")
+                    || contains_ignore_ascii_case(name, b"hood")
+                    || contains_ignore_ascii_case(name, b"trunk")))
     }
 
     pub fn attach_part(&mut self, spec: &VehicleSpec, oid: u64, classname: &str, health01: f32) {
-        if !Self::accepts(spec, classname) || !health01.is_finite() {
+        if !Self::accepts(spec, classname) || (health01.to_bits() & 0x7fff_ffff) >= 0x7f80_0000 {
             return;
         }
         let h = health01.clamp(0.0, 1.0);
         self.detach_part(spec, oid);
-        let low = classname.to_ascii_lowercase();
-        if low.contains("battery") {
+        if contains_ignore_ascii_case(classname, b"battery") {
             self.has_battery = true;
             self.battery_health01 = h;
         } else if classname.eq_ignore_ascii_case(spec.ignition_plug_kind) {
             self.has_ignition_plug = true;
             self.ignition_plug_health01 = h;
-        } else if low.contains("radiator") {
+        } else if contains_ignore_ascii_case(classname, b"radiator") {
             self.has_radiator = true;
             self.radiator_health01 = h;
-        } else if low.contains("headlight") && h > 0.01 {
+        } else if contains_ignore_ascii_case(classname, b"headlight") && h > 0.01 {
             self.headlight_bulbs = self.headlight_bulbs.saturating_add(1).min(2);
-        } else if low.contains("wheel") {
+        } else if contains_ignore_ascii_case(classname, b"wheel") {
             let Some(i) = self.wheel_oids.iter().position(Option::is_none) else {
                 return;
             };
@@ -454,31 +497,30 @@ impl VehiclePartsState {
         if let Some(i) = self.wheel_oids.iter().position(|id| *id == Some(oid)) {
             self.wheel_oids[i] = None;
             self.wheel_healths[i] = 0.;
-        } else if !cls.to_ascii_lowercase().contains("headlight") || hp > 0.01 {
+        } else if !contains_ignore_ascii_case(&cls, b"headlight") || hp > 0.01 {
             self.clear_part_by_classname(spec, &cls);
         }
         Some(cls)
     }
 
     pub fn clear_part_by_classname(&mut self, spec: &VehicleSpec, classname: &str) {
-        let low = classname.to_ascii_lowercase();
         let remaining = self
             .attached_items
             .iter()
             .find(|(_, c, _)| c.eq_ignore_ascii_case(classname))
             .map(|(_, _, hp)| *hp);
-        if low.contains("battery") {
+        if contains_ignore_ascii_case(classname, b"battery") {
             self.has_battery = remaining.is_some();
             self.battery_health01 = remaining.unwrap_or_default();
         } else if classname.eq_ignore_ascii_case(spec.ignition_plug_kind) {
             self.has_ignition_plug = remaining.is_some();
             self.ignition_plug_health01 = remaining.unwrap_or_default();
-        } else if low.contains("radiator") {
+        } else if contains_ignore_ascii_case(classname, b"radiator") {
             self.has_radiator = remaining.is_some();
             self.radiator_health01 = remaining.unwrap_or_default();
-        } else if low.contains("headlight") {
+        } else if contains_ignore_ascii_case(classname, b"headlight") {
             self.headlight_bulbs = self.headlight_bulbs.saturating_sub(1);
-        } else if low.contains("wheel") && spec.wheel_count > 0 {
+        } else if contains_ignore_ascii_case(classname, b"wheel") && spec.wheel_count > 0 {
             if let Some(slot) = self.wheel_healths.iter_mut().rfind(|w| **w > 0.05) {
                 *slot = 0.0;
             }
@@ -486,26 +528,29 @@ impl VehiclePartsState {
     }
 
     /// Traction multiplier in `[0.0, 1.0]` derived from mounted, non-ruined wheels.
+    #[inline]
     pub fn wheel_traction_factor(&self, spec: &VehicleSpec) -> f32 {
         if spec.wheel_count == 0 || spec.kind == VehicleKind::Boat {
             return 1.0;
         }
-        let healthy: Vec<f32> = self
-            .wheel_healths
-            .iter()
-            .copied()
-            .filter(|&w| w > 0.05)
-            .collect();
-        if spec.kind == VehicleKind::Motorbike && healthy.len() < 2 {
+        let mut healthy_count = 0usize;
+        let mut sum = 0.0f32;
+        for &w in &self.wheel_healths {
+            if w > 0.05 {
+                healthy_count += 1;
+                sum += w.clamp(0.25, 1.0);
+            }
+        }
+        if spec.kind == VehicleKind::Motorbike && healthy_count < 2 {
             return 0.0;
         }
-        if healthy.is_empty() {
+        if healthy_count == 0 {
             return 0.0;
         }
-        let sum: f32 = healthy.iter().map(|w| w.clamp(0.25, 1.0)).sum();
         (sum / spec.wheel_count as f32).clamp(0.0, 1.0)
     }
 
+    #[inline]
     pub fn can_start_engine(
         &self,
         spec: &VehicleSpec,
@@ -743,10 +788,12 @@ impl VehicleRuntimeState {
         Some(idx)
     }
 
+    #[inline]
     pub fn seat_of(&self, player_oid: u64) -> Option<usize> {
         self.seats.iter().position(|s| *s == Some(player_oid))
     }
 
+    #[inline]
     pub fn driver_oid(&self) -> Option<u64> {
         self.seats.first().and_then(|s| *s)
     }
@@ -755,10 +802,12 @@ impl VehicleRuntimeState {
         self.seats.iter().map(|s| s.unwrap_or(0)).collect()
     }
 
+    #[inline]
     pub fn has_any_occupant(&self) -> bool {
         self.seats.iter().any(Option::is_some)
     }
 
+    #[inline]
     pub fn seat_world_position(&self, seat_idx: usize) -> [f32; 3] {
         let local = self
             .spec
@@ -767,15 +816,18 @@ impl VehicleRuntimeState {
             .copied()
             .unwrap_or([0.0, 0.7, 0.0]);
         let m = self.orientation_matrix();
-        std::array::from_fn(|i| {
-            self.position[i] + local[0] * m[i] + local[1] * m[i + 3] + local[2] * m[i + 6]
-        })
+        [
+            self.position[0] + local[0] * m[0] + local[1] * m[3] + local[2] * m[6],
+            self.position[1] + local[0] * m[1] + local[1] * m[4] + local[2] * m[7],
+            self.position[2] + local[0] * m[2] + local[1] * m[5] + local[2] * m[8],
+        ]
     }
 
+    #[inline]
     pub fn exit_world_position(&self, seat_idx: usize) -> [f32; 3] {
-        let side = if seat_idx % 2 == 0 { -2.0 } else { 2.0 };
+        let side = if seat_idx & 1 == 0 { -2.0 } else { 2.0 };
         let z_off = if seat_idx >= 2 { -0.7 } else { 0.1 };
-        let (sy, cy) = self.yaw.sin_cos();
+        let (sy, cy) = physics::fast_sin_cos(self.yaw);
         let wx = side * cy + z_off * sy;
         let wz = -side * sy + z_off * cy;
         [
@@ -813,6 +865,7 @@ impl VehicleRuntimeState {
         }
     }
 
+    #[inline]
     pub fn stop_engine(&mut self) {
         self.engine_on = false;
         self.rpm = 0.0;
@@ -864,16 +917,12 @@ impl VehicleRuntimeState {
         dt: f32,
         mut terrain_fn: impl FnMut(f32, f32) -> (f32, [f32; 3], bool),
     ) -> [f32; 9] {
-        let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1]).sqrt();
-        let nx = if len > 1e-4 {
-            dir_xz[0] / len
+        let len_sq = dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1];
+        let (nx, nz) = if len_sq > 1e-8 {
+            let inv = len_sq.sqrt().recip();
+            (dir_xz[0] * inv, dir_xz[1] * inv)
         } else {
-            self.yaw.sin()
-        };
-        let nz = if len > 1e-4 {
-            dir_xz[1] / len
-        } else {
-            self.yaw.cos()
+            physics::fast_sin_cos(self.yaw)
         };
         let step_dist = (if self.kind == VehicleKind::Boat {
             1.4
@@ -916,22 +965,34 @@ impl VehicleRuntimeState {
         }
     }
 
+    #[inline]
     pub fn orientation_matrix(&self) -> [f32; 9] {
+        if let Some(m) = self
+            .suspension
+            .cached_orientation(self.yaw, self.pitch, self.roll)
+        {
+            return m;
+        }
         yaw_pitch_roll_to_mat3(self.yaw, self.pitch, self.roll)
     }
 
     fn align_to_normal(&mut self, normal: [f32; 3]) -> [f32; 9] {
-        let (sy, cy) = self.yaw.sin_cos();
+        let (sy, cy) = physics::fast_sin_cos(self.yaw);
         let nx = normal[0];
         let ny = normal[1].max(0.2);
         let nz = normal[2];
-        let pitch_target = (nx * sy + nz * cy).atan2(ny).clamp(-0.65, 0.65);
-        let roll_target = (nz * sy - nx * cy).atan2(ny).clamp(-0.55, 0.55);
+        let inv_ny = ny.recip();
+        let pitch_target = physics::fast_atan((nx * sy + nz * cy) * inv_ny).clamp(-0.65, 0.65);
+        let roll_target = physics::fast_atan((nz * sy - nx * cy) * inv_ny).clamp(-0.55, 0.55);
         self.pitch = pitch_target;
         self.roll = roll_target;
-        self.orientation_matrix()
+        let mat = yaw_pitch_roll_to_mat3_sc(sy, cy, pitch_target, roll_target);
+        self.suspension
+            .set_cached_orientation(self.yaw, pitch_target, roll_target, mat);
+        mat
     }
 
+    #[inline]
     fn step_engine(
         &mut self,
         dt: f32,
@@ -956,12 +1017,10 @@ impl VehicleRuntimeState {
                 }
             } else {
                 let load = 0.25 + throttle * 0.95 + reverse_want * 0.5;
-                let burn_l_per_s = if self.kind == VehicleKind::Truck {
-                    0.011
-                } else if self.kind == VehicleKind::Motorbike || self.kind == VehicleKind::Boat {
-                    0.0055
-                } else {
-                    0.0075
+                let burn_l_per_s = match self.kind {
+                    VehicleKind::Truck => 0.011,
+                    VehicleKind::Motorbike | VehicleKind::Boat => 0.0055,
+                    VehicleKind::Car => 0.0075,
                 } * load;
                 self.fluids.fuel_l = (self.fluids.fuel_l - burn_l_per_s * dt).max(0.0);
                 if self.fluids.fuel_l <= 0.01 {
@@ -999,11 +1058,21 @@ impl VehicleRuntimeState {
     }
 }
 
-/// Compute a orthonormal row-major `3x3` orientation matrix from `(yaw, pitch, roll)` radians.
-pub fn yaw_pitch_roll_to_mat3(yaw: f32, pitch: f32, roll: f32) -> [f32; 9] {
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    let (sr, cr) = roll.sin_cos();
+#[inline(always)]
+pub(crate) fn yaw_pitch_roll_to_mat3_sc(sy: f32, cy: f32, pitch: f32, roll: f32) -> [f32; 9] {
+    if pitch == 0.0 && roll == 0.0 {
+        return [cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy];
+    }
+    let (sp, cp) = if pitch == 0.0 {
+        (0.0, 1.0)
+    } else {
+        physics::fast_sin_cos(pitch)
+    };
+    let (sr, cr) = if roll == 0.0 {
+        (0.0, 1.0)
+    } else {
+        physics::fast_sin_cos(roll)
+    };
     [
         cy * cr + sy * sp * sr,
         cp * sr,
@@ -1015,6 +1084,13 @@ pub fn yaw_pitch_roll_to_mat3(yaw: f32, pitch: f32, roll: f32) -> [f32; 9] {
         -sp,
         cy * cp,
     ]
+}
+
+/// Compute a orthonormal row-major `3x3` orientation matrix from `(yaw, pitch, roll)` radians.
+#[inline]
+pub fn yaw_pitch_roll_to_mat3(yaw: f32, pitch: f32, roll: f32) -> [f32; 9] {
+    let (sy, cy) = physics::fast_sin_cos(yaw);
+    yaw_pitch_roll_to_mat3_sc(sy, cy, pitch, roll)
 }
 
 /// Persisted snapshot decoded from a `VH01` payload inside `world_objects.bin`.
@@ -1037,37 +1113,46 @@ pub struct PersistedVehicleSnapshot {
 }
 
 /// Encode vehicle state into compact `VH01` payload bytes (`world_objects.bin`).
+#[inline]
 pub fn encode_vehicle_payload(state: &VehicleRuntimeState) -> Vec<u8> {
-    let wcount = state.parts.wheel_healths.len().min(u8::MAX as usize) as u8;
-    let mut out = Vec::with_capacity(42 + usize::from(wcount) * 4);
-    out.extend_from_slice(&VEHICLE_PAYLOAD_TAG);
-    out.push(1); // version
+    let wcount = state.parts.wheel_healths.len().min(u8::MAX as usize);
     let flags = u8::from(state.headlights_on)
         | (u8::from(state.parts.has_battery) << 1)
         | (u8::from(state.parts.has_ignition_plug) << 2)
         | (u8::from(state.parts.has_radiator) << 3);
-    out.push(flags);
-    out.push(state.parts.doors_open_mask);
-    out.push(wcount);
-    for v in [
-        state.fluids.fuel_l,
-        state.fluids.coolant_l,
-        state.fluids.oil_l,
-        state.engine_health01,
-        state.chassis_health01,
-        state.parts.battery_health01,
-        state.parts.ignition_plug_health01,
-        state.parts.radiator_health01,
-    ] {
-        out.extend_from_slice(&v.to_le_bytes());
+    let total = 40 + wcount * 4;
+    let write_header_and_floats = |buf: &mut [u8]| {
+        buf[0..4].copy_from_slice(&VEHICLE_PAYLOAD_TAG);
+        buf[4] = 1; // version
+        buf[5] = flags;
+        buf[6] = state.parts.doors_open_mask;
+        buf[7] = wcount as u8;
+        buf[8..12].copy_from_slice(&state.fluids.fuel_l.to_le_bytes());
+        buf[12..16].copy_from_slice(&state.fluids.coolant_l.to_le_bytes());
+        buf[16..20].copy_from_slice(&state.fluids.oil_l.to_le_bytes());
+        buf[20..24].copy_from_slice(&state.engine_health01.to_le_bytes());
+        buf[24..28].copy_from_slice(&state.chassis_health01.to_le_bytes());
+        buf[28..32].copy_from_slice(&state.parts.battery_health01.to_le_bytes());
+        buf[32..36].copy_from_slice(&state.parts.ignition_plug_health01.to_le_bytes());
+        buf[36..40].copy_from_slice(&state.parts.radiator_health01.to_le_bytes());
+        for (i, &wh) in state.parts.wheel_healths.iter().take(wcount).enumerate() {
+            let off = 40 + i * 4;
+            buf[off..off + 4].copy_from_slice(&wh.to_le_bytes());
+        }
+    };
+    if wcount <= 8 {
+        let mut stack = [0u8; 72];
+        write_header_and_floats(&mut stack[..total]);
+        stack[..total].to_vec()
+    } else {
+        let mut out = vec![0u8; total];
+        write_header_and_floats(&mut out);
+        out
     }
-    for &wh in state.parts.wheel_healths.iter().take(usize::from(wcount)) {
-        out.extend_from_slice(&wh.to_le_bytes());
-    }
-    out
 }
 
 /// Decode a `VH01` payload from `world_objects.bin`.
+#[inline]
 pub fn decode_vehicle_payload(bytes: &[u8]) -> Option<PersistedVehicleSnapshot> {
     if bytes.len() < 4 + 4 + 8 * 4 || bytes[..4] != VEHICLE_PAYLOAD_TAG {
         return None;

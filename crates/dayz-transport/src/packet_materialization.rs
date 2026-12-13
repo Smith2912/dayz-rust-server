@@ -73,6 +73,18 @@ impl PacketBuffer {
         self.timestamps = [0, 0];
     }
 
+    /// Clear only the 24-byte header prefix and initialize the observed header fields.
+    /// Hot outbound callers that overwrite the payload via `set_outbound_payload`
+    /// avoid zeroing the entire backing buffer.
+    #[inline]
+    pub fn reset_header(&mut self) {
+        self.buffer[..HEADER].fill(0);
+        self.buffer[..2].copy_from_slice(&(HEADER as u16).to_le_bytes());
+        self.buffer[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        self.used = HEADER;
+        self.timestamps = [0, 0];
+    }
+
     /// Validate first, then copy and publish used count before sampling the clock.
     /// Clock errors retain the new bytes/count and the previous timestamps.
     pub fn materialize<C: PacketClock>(
@@ -532,6 +544,12 @@ mod tests {
         packet.materialize(&input(32, 32, 7), &mut clock).unwrap();
         packet.reset();
         assert_eq!(packet.storage(), expected);
+        assert_eq!(packet.used(), 24);
+        assert_eq!(packet.timestamps(), [0, 0]);
+        packet.materialize(&input(32, 32, 9), &mut clock).unwrap();
+        packet.reset_header();
+        assert_eq!(&packet.storage()[..24], &expected[..24]);
+        assert_eq!(&packet.storage()[24..], &[9; 8]);
         assert_eq!(packet.used(), 24);
         assert_eq!(packet.timestamps(), [0, 0]);
     }

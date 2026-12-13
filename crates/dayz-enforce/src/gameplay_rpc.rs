@@ -13,6 +13,7 @@ use crate::{
         ArmorProfile, HitDamageRequest, PveKillOutcome, PvpHitOutcome, resolve_hit_against_player,
         resolve_pve_creature_hit,
     },
+    fast_hash::FxHashMap,
     mission_server::{
         CharacterCreateRequest, CharacterRecord, DisconnectOutcome, DisconnectRequest, ItemSlot,
         KickReason, MissionError, MissionLifecycle, PlayerIdentity, PlayerLifecycleState,
@@ -23,7 +24,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
@@ -319,16 +320,26 @@ pub struct ScriptRpcSpec {
     pub max_payload_bytes: usize,
 }
 
+const SCRIPT_RPC_FAST_SLOTS: usize = 64;
+
 /// Allowlisted `ScriptRPC(101)` dispatch table (`rpcType` -> metadata & payload bound).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRpcAllowlist {
-    allowed: BTreeMap<i32, ScriptRpcSpec>,
+    fast: [Option<ScriptRpcSpec>; SCRIPT_RPC_FAST_SLOTS],
+    overflow: FxHashMap<i32, ScriptRpcSpec>,
+}
+
+impl Default for ScriptRpcAllowlist {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl ScriptRpcAllowlist {
     pub fn empty() -> Self {
         Self {
-            allowed: BTreeMap::new(),
+            fast: std::array::from_fn(|_| None),
+            overflow: FxHashMap::default(),
         }
     }
 
@@ -345,21 +356,32 @@ impl ScriptRpcAllowlist {
     }
 
     pub fn allow(&mut self, rpc_type: i32, name: impl Into<String>, max_payload_bytes: usize) {
-        self.allowed.insert(
-            rpc_type,
-            ScriptRpcSpec {
-                name: name.into(),
-                max_payload_bytes,
-            },
-        );
+        let spec = ScriptRpcSpec {
+            name: name.into(),
+            max_payload_bytes,
+        };
+        if (0..SCRIPT_RPC_FAST_SLOTS as i32).contains(&rpc_type) {
+            self.fast[rpc_type as usize] = Some(spec);
+        } else {
+            self.overflow.insert(rpc_type, spec);
+        }
     }
 
     pub fn disallow(&mut self, rpc_type: i32) -> bool {
-        self.allowed.remove(&rpc_type).is_some()
+        if (0..SCRIPT_RPC_FAST_SLOTS as i32).contains(&rpc_type) {
+            self.fast[rpc_type as usize].take().is_some()
+        } else {
+            self.overflow.remove(&rpc_type).is_some()
+        }
     }
 
+    #[inline]
     pub fn get(&self, rpc_type: i32) -> Option<&ScriptRpcSpec> {
-        self.allowed.get(&rpc_type)
+        if (0..SCRIPT_RPC_FAST_SLOTS as i32).contains(&rpc_type) {
+            self.fast[rpc_type as usize].as_ref()
+        } else {
+            self.overflow.get(&rpc_type)
+        }
     }
 }
 
@@ -531,8 +553,8 @@ pub struct GameplayRpcTelemetry {
 /// Authoritative server gameplay RPC router & state holder.
 #[derive(Debug, Clone, Default)]
 pub struct GameplayRpcHandler {
-    buildings: HashMap<u64, BuildingState>,
-    ground_items: HashMap<u64, GroundItemEntry>,
+    buildings: FxHashMap<u64, BuildingState>,
+    ground_items: FxHashMap<u64, GroundItemEntry>,
     script_rpc_allowlist: ScriptRpcAllowlist,
     inventory_validator: InventoryValidator,
     telemetry: GameplayRpcTelemetry,
@@ -541,8 +563,8 @@ pub struct GameplayRpcHandler {
 impl GameplayRpcHandler {
     pub fn new() -> Self {
         Self {
-            buildings: HashMap::new(),
-            ground_items: HashMap::new(),
+            buildings: FxHashMap::default(),
+            ground_items: FxHashMap::default(),
             script_rpc_allowlist: ScriptRpcAllowlist::vanilla_defaults(),
             inventory_validator: InventoryValidator::new(AntiCheatPolicy::default()),
             telemetry: GameplayRpcTelemetry::default(),
@@ -551,8 +573,8 @@ impl GameplayRpcHandler {
 
     pub fn with_allowlist(script_rpc_allowlist: ScriptRpcAllowlist) -> Self {
         Self {
-            buildings: HashMap::new(),
-            ground_items: HashMap::new(),
+            buildings: FxHashMap::default(),
+            ground_items: FxHashMap::default(),
             script_rpc_allowlist,
             inventory_validator: InventoryValidator::new(AntiCheatPolicy::default()),
             telemetry: GameplayRpcTelemetry::default(),
@@ -561,8 +583,8 @@ impl GameplayRpcHandler {
 
     pub fn with_anti_cheat_policy(policy: AntiCheatPolicy) -> Self {
         Self {
-            buildings: HashMap::new(),
-            ground_items: HashMap::new(),
+            buildings: FxHashMap::default(),
+            ground_items: FxHashMap::default(),
             script_rpc_allowlist: ScriptRpcAllowlist::vanilla_defaults(),
             inventory_validator: InventoryValidator::new(policy),
             telemetry: GameplayRpcTelemetry::default(),
@@ -665,12 +687,14 @@ impl GameplayRpcHandler {
             });
         }
 
-        let dist = distance_3d(sender_pos, building.position);
-        if dist > request.max_interact_radius_m {
+        let dist_sq = distance_sq_3d(sender_pos, building.position);
+        let max_r = request.max_interact_radius_m;
+        if dist_sq > max_r * max_r {
+            let dist = dist_sq.sqrt();
             self.telemetry.interact_building_rejected += 1;
             return Err(GameplayRpcError::OutOfRange {
                 distance_m_bits: dist.to_bits(),
-                max_m_bits: request.max_interact_radius_m.to_bits(),
+                max_m_bits: max_r.to_bits(),
             });
         }
 
@@ -715,18 +739,16 @@ impl GameplayRpcHandler {
             return Err(GameplayRpcError::InvalidRadius);
         }
 
-        let Some(sender_rec) = mission.player(&request.sender_uid) else {
+        let Some(sender_entry) = mission.player_entry(&request.sender_uid) else {
             self.telemetry.inventory_command_rejected += 1;
             return Err(GameplayRpcError::Mission(MissionError::PlayerNotFound {
                 uid: request.sender_uid,
             }));
         };
-        let sender_norm_uid = sender_rec.uid.clone();
-        let sender_pos = sender_rec.position;
+        let sender_pos = sender_entry.record.position;
         let sender_pos_arr = [sender_pos.x, sender_pos.y, sender_pos.z];
-        let current_inv_len = mission
-            .player_sim(&request.sender_uid)
-            .map_or(0, |s| s.inventory.len());
+        let current_inv_len = sender_entry.sim.inventory.len();
+        let sender_uid_str = request.sender_uid.as_str();
 
         let mut picked_ground_entry: Option<GroundItemEntry> = None;
         let mut drop_ground_entry: Option<GroundItemEntry> = None;
@@ -742,7 +764,7 @@ impl GameplayRpcHandler {
             } => {
                 if let Err(e) = self
                     .inventory_validator
-                    .check_ownership_or_unclaimed(request.object_net_id, &sender_norm_uid)
+                    .check_ownership_or_unclaimed(request.object_net_id, sender_uid_str)
                 {
                     self.telemetry.inventory_command_rejected += 1;
                     return Err(GameplayRpcError::InventoryValidation(e));
@@ -782,7 +804,7 @@ impl GameplayRpcHandler {
                 };
                 if let Err(e) = self.inventory_validator.try_acquire_take(
                     ground_net_id,
-                    &sender_norm_uid,
+                    sender_uid_str,
                     sender_pos_arr,
                     [entry.position.x, entry.position.y, entry.position.z],
                     None,
@@ -817,7 +839,7 @@ impl GameplayRpcHandler {
             InventoryCommandAction::Drop { slot, classname } => {
                 if let Err(e) = self
                     .inventory_validator
-                    .check_ownership_or_unclaimed(request.object_net_id, &sender_norm_uid)
+                    .check_ownership_or_unclaimed(request.object_net_id, sender_uid_str)
                 {
                     self.telemetry.inventory_command_rejected += 1;
                     return Err(GameplayRpcError::InventoryValidation(e));
@@ -859,20 +881,17 @@ impl GameplayRpcHandler {
                 if request.object_net_id != new_ground_net_id
                     && let Err(e) = self
                         .inventory_validator
-                        .check_ownership_or_unclaimed(request.object_net_id, &sender_norm_uid)
+                        .check_ownership_or_unclaimed(request.object_net_id, sender_uid_str)
                 {
                     self.telemetry.inventory_command_rejected += 1;
                     return Err(GameplayRpcError::InventoryValidation(e));
                 }
-                let item_health = mission
-                    .player_sim(&request.sender_uid)
-                    .and_then(|s| {
-                        s.inventory
-                            .iter()
-                            .find(|i| i.slot == from_slot && i.classname == classname)
-                            .map(|i| i.health01)
-                    })
-                    .unwrap_or(1.0);
+                let item_health = sender_entry
+                    .sim
+                    .inventory
+                    .iter()
+                    .find(|i| i.slot == from_slot && i.classname == classname)
+                    .map_or(1.0, |i| i.health01);
                 drop_ground_entry = Some(GroundItemEntry {
                     object_net_id: new_ground_net_id,
                     classname: classname.clone(),
@@ -898,7 +917,7 @@ impl GameplayRpcHandler {
             } => {
                 if let Err(e) = self
                     .inventory_validator
-                    .check_ownership_or_unclaimed(request.object_net_id, &sender_norm_uid)
+                    .check_ownership_or_unclaimed(request.object_net_id, sender_uid_str)
                 {
                     self.telemetry.inventory_command_rejected += 1;
                     return Err(GameplayRpcError::InventoryValidation(e));
@@ -913,7 +932,7 @@ impl GameplayRpcHandler {
             InventoryCommandAction::Consume { slot, classname } => {
                 if let Err(e) = self
                     .inventory_validator
-                    .check_ownership_or_unclaimed(request.object_net_id, &sender_norm_uid)
+                    .check_ownership_or_unclaimed(request.object_net_id, sender_uid_str)
                 {
                     self.telemetry.inventory_command_rejected += 1;
                     return Err(GameplayRpcError::InventoryValidation(e));
@@ -922,7 +941,7 @@ impl GameplayRpcHandler {
             }
         };
 
-        if let Err(e) = mission.apply_inventory_command(&request.sender_uid, op) {
+        if let Err(e) = mission.apply_inventory_command(sender_uid_str, op) {
             if let Some(take_id) = acquired_take_id {
                 self.inventory_validator.release_in_flight(take_id);
             }
@@ -936,10 +955,10 @@ impl GameplayRpcHandler {
 
         if let Some(take_id) = acquired_take_id {
             self.inventory_validator
-                .commit_custody(take_id, Some(&sender_norm_uid));
+                .commit_custody(take_id, Some(sender_uid_str));
         } else if let Some(owner_id) = claim_owner_id {
             self.inventory_validator
-                .commit_custody(owner_id, Some(&sender_norm_uid));
+                .commit_custody(owner_id, Some(sender_uid_str));
         }
 
         if let Some(dropped) = drop_ground_entry {
@@ -952,7 +971,7 @@ impl GameplayRpcHandler {
         let bubble_sq = request.bubble_radius_m * request.bubble_radius_m;
         let (relay_target_uids, relay_target_network_ids) = collect_ready_targets_within(
             mission,
-            Some(request.sender_uid.as_str()),
+            Some(sender_uid_str),
             sender_pos,
             bubble_sq,
         );
@@ -1296,7 +1315,7 @@ impl GameplayRpcHandler {
         }
 
         // Pre-snapshot players whose countdown will expire on this tick without cloning all UIDs.
-        let mut expiring: HashMap<String, (PlayerEntityState, bool)> = HashMap::new();
+        let mut expiring: FxHashMap<String, (PlayerEntityState, bool)> = FxHashMap::default();
         for (uid, rec, sim) in mission.iter_player_sims() {
             if let PlayerLifecycleState::Disconnecting {
                 remaining_secs,
@@ -1394,15 +1413,12 @@ fn collect_ready_targets_within(
     (uids, net_ids)
 }
 
+#[inline]
 fn distance_sq_3d(a: Vec3, b: Vec3) -> f32 {
     let dx = a.x - b.x;
     let dy = a.y - b.y;
     let dz = a.z - b.z;
     dx * dx + dy * dy + dz * dz
-}
-
-fn distance_3d(a: Vec3, b: Vec3) -> f32 {
-    distance_sq_3d(a, b).sqrt()
 }
 
 #[cfg(test)]

@@ -323,6 +323,7 @@ pub struct VonRelayStats {
 
 /// External peer snapshot used with [`VonRelayEngine::route_with_candidates`] when
 /// positions are stored in an external spatial grid.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VonCandidate {
     pub dpnid: u32,
@@ -330,11 +331,36 @@ pub struct VonCandidate {
     pub radio_freq_khz: Option<u32>,
 }
 
+const _: () = assert!(core::mem::offset_of!(VonCandidate, dpnid) == 0);
+const _: () = assert!(core::mem::offset_of!(VonCandidate, pos) == 4);
+const _: () = assert!(core::mem::size_of::<VonCandidate>() >= 16);
+
+#[derive(Default, Clone, Copy)]
+struct FxU32Hasher(u64);
+
+impl std::hash::Hasher for FxU32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FxU32BuildHasher = std::hash::BuildHasherDefault<FxU32Hasher>;
+
 #[derive(Debug, Clone, Copy)]
-struct VonPeerEntry {
-    dpnid: u32,
-    pos: [f32; 3],
-    radio_freq_khz: Option<u32>,
+struct VonPeerBuckets {
     pkt_bucket: TokenBucket,
     byte_bucket: TokenBucket,
 }
@@ -345,23 +371,529 @@ fn pos_is_finite(pos: [f32; 3]) -> bool {
 }
 
 #[inline]
-fn within_range_sq(a: [f32; 3], b: [f32; 3], max_range_sq: f64) -> bool {
-    if !pos_is_finite(a) || !pos_is_finite(b) || max_range_sq <= 0.0 {
-        return false;
+fn detect_avx() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("sse2")
     }
-    let dx = f64::from(a[0]) - f64::from(b[0]);
-    let dy = f64::from(a[1]) - f64::from(b[1]);
-    let dz = f64::from(a[2]) - f64::from(b[2]);
-    (dx * dx + dy * dy + dz * dz) <= max_range_sq
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const fn make_compact_4x32_shuf() -> [[u8; 16]; 16] {
+    let mut table = [[0x80u8; 16]; 16];
+    let mut mask = 0usize;
+    while mask < 16 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if (mask & (1 << lane)) != 0 {
+                let base = (lane * 4) as u8;
+                table[mask][dst] = base;
+                table[mask][dst + 1] = base + 1;
+                table[mask][dst + 2] = base + 2;
+                table[mask][dst + 3] = base + 3;
+                dst += 4;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    table
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const COMPACT_4X32_SHUF: [[u8; 16]; 16] = make_compact_4x32_shuf();
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const POPCNT_4: [usize; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+/// 4-wide AVX exact IEEE 754 `f64` proximity filter + PSHUFB single-store branchless compaction
+/// over SoA peer arrays.
+///
+/// Uses `_mm256_mul_pd` + `_mm256_add_pd` (no FMA) and `_CMP_LE_OQ` (ordered quiet `<=`),
+/// guaranteeing 100% bit-exact parity with scalar `(dx*dx + dy*dy + dz*dz) <= max_range_sq`
+/// including `NaN`, `±inf`, and exact boundary distances.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,ssse3,sse2")]
+unsafe fn filter_direct_soa_avx_branchless(
+    dpnids: &[u32],
+    xs: &[f64],
+    ys: &[f64],
+    zs: &[f64],
+    sender_dpnid: u32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    max_range_sq: f64,
+    out: &mut Vec<u32>,
+) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let len = dpnids.len();
+    debug_assert_eq!(xs.len(), len);
+    debug_assert_eq!(ys.len(), len);
+    debug_assert_eq!(zs.len(), len);
+    debug_assert!(out.is_empty() && out.capacity() >= len);
+
+    let vsx = _mm256_set1_pd(sx);
+    let vsy = _mm256_set1_pd(sy);
+    let vsz = _mm256_set1_pd(sz);
+    let vmax = _mm256_set1_pd(max_range_sq);
+    let vsender = _mm_set1_epi32(sender_dpnid as i32);
+
+    let out_ptr: *mut u32 = out.as_mut_ptr();
+    let mut write_idx = 0usize;
+    let mut i = 0usize;
+    let end4 = len & !3;
+
+    while i < end4 {
+        // SAFETY: i + 4 <= len == xs.len() == ys.len() == zs.len() == dpnids.len().
+        let (dx, dy, dz, v_id) = unsafe {
+            let px = _mm256_loadu_pd(xs.as_ptr().add(i));
+            let py = _mm256_loadu_pd(ys.as_ptr().add(i));
+            let pz = _mm256_loadu_pd(zs.as_ptr().add(i));
+            let id = _mm_loadu_si128(dpnids.as_ptr().add(i).cast());
+            (
+                _mm256_sub_pd(vsx, px),
+                _mm256_sub_pd(vsy, py),
+                _mm256_sub_pd(vsz, pz),
+                id,
+            )
+        };
+        let d2 = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+            _mm256_mul_pd(dz, dz),
+        );
+        let dist_mask = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(d2, vmax)) as usize;
+        let self_mask =
+            _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v_id, vsender))) as usize;
+        let keep_mask = dist_mask & !self_mask;
+
+        // SAFETY: write_idx <= i, so write_idx + 4 <= i + 4 <= len <= out.capacity().
+        unsafe {
+            let shuf = _mm_loadu_si128(COMPACT_4X32_SHUF.get_unchecked(keep_mask).as_ptr().cast());
+            let compacted = _mm_shuffle_epi8(v_id, shuf);
+            _mm_storeu_si128(out_ptr.add(write_idx).cast(), compacted);
+        }
+        write_idx += POPCNT_4[keep_mask];
+        i += 4;
+    }
+
+    while i < len {
+        // SAFETY: i < len and write_idx <= i < len <= out.capacity().
+        unsafe {
+            let dx = sx - *xs.get_unchecked(i);
+            let dy = sy - *ys.get_unchecked(i);
+            let dz = sz - *zs.get_unchecked(i);
+            let id = *dpnids.get_unchecked(i);
+            let keep = ((dx * dx + dy * dy + dz * dz) <= max_range_sq) & (id != sender_dpnid);
+            out_ptr.add(write_idx).write(id);
+            write_idx += usize::from(keep);
+        }
+        i += 1;
+    }
+
+    // SAFETY: indices 0..write_idx were all initialized with valid u32 values.
+    unsafe {
+        out.set_len(write_idx);
+    }
+}
+
+/// 4-wide AVX exact IEEE 754 `f64` proximity filter + 4x4 SSE transpose + PSHUFB single-store
+/// branchless compaction over AoS `VonCandidate` slice.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,ssse3,sse2")]
+unsafe fn filter_direct_candidates_avx_branchless(
+    candidates: &[VonCandidate],
+    sender_dpnid: u32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    max_range_sq: f64,
+    out: &mut Vec<u32>,
+) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let len = candidates.len();
+    debug_assert!(out.is_empty() && out.capacity() >= len);
+
+    let vsx = _mm256_set1_pd(sx);
+    let vsy = _mm256_set1_pd(sy);
+    let vsz = _mm256_set1_pd(sz);
+    let vmax = _mm256_set1_pd(max_range_sq);
+    let vsender = _mm_set1_epi32(sender_dpnid as i32);
+
+    let out_ptr: *mut u32 = out.as_mut_ptr();
+    let mut write_idx = 0usize;
+    let mut i = 0usize;
+    let end8 = len & !7;
+    let end4 = len & !3;
+
+    // 8-candidate (2x4) unrolled loop hides AVX mul/add/cvt latency across two
+    // independent 4-wide streams while preserving exact IEEE 754 f64 arithmetic.
+    while i < end8 {
+        // SAFETY: `VonCandidate` is `#[repr(C)]` with `dpnid` at offset 0 and `pos: [f32; 3]`
+        // at offset 4 (verified by compile-time assertions); i + 8 <= len.
+        let (a0, a1, a2, a3, b0, b1, b2, b3) = unsafe {
+            let base = candidates.as_ptr().add(i);
+            (
+                _mm_loadu_ps(base.cast()),
+                _mm_loadu_ps(base.add(1).cast()),
+                _mm_loadu_ps(base.add(2).cast()),
+                _mm_loadu_ps(base.add(3).cast()),
+                _mm_loadu_ps(base.add(4).cast()),
+                _mm_loadu_ps(base.add(5).cast()),
+                _mm_loadu_ps(base.add(6).cast()),
+                _mm_loadu_ps(base.add(7).cast()),
+            )
+        };
+        let ta0 = _mm_unpacklo_ps(a0, a1);
+        let ta1 = _mm_unpacklo_ps(a2, a3);
+        let ta2 = _mm_unpackhi_ps(a0, a1);
+        let ta3 = _mm_unpackhi_ps(a2, a3);
+        let tb0 = _mm_unpacklo_ps(b0, b1);
+        let tb1 = _mm_unpacklo_ps(b2, b3);
+        let tb2 = _mm_unpackhi_ps(b0, b1);
+        let tb3 = _mm_unpackhi_ps(b2, b3);
+
+        let v_ida = _mm_castps_si128(_mm_movelh_ps(ta0, ta1));
+        let dxa = _mm256_sub_pd(vsx, _mm256_cvtps_pd(_mm_movehl_ps(ta1, ta0)));
+        let dya = _mm256_sub_pd(vsy, _mm256_cvtps_pd(_mm_movelh_ps(ta2, ta3)));
+        let dza = _mm256_sub_pd(vsz, _mm256_cvtps_pd(_mm_movehl_ps(ta3, ta2)));
+
+        let v_idb = _mm_castps_si128(_mm_movelh_ps(tb0, tb1));
+        let dxb = _mm256_sub_pd(vsx, _mm256_cvtps_pd(_mm_movehl_ps(tb1, tb0)));
+        let dyb = _mm256_sub_pd(vsy, _mm256_cvtps_pd(_mm_movelh_ps(tb2, tb3)));
+        let dzb = _mm256_sub_pd(vsz, _mm256_cvtps_pd(_mm_movehl_ps(tb3, tb2)));
+
+        let d2a = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(dxa, dxa), _mm256_mul_pd(dya, dya)),
+            _mm256_mul_pd(dza, dza),
+        );
+        let d2b = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(dxb, dxb), _mm256_mul_pd(dyb, dyb)),
+            _mm256_mul_pd(dzb, dzb),
+        );
+
+        let ma = (_mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(d2a, vmax)) as usize)
+            & !(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v_ida, vsender))) as usize);
+        let mb = (_mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(d2b, vmax)) as usize)
+            & !(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v_idb, vsender))) as usize);
+
+        // SAFETY: write_idx <= i, so write_idx + 4 <= i + 4 < len, and after adding POPCNT_4[ma] <= 4,
+        // write_idx + 4 <= i + 8 <= len <= out.capacity().
+        unsafe {
+            let shufa = _mm_loadu_si128(COMPACT_4X32_SHUF.get_unchecked(ma).as_ptr().cast());
+            _mm_storeu_si128(out_ptr.add(write_idx).cast(), _mm_shuffle_epi8(v_ida, shufa));
+            write_idx += POPCNT_4[ma];
+
+            let shufb = _mm_loadu_si128(COMPACT_4X32_SHUF.get_unchecked(mb).as_ptr().cast());
+            _mm_storeu_si128(out_ptr.add(write_idx).cast(), _mm_shuffle_epi8(v_idb, shufb));
+            write_idx += POPCNT_4[mb];
+        }
+        i += 8;
+    }
+
+    while i < end4 {
+        // SAFETY: i + 4 <= len.
+        let (r0, r1, r2, r3) = unsafe {
+            let base = candidates.as_ptr().add(i);
+            (
+                _mm_loadu_ps(base.cast()),
+                _mm_loadu_ps(base.add(1).cast()),
+                _mm_loadu_ps(base.add(2).cast()),
+                _mm_loadu_ps(base.add(3).cast()),
+            )
+        };
+        let t0 = _mm_unpacklo_ps(r0, r1);
+        let t1 = _mm_unpacklo_ps(r2, r3);
+        let t2 = _mm_unpackhi_ps(r0, r1);
+        let t3 = _mm_unpackhi_ps(r2, r3);
+
+        let v_id = _mm_castps_si128(_mm_movelh_ps(t0, t1));
+        let px = _mm256_cvtps_pd(_mm_movehl_ps(t1, t0));
+        let py = _mm256_cvtps_pd(_mm_movelh_ps(t2, t3));
+        let pz = _mm256_cvtps_pd(_mm_movehl_ps(t3, t2));
+
+        let dx = _mm256_sub_pd(vsx, px);
+        let dy = _mm256_sub_pd(vsy, py);
+        let dz = _mm256_sub_pd(vsz, pz);
+        let d2 = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+            _mm256_mul_pd(dz, dz),
+        );
+        let dist_mask = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(d2, vmax)) as usize;
+        let self_mask =
+            _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v_id, vsender))) as usize;
+        let keep_mask = dist_mask & !self_mask;
+
+        // SAFETY: write_idx <= i, so write_idx + 4 <= i + 4 <= len <= out.capacity().
+        unsafe {
+            let shuf = _mm_loadu_si128(COMPACT_4X32_SHUF.get_unchecked(keep_mask).as_ptr().cast());
+            let compacted = _mm_shuffle_epi8(v_id, shuf);
+            _mm_storeu_si128(out_ptr.add(write_idx).cast(), compacted);
+        }
+        write_idx += POPCNT_4[keep_mask];
+        i += 4;
+    }
+
+    while i < len {
+        // SAFETY: i < len and write_idx <= i < len <= out.capacity().
+        unsafe {
+            let cand = candidates.get_unchecked(i);
+            let dx = sx - f64::from(cand.pos[0]);
+            let dy = sy - f64::from(cand.pos[1]);
+            let dz = sz - f64::from(cand.pos[2]);
+            let keep = ((dx * dx + dy * dy + dz * dz) <= max_range_sq)
+                & (cand.dpnid != sender_dpnid);
+            out_ptr.add(write_idx).write(cand.dpnid);
+            write_idx += usize::from(keep);
+        }
+        i += 1;
+    }
+
+    // SAFETY: indices 0..write_idx were all initialized with valid u32 values.
+    unsafe {
+        out.set_len(write_idx);
+    }
+}
+
+/// 4-wide SSSE3/AVX radio filter + PSHUFB single-store branchless compaction over `VonCandidate` slice.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,ssse3,sse2")]
+unsafe fn filter_radio_candidates_avx_branchless(
+    candidates: &[VonCandidate],
+    sender_dpnid: u32,
+    freq_khz: u32,
+    out: &mut Vec<u32>,
+) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let len = candidates.len();
+    debug_assert!(out.is_empty() && out.capacity() >= len);
+
+    let target = Some(freq_khz);
+    let out_ptr: *mut u32 = out.as_mut_ptr();
+    let mut write_idx = 0usize;
+    let mut i = 0usize;
+    let end4 = len & !3;
+
+    while i < end4 {
+        // SAFETY: i + 4 <= len.
+        let (c0, c1, c2, c3) = unsafe {
+            (
+                candidates.get_unchecked(i),
+                candidates.get_unchecked(i + 1),
+                candidates.get_unchecked(i + 2),
+                candidates.get_unchecked(i + 3),
+            )
+        };
+        let m0 = usize::from((c0.radio_freq_khz == target) & (c0.dpnid != sender_dpnid));
+        let m1 = usize::from((c1.radio_freq_khz == target) & (c1.dpnid != sender_dpnid));
+        let m2 = usize::from((c2.radio_freq_khz == target) & (c2.dpnid != sender_dpnid));
+        let m3 = usize::from((c3.radio_freq_khz == target) & (c3.dpnid != sender_dpnid));
+        let keep_mask = m0 | (m1 << 1) | (m2 << 2) | (m3 << 3);
+        let v_id = _mm_set_epi32(
+            c3.dpnid as i32,
+            c2.dpnid as i32,
+            c1.dpnid as i32,
+            c0.dpnid as i32,
+        );
+        // SAFETY: write_idx <= i, so write_idx + 4 <= i + 4 <= len <= out.capacity().
+        unsafe {
+            let shuf = _mm_loadu_si128(COMPACT_4X32_SHUF.get_unchecked(keep_mask).as_ptr().cast());
+            let compacted = _mm_shuffle_epi8(v_id, shuf);
+            _mm_storeu_si128(out_ptr.add(write_idx).cast(), compacted);
+        }
+        write_idx += POPCNT_4[keep_mask];
+        i += 4;
+    }
+
+    while i < len {
+        // SAFETY: i < len and write_idx <= i < len <= out.capacity().
+        unsafe {
+            let cand = candidates.get_unchecked(i);
+            let keep = (cand.radio_freq_khz == target) & (cand.dpnid != sender_dpnid);
+            out_ptr.add(write_idx).write(cand.dpnid);
+            write_idx += usize::from(keep);
+        }
+        i += 1;
+    }
+
+    // SAFETY: 0..write_idx initialized above.
+    unsafe {
+        out.set_len(write_idx);
+    }
+}
+
+/// 4-wide SSSE3/AVX radio frequency filter + PSHUFB single-store branchless compaction over SoA arrays.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,ssse3,sse2")]
+unsafe fn filter_radio_soa_avx_branchless(
+    dpnids: &[u32],
+    freqs: &[u32],
+    sender_dpnid: u32,
+    freq_khz: u32,
+    out: &mut Vec<u32>,
+) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let len = dpnids.len();
+    debug_assert_eq!(freqs.len(), len);
+    debug_assert!(out.is_empty() && out.capacity() >= len);
+
+    let vfreq = _mm_set1_epi32(freq_khz as i32);
+    let vsender = _mm_set1_epi32(sender_dpnid as i32);
+    let out_ptr: *mut u32 = out.as_mut_ptr();
+    let mut write_idx = 0usize;
+    let mut i = 0usize;
+    let end4 = len & !3;
+
+    while i < end4 {
+        // SAFETY: i + 4 <= len == freqs.len() == dpnids.len().
+        let (vf, v_id) = unsafe {
+            (
+                _mm_loadu_si128(freqs.as_ptr().add(i).cast()),
+                _mm_loadu_si128(dpnids.as_ptr().add(i).cast()),
+            )
+        };
+        let eq_freq = _mm_cmpeq_epi32(vf, vfreq);
+        let eq_self = _mm_cmpeq_epi32(v_id, vsender);
+        let keep = _mm_andnot_si128(eq_self, eq_freq);
+        let keep_mask = _mm_movemask_ps(_mm_castsi128_ps(keep)) as usize;
+
+        // SAFETY: write_idx <= i, so write_idx + 4 <= i + 4 <= len <= out.capacity().
+        unsafe {
+            let shuf = _mm_loadu_si128(COMPACT_4X32_SHUF.get_unchecked(keep_mask).as_ptr().cast());
+            let compacted = _mm_shuffle_epi8(v_id, shuf);
+            _mm_storeu_si128(out_ptr.add(write_idx).cast(), compacted);
+        }
+        write_idx += POPCNT_4[keep_mask];
+        i += 4;
+    }
+
+    while i < len {
+        // SAFETY: i < len and write_idx <= i < len <= out.capacity().
+        unsafe {
+            let id = *dpnids.get_unchecked(i);
+            let keep = (*freqs.get_unchecked(i) == freq_khz) & (id != sender_dpnid);
+            out_ptr.add(write_idx).write(id);
+            write_idx += usize::from(keep);
+        }
+        i += 1;
+    }
+
+    // SAFETY: 0..write_idx initialized above.
+    unsafe {
+        out.set_len(write_idx);
+    }
+}
+
+/// Portable scalar branchless compaction for SoA proximity scan (non-AVX CPUs).
+#[inline]
+fn filter_direct_soa_scalar_branchless(
+    dpnids: &[u32],
+    xs: &[f64],
+    ys: &[f64],
+    zs: &[f64],
+    sender_idx: usize,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    max_range_sq: f64,
+    out: &mut Vec<u32>,
+) {
+    let len = dpnids.len();
+    debug_assert!(out.is_empty() && out.capacity() >= len);
+    let spare = out.spare_capacity_mut();
+    let mut write_idx = 0usize;
+    for i in 0..len {
+        let dx = sx - xs[i];
+        let dy = sy - ys[i];
+        let dz = sz - zs[i];
+        let keep = ((dx * dx + dy * dy + dz * dz) <= max_range_sq) & (i != sender_idx);
+        // SAFETY: write_idx <= i < len <= spare.len().
+        unsafe {
+            spare.get_unchecked_mut(write_idx).write(dpnids[i]);
+        }
+        write_idx += usize::from(keep);
+    }
+    // SAFETY: 0..write_idx initialized above.
+    unsafe {
+        out.set_len(write_idx);
+    }
+}
+
+/// Portable scalar branchless compaction for `VonCandidate` proximity scan (non-AVX CPUs).
+#[inline]
+fn filter_direct_candidates_scalar_branchless(
+    candidates: &[VonCandidate],
+    sender_dpnid: u32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    max_range_sq: f64,
+    out: &mut Vec<u32>,
+) {
+    let len = candidates.len();
+    debug_assert!(out.is_empty() && out.capacity() >= len);
+    let spare = out.spare_capacity_mut();
+    let mut write_idx = 0usize;
+    for cand in candidates {
+        let dx = sx - f64::from(cand.pos[0]);
+        let dy = sy - f64::from(cand.pos[1]);
+        let dz = sz - f64::from(cand.pos[2]);
+        let keep =
+            ((dx * dx + dy * dy + dz * dz) <= max_range_sq) & (cand.dpnid != sender_dpnid);
+        // SAFETY: write_idx < len <= spare.len().
+        unsafe {
+            spare.get_unchecked_mut(write_idx).write(cand.dpnid);
+        }
+        write_idx += usize::from(keep);
+    }
+    // SAFETY: 0..write_idx initialized above.
+    unsafe {
+        out.set_len(write_idx);
+    }
 }
 
 /// Zero-allocation VoN proximity and radio fanout engine with per-sender rate limiting.
+///
+/// Peer coordinates, DPNIDs, and radio frequencies are stored in hot Structure-of-Arrays
+/// (SoA) vectors while rate-limiter token buckets live in a separate cold vector, maximizing
+/// cache density and SIMD/branchless fanout performance at 240+ players.
 #[derive(Debug, Clone)]
 pub struct VonRelayEngine {
     config: VonRelayConfig,
-    peers: Vec<VonPeerEntry>,
-    index_by_dpnid: HashMap<u32, usize>,
+    dpnids: Vec<u32>,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    /// `0` denotes no tuned radio frequency (`None` or `Some(0)`, neither of which
+    /// matches `freq_khz > 0`).
+    radio_freqs: Vec<u32>,
+    buckets: Vec<VonPeerBuckets>,
+    index_by_dpnid: HashMap<u32, usize, FxU32BuildHasher>,
     stats: VonRelayStats,
+    use_avx: bool,
 }
 
 impl Default for VonRelayEngine {
@@ -379,9 +911,15 @@ impl VonRelayEngine {
     pub fn with_capacity(capacity: usize, config: VonRelayConfig) -> Self {
         Self {
             config,
-            peers: Vec::with_capacity(capacity),
-            index_by_dpnid: HashMap::with_capacity(capacity),
+            dpnids: Vec::with_capacity(capacity),
+            xs: Vec::with_capacity(capacity),
+            ys: Vec::with_capacity(capacity),
+            zs: Vec::with_capacity(capacity),
+            radio_freqs: Vec::with_capacity(capacity),
+            buckets: Vec::with_capacity(capacity),
+            index_by_dpnid: HashMap::with_capacity_and_hasher(capacity, FxU32BuildHasher::default()),
             stats: VonRelayStats::default(),
+            use_avx: detect_avx(),
         }
     }
 
@@ -391,9 +929,9 @@ impl VonRelayEngine {
 
     pub fn set_config(&mut self, config: VonRelayConfig) {
         self.config = config;
-        for peer in &mut self.peers {
-            peer.pkt_bucket.sync_cap(config.packet_limit);
-            peer.byte_bucket.sync_cap(config.byte_limit);
+        for b in &mut self.buckets {
+            b.pkt_bucket.sync_cap(config.packet_limit);
+            b.byte_bucket.sync_cap(config.byte_limit);
         }
     }
 
@@ -402,37 +940,48 @@ impl VonRelayEngine {
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers.len()
+        self.dpnids.len()
     }
 
     pub fn register_peer(&mut self, dpnid: u32, pos: [f32; 3]) {
+        let x = f64::from(pos[0]);
+        let y = f64::from(pos[1]);
+        let z = f64::from(pos[2]);
         if let Some(&idx) = self.index_by_dpnid.get(&dpnid) {
-            self.peers[idx].pos = pos;
+            self.xs[idx] = x;
+            self.ys[idx] = y;
+            self.zs[idx] = z;
             return;
         }
-        let idx = self.peers.len();
-        self.peers.push(VonPeerEntry {
-            dpnid,
-            pos,
-            radio_freq_khz: None,
+        let idx = self.dpnids.len();
+        self.dpnids.push(dpnid);
+        self.xs.push(x);
+        self.ys.push(y);
+        self.zs.push(z);
+        self.radio_freqs.push(0);
+        self.buckets.push(VonPeerBuckets {
             pkt_bucket: TokenBucket::new(self.config.packet_limit),
             byte_bucket: TokenBucket::new(self.config.byte_limit),
         });
         self.index_by_dpnid.insert(dpnid, idx);
     }
 
+    #[inline]
     pub fn update_peer_position(&mut self, dpnid: u32, pos: [f32; 3]) -> bool {
         if let Some(&idx) = self.index_by_dpnid.get(&dpnid) {
-            self.peers[idx].pos = pos;
+            self.xs[idx] = f64::from(pos[0]);
+            self.ys[idx] = f64::from(pos[1]);
+            self.zs[idx] = f64::from(pos[2]);
             true
         } else {
             false
         }
     }
 
+    #[inline]
     pub fn set_peer_radio_freq(&mut self, dpnid: u32, radio_freq_khz: Option<u32>) -> bool {
         if let Some(&idx) = self.index_by_dpnid.get(&dpnid) {
-            self.peers[idx].radio_freq_khz = radio_freq_khz;
+            self.radio_freqs[idx] = radio_freq_khz.unwrap_or(0);
             true
         } else {
             false
@@ -443,15 +992,21 @@ impl VonRelayEngine {
         let Some(idx) = self.index_by_dpnid.remove(&dpnid) else {
             return false;
         };
-        let last = self.peers.len() - 1;
-        self.peers.swap_remove(idx);
+        let last = self.dpnids.len() - 1;
+        self.dpnids.swap_remove(idx);
+        self.xs.swap_remove(idx);
+        self.ys.swap_remove(idx);
+        self.zs.swap_remove(idx);
+        self.radio_freqs.swap_remove(idx);
+        self.buckets.swap_remove(idx);
         if idx != last {
-            let moved_dpnid = self.peers[idx].dpnid;
+            let moved_dpnid = self.dpnids[idx];
             self.index_by_dpnid.insert(moved_dpnid, idx);
         }
         true
     }
 
+    #[inline]
     fn validate_and_consume_sender_quota(
         &mut self,
         frame: &VonVoiceFrame<'_>,
@@ -473,7 +1028,7 @@ impl VonRelayEngine {
             self.stats.dropped_unknown_sender += 1;
             return Err(VonRouteOutcome::UnknownSender);
         };
-        let peer = &mut self.peers[sender_idx];
+        let peer = &mut self.buckets[sender_idx];
         peer.pkt_bucket.refill(self.config.packet_limit, now_us);
         peer.byte_bucket.refill(self.config.byte_limit, now_us);
         if !peer.pkt_bucket.has_units(1) || !peer.byte_bucket.has_units(payload_len_u32) {
@@ -498,8 +1053,8 @@ impl VonRelayEngine {
         out: &mut Vec<u32>,
     ) -> VonRouteOutcome {
         out.clear();
-        let sender = match self.validate_and_consume_sender_quota(frame, now_us) {
-            Ok(idx) => self.peers[idx],
+        let sender_idx = match self.validate_and_consume_sender_quota(frame, now_us) {
+            Ok(idx) => idx,
             Err(outcome) => return outcome,
         };
         // Server policy relative to normal speech. The channel header and
@@ -507,22 +1062,56 @@ impl VonRelayEngine {
         let scale: f64 = if device == VoiceDevice::Megaphone {
             4.0
         } else {
-            match level { 0 => 3.0 / 5.0, 2 => 8.0 / 5.0, _ => 1.0 }
+            match level {
+                0 => 3.0 / 5.0,
+                2 => 8.0 / 5.0,
+                _ => 1.0,
+            }
         };
         let range_sq = self.config.direct_range_sq_f64() * scale * scale;
-        for peer in &self.peers {
-            if peer.dpnid == sender.dpnid { continue; }
-            let nearby = within_range_sq(sender.pos, peer.pos, range_sq);
-            if !nearby && !matches!(device, VoiceDevice::Radio(_)) { continue; }
-            if let Some(receiver) = listener(peer.dpnid)
-                && (nearby || receiver == device)
-            {
-                out.push(peer.dpnid);
+        let sx = self.xs[sender_idx];
+        let sy = self.ys[sender_idx];
+        let sz = self.zs[sender_idx];
+        let can_direct = sx.is_finite() && sy.is_finite() && sz.is_finite() && range_sq > 0.0;
+        let is_radio = matches!(device, VoiceDevice::Radio(_));
+
+        if can_direct || is_radio {
+            let len = self.dpnids.len();
+            let dpnids = &self.dpnids[..len];
+            let xs = &self.xs[..len];
+            let ys = &self.ys[..len];
+            let zs = &self.zs[..len];
+            for i in 0..len {
+                if i == sender_idx {
+                    continue;
+                }
+                let nearby = if can_direct {
+                    // Since sx/sy/sz and range_sq are finite, any NaN or +/-inf
+                    // peer coordinate produces NaN or +inf dist_sq, which evaluates
+                    // `<= range_sq` to false without per-peer finite branches.
+                    let dx = sx - xs[i];
+                    let dy = sy - ys[i];
+                    let dz = sz - zs[i];
+                    (dx * dx + dy * dy + dz * dz) <= range_sq
+                } else {
+                    false
+                };
+                if !nearby && !is_radio {
+                    continue;
+                }
+                let peer_dpnid = dpnids[i];
+                if let Some(receiver) = listener(peer_dpnid)
+                    && (nearby || receiver == device)
+                {
+                    out.push(peer_dpnid);
+                }
             }
         }
         self.stats.frames_relayed += 1;
         self.stats.recipients_delivered += out.len() as u64;
-        VonRouteOutcome::Relayed { recipient_count: out.len() }
+        VonRouteOutcome::Relayed {
+            recipient_count: out.len(),
+        }
     }
 
     /// Populates `out_recipients` with all eligible listeners without heap allocation.
@@ -537,28 +1126,130 @@ impl VonRelayEngine {
             Ok(idx) => idx,
             Err(outcome) => return outcome,
         };
-        let sender_pos = self.peers[sender_idx].pos;
-        let max_range_sq = self.config.direct_range_sq_f64();
+        let len = self.dpnids.len();
+        let dpnids = &self.dpnids[..len];
 
         match frame.channel {
             VonChannel::Direct => {
-                if pos_is_finite(sender_pos) && max_range_sq > 0.0 {
-                    for peer in &self.peers {
-                        if peer.dpnid != frame.sender_dpnid
-                            && within_range_sq(sender_pos, peer.pos, max_range_sq)
-                        {
-                            out_recipients.push(peer.dpnid);
+                let max_range_sq = self.config.direct_range_sq_f64();
+                let sx = self.xs[sender_idx];
+                let sy = self.ys[sender_idx];
+                let sz = self.zs[sender_idx];
+                if sx.is_finite() && sy.is_finite() && sz.is_finite() && max_range_sq > 0.0 {
+                    let xs = &self.xs[..len];
+                    let ys = &self.ys[..len];
+                    let zs = &self.zs[..len];
+                    if out_recipients.capacity() >= len {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        if self.use_avx {
+                            // SAFETY: `use_avx` verified runtime AVX+SSSE3+SSE2; capacity >= len.
+                            unsafe {
+                                filter_direct_soa_avx_branchless(
+                                    dpnids,
+                                    xs,
+                                    ys,
+                                    zs,
+                                    frame.sender_dpnid,
+                                    sx,
+                                    sy,
+                                    sz,
+                                    max_range_sq,
+                                    out_recipients,
+                                );
+                            }
+                        } else {
+                            filter_direct_soa_scalar_branchless(
+                                dpnids,
+                                xs,
+                                ys,
+                                zs,
+                                sender_idx,
+                                sx,
+                                sy,
+                                sz,
+                                max_range_sq,
+                                out_recipients,
+                            );
+                        }
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                        filter_direct_soa_scalar_branchless(
+                            dpnids,
+                            xs,
+                            ys,
+                            zs,
+                            sender_idx,
+                            sx,
+                            sy,
+                            sz,
+                            max_range_sq,
+                            out_recipients,
+                        );
+                    } else {
+                        for i in 0..len {
+                            let dx = sx - xs[i];
+                            let dy = sy - ys[i];
+                            let dz = sz - zs[i];
+                            if (dx * dx + dy * dy + dz * dz) <= max_range_sq && i != sender_idx {
+                                out_recipients.push(dpnids[i]);
+                            }
                         }
                     }
                 }
             }
             VonChannel::Radio { freq_khz } => {
                 if freq_khz > 0 {
-                    for peer in &self.peers {
-                        if peer.dpnid != frame.sender_dpnid
-                            && peer.radio_freq_khz == Some(freq_khz)
+                    let freqs = &self.radio_freqs[..len];
+                    if out_recipients.capacity() >= len {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        if self.use_avx {
+                            // SAFETY: `use_avx` verified runtime AVX+SSSE3+SSE2; capacity >= len.
+                            unsafe {
+                                filter_radio_soa_avx_branchless(
+                                    dpnids,
+                                    freqs,
+                                    frame.sender_dpnid,
+                                    freq_khz,
+                                    out_recipients,
+                                );
+                            }
+                        } else {
+                            let spare = out_recipients.spare_capacity_mut();
+                            let mut write_idx = 0usize;
+                            for i in 0..len {
+                                let keep = (freqs[i] == freq_khz) & (i != sender_idx);
+                                // SAFETY: write_idx <= i < len <= spare.len().
+                                unsafe {
+                                    spare.get_unchecked_mut(write_idx).write(dpnids[i]);
+                                }
+                                write_idx += usize::from(keep);
+                            }
+                            // SAFETY: 0..write_idx initialized above.
+                            unsafe {
+                                out_recipients.set_len(write_idx);
+                            }
+                        }
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
                         {
-                            out_recipients.push(peer.dpnid);
+                            let spare = out_recipients.spare_capacity_mut();
+                            let mut write_idx = 0usize;
+                            for i in 0..len {
+                                let keep = (freqs[i] == freq_khz) & (i != sender_idx);
+                                // SAFETY: write_idx <= i < len <= spare.len().
+                                unsafe {
+                                    spare.get_unchecked_mut(write_idx).write(dpnids[i]);
+                                }
+                                write_idx += usize::from(keep);
+                            }
+                            // SAFETY: 0..write_idx initialized above.
+                            unsafe {
+                                out_recipients.set_len(write_idx);
+                            }
+                        }
+                    } else {
+                        for i in 0..len {
+                            if freqs[i] == freq_khz && i != sender_idx {
+                                out_recipients.push(dpnids[i]);
+                            }
                         }
                     }
                 }
@@ -586,26 +1277,119 @@ impl VonRelayEngine {
         if let Err(outcome) = self.validate_and_consume_sender_quota(frame, now_us) {
             return outcome;
         }
-        let max_range_sq = self.config.direct_range_sq_f64();
+        let sender_dpnid = frame.sender_dpnid;
         match frame.channel {
             VonChannel::Direct => {
+                let max_range_sq = self.config.direct_range_sq_f64();
                 if pos_is_finite(sender_pos) && max_range_sq > 0.0 {
-                    for cand in candidates {
-                        if cand.dpnid != frame.sender_dpnid
-                            && within_range_sq(sender_pos, cand.pos, max_range_sq)
-                        {
-                            out_recipients.push(cand.dpnid);
+                    let sx = f64::from(sender_pos[0]);
+                    let sy = f64::from(sender_pos[1]);
+                    let sz = f64::from(sender_pos[2]);
+                    if out_recipients.capacity() >= candidates.len() {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        if self.use_avx {
+                            // SAFETY: `use_avx` verified runtime AVX support; capacity >= candidates.len().
+                            unsafe {
+                                filter_direct_candidates_avx_branchless(
+                                    candidates,
+                                    sender_dpnid,
+                                    sx,
+                                    sy,
+                                    sz,
+                                    max_range_sq,
+                                    out_recipients,
+                                );
+                            }
+                        } else {
+                            filter_direct_candidates_scalar_branchless(
+                                candidates,
+                                sender_dpnid,
+                                sx,
+                                sy,
+                                sz,
+                                max_range_sq,
+                                out_recipients,
+                            );
+                        }
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                        filter_direct_candidates_scalar_branchless(
+                            candidates,
+                            sender_dpnid,
+                            sx,
+                            sy,
+                            sz,
+                            max_range_sq,
+                            out_recipients,
+                        );
+                    } else {
+                        for cand in candidates {
+                            let dx = sx - f64::from(cand.pos[0]);
+                            let dy = sy - f64::from(cand.pos[1]);
+                            let dz = sz - f64::from(cand.pos[2]);
+                            if (dx * dx + dy * dy + dz * dz) <= max_range_sq
+                                && cand.dpnid != sender_dpnid
+                            {
+                                out_recipients.push(cand.dpnid);
+                            }
                         }
                     }
                 }
             }
             VonChannel::Radio { freq_khz } => {
                 if freq_khz > 0 {
-                    for cand in candidates {
-                        if cand.dpnid != frame.sender_dpnid
-                            && cand.radio_freq_khz == Some(freq_khz)
+                    let target = Some(freq_khz);
+                    if out_recipients.capacity() >= candidates.len() {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        if self.use_avx {
+                            // SAFETY: `use_avx` verified AVX+SSSE3+SSE2; capacity >= candidates.len().
+                            unsafe {
+                                filter_radio_candidates_avx_branchless(
+                                    candidates,
+                                    sender_dpnid,
+                                    freq_khz,
+                                    out_recipients,
+                                );
+                            }
+                        } else {
+                            let spare = out_recipients.spare_capacity_mut();
+                            let mut write_idx = 0usize;
+                            for cand in candidates {
+                                let keep =
+                                    (cand.radio_freq_khz == target) & (cand.dpnid != sender_dpnid);
+                                // SAFETY: write_idx < candidates.len() <= spare.len().
+                                unsafe {
+                                    spare.get_unchecked_mut(write_idx).write(cand.dpnid);
+                                }
+                                write_idx += usize::from(keep);
+                            }
+                            // SAFETY: 0..write_idx initialized above.
+                            unsafe {
+                                out_recipients.set_len(write_idx);
+                            }
+                        }
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
                         {
-                            out_recipients.push(cand.dpnid);
+                            let spare = out_recipients.spare_capacity_mut();
+                            let mut write_idx = 0usize;
+                            for cand in candidates {
+                                let keep =
+                                    (cand.radio_freq_khz == target) & (cand.dpnid != sender_dpnid);
+                                // SAFETY: write_idx < candidates.len() <= spare.len().
+                                unsafe {
+                                    spare.get_unchecked_mut(write_idx).write(cand.dpnid);
+                                }
+                                write_idx += usize::from(keep);
+                            }
+                            // SAFETY: 0..write_idx initialized above.
+                            unsafe {
+                                out_recipients.set_len(write_idx);
+                            }
+                        }
+                    } else {
+                        for cand in candidates {
+                            if cand.radio_freq_khz == target && cand.dpnid != sender_dpnid {
+                                out_recipients.push(cand.dpnid);
+                            }
                         }
                     }
                 }
@@ -861,4 +1645,81 @@ mod tests {
         assert_eq!(stop_dec.opcode, VonOpcode::StopSpeaking);
         assert!(stop_dec.body.is_empty());
     }
+
+    #[test]
+    fn avx_and_branchless_filters_match_scalar_oracle_bit_for_bit() {
+        let mut cfg = VonRelayConfig::default();
+        cfg.packet_limit.burst = 10_000;
+        cfg.byte_limit.burst = 10_000_000;
+
+        for &n in &[1usize, 3, 4, 5, 7, 16, 241] {
+            let mut engine_fast = VonRelayEngine::with_capacity(n, cfg);
+            let mut engine_scalar = VonRelayEngine::with_capacity(n, cfg);
+            engine_scalar.use_avx = false;
+
+            let mut candidates = Vec::with_capacity(n);
+            for i in 0..n {
+                let dpnid = (i as u32) + 1;
+                let pos = match i {
+                    1 => [f32::NAN, 10.0, 2400.0],
+                    2 => [6500.0, f32::INFINITY, 2400.0],
+                    3 => [6500.0, 10.0, f32::NEG_INFINITY],
+                    4 => [6500.0 + cfg.direct_range_m, 10.0, 2400.0], // exact boundary
+                    5 => [6500.0 + cfg.direct_range_m + 0.001, 10.0, 2400.0], // just outside
+                    _ => {
+                        let angle = (i as f32) * 0.25;
+                        let radius = ((i % 10) as f32) * 12.0;
+                        [
+                            6500.0 + angle.cos() * radius,
+                            10.0,
+                            2400.0 + angle.sin() * radius,
+                        ]
+                    }
+                };
+                let freq = if i % 4 == 0 { Some(87800) } else { None };
+                engine_fast.register_peer(dpnid, pos);
+                engine_fast.set_peer_radio_freq(dpnid, freq);
+                engine_scalar.register_peer(dpnid, pos);
+                engine_scalar.set_peer_radio_freq(dpnid, freq);
+                candidates.push(VonCandidate {
+                    dpnid,
+                    pos,
+                    radio_freq_khz: freq,
+                });
+            }
+
+            let sender = 1u32;
+            let sender_pos = candidates[0].pos;
+            let payload = [0xAAu8; 80];
+            for channel in [VonChannel::Direct, VonChannel::Radio { freq_khz: 87800 }] {
+                let frame = VonVoiceFrame::new(sender, channel, 1, 20, &payload);
+
+                // Full-capacity branchless/AVX path vs scalar branchless vs small-cap push path
+                let mut out_fast = Vec::with_capacity(n);
+                let mut out_scalar = Vec::with_capacity(n);
+                let mut out_small = Vec::new();
+                assert_eq!(
+                    engine_fast.route_frame(&frame, 1_000, &mut out_fast),
+                    engine_scalar.route_frame(&frame, 1_000, &mut out_scalar)
+                );
+                assert_eq!(out_fast, out_scalar, "route_frame AVX vs scalar mismatch at n={n}");
+                engine_fast.route_frame(&frame, 2_000, &mut out_small);
+                assert_eq!(out_fast, out_small, "route_frame branchless vs push mismatch at n={n}");
+                assert!(!out_fast.contains(&sender));
+
+                let mut c_fast = Vec::with_capacity(n);
+                let mut c_scalar = Vec::with_capacity(n);
+                let mut c_small = Vec::new();
+                assert_eq!(
+                    engine_fast.route_with_candidates(&frame, sender_pos, &candidates, 3_000, &mut c_fast),
+                    engine_scalar.route_with_candidates(&frame, sender_pos, &candidates, 3_000, &mut c_scalar)
+                );
+                assert_eq!(c_fast, c_scalar, "route_with_candidates AVX vs scalar mismatch at n={n}");
+                engine_fast.route_with_candidates(&frame, sender_pos, &candidates, 4_000, &mut c_small);
+                assert_eq!(c_fast, c_small, "route_with_candidates branchless vs push mismatch at n={n}");
+                assert_eq!(c_fast, out_fast, "route_with_candidates vs route_frame mismatch at n={n}");
+            }
+        }
+    }
 }
+

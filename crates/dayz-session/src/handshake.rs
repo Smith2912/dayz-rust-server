@@ -1,7 +1,7 @@
 //! Bounded owned handshake records and distinct pending/established maps.
 //! Association values are explicit inputs, never casts of a Rust SessionId.
 
-use crate::{AdmitError, CreateError, SessionId, SessionRegistry};
+use crate::{AdmitError, CreateError, SessionId, SessionRegistry, peer_index::FixedPeerIndex};
 use dayz_transport::{
     handshake_record::{
         EstablishedAssociation, HandlerOutput, HandshakePeer, HandshakeRecord, PendingSelector,
@@ -116,7 +116,9 @@ struct Binding<S> {
 
 struct Bindings {
     pending: Vec<Binding<PendingSelector>>,
+    pending_index: FixedPeerIndex,
     established: Vec<Binding<EstablishedAssociation>>,
+    established_index: FixedPeerIndex,
     established_limit: usize,
 }
 
@@ -128,16 +130,63 @@ struct Selection {
 }
 
 impl Bindings {
+    #[inline]
+    fn find_pending_index(&self, peer: HandshakePeer) -> Option<usize> {
+        if self.pending_index.len() == self.pending.len() {
+            return self.pending_index.get(peer, |i| self.pending[i].peer);
+        }
+        self.pending
+            .iter()
+            .position(|row| row.peer.same_identity(peer))
+    }
+
+    #[inline]
+    fn find_pending(&self, peer: HandshakePeer) -> Option<Binding<PendingSelector>> {
+        self.find_pending_index(peer).map(|i| self.pending[i])
+    }
+
+    #[inline]
+    fn find_established_index(&self, peer: HandshakePeer) -> Option<usize> {
+        if self.established_index.len() == self.established.len() {
+            return self
+                .established_index
+                .get(peer, |i| self.established[i].peer);
+        }
+        self.established
+            .iter()
+            .position(|row| row.peer.same_identity(peer))
+    }
+
+    #[inline]
+    fn find_established(&self, peer: HandshakePeer) -> Option<Binding<EstablishedAssociation>> {
+        self.find_established_index(peer)
+            .map(|i| self.established[i])
+    }
+
+    #[cfg(test)]
+    fn rebuild_established_index(&mut self) {
+        let established = &self.established;
+        self.established_index
+            .rebuild(established.len(), |i| established[i].peer);
+    }
+
+    fn push_pending(&mut self, binding: Binding<PendingSelector>) {
+        if self.pending_index.len() != self.pending.len() {
+            let pending = &self.pending;
+            self.pending_index
+                .rebuild(pending.len(), |i| pending[i].peer);
+        }
+        let idx = self.pending.len();
+        self.pending.push(binding);
+        self.pending_index.insert(binding.peer, idx);
+    }
+
     fn associate(
         &mut self,
         selection: Selection,
         association: EstablishedAssociation,
     ) -> Result<(), BindingError> {
-        if self
-            .established
-            .iter()
-            .any(|row| row.peer.same_identity(selection.peer))
-        {
+        if self.find_established(selection.peer).is_some() {
             return Err(BindingError::DuplicatePeer);
         }
         if self
@@ -150,28 +199,95 @@ impl Bindings {
         if self.established.len() >= self.established_limit {
             return Err(BindingError::Full);
         }
+        if self.established_index.len() != self.established.len() {
+            let established = &self.established;
+            self.established_index
+                .rebuild(established.len(), |i| established[i].peer);
+        }
+        let idx = self.established.len();
         self.established.push(Binding {
             peer: selection.peer,
             selector: association,
             id: selection.id,
         });
+        self.established_index.insert(selection.peer, idx);
         Ok(())
     }
 
     fn remove_pending(&mut self, selection: Selection) -> Result<bool, BindingError> {
-        let Some(index) = self
-            .pending
-            .iter()
-            .position(|row| row.peer.same_identity(selection.peer))
-        else {
+        let Some(index) = self.find_pending_index(selection.peer) else {
             return Ok(false);
         };
         let row = self.pending[index];
         if row.selector != selection.pending || row.id != selection.id {
             return Err(BindingError::CustodyConflict);
         }
-        self.pending.remove(index);
+        let synced = self.pending_index.len() == self.pending.len();
+        if synced {
+            let pending = &self.pending;
+            self.pending_index
+                .remove_entry(row.peer, index, |i| pending[i].peer);
+            let last = self.pending.len() - 1;
+            self.pending.swap_remove(index);
+            if index != last {
+                let moved = self.pending[index].peer;
+                self.pending_index.update_index(moved, last, index);
+            }
+        } else {
+            self.pending.swap_remove(index);
+            let pending = &self.pending;
+            self.pending_index
+                .rebuild(pending.len(), |i| pending[i].peer);
+        }
         Ok(true)
+    }
+
+    fn remove_session_bindings(&mut self, id: SessionId, peer: HandshakePeer) {
+        if self.pending_index.len() == self.pending.len() {
+            if let Some(index) = self
+                .pending_index
+                .get(peer, |i| self.pending[i].peer)
+                .filter(|&i| self.pending[i].id == id)
+            {
+                let pending = &self.pending;
+                self.pending_index
+                    .remove_entry(pending[index].peer, index, |i| pending[i].peer);
+                let last = self.pending.len() - 1;
+                self.pending.swap_remove(index);
+                if index != last {
+                    let moved = self.pending[index].peer;
+                    self.pending_index.update_index(moved, last, index);
+                }
+            }
+        } else {
+            self.pending.retain(|row| row.id != id);
+            let pending = &self.pending;
+            self.pending_index
+                .rebuild(pending.len(), |i| pending[i].peer);
+        }
+
+        if self.established_index.len() == self.established.len() {
+            if let Some(index) = self
+                .established_index
+                .get(peer, |i| self.established[i].peer)
+                .filter(|&i| self.established[i].id == id)
+            {
+                let established = &self.established;
+                self.established_index
+                    .remove_entry(established[index].peer, index, |i| established[i].peer);
+                let last = self.established.len() - 1;
+                self.established.swap_remove(index);
+                if index != last {
+                    let moved = self.established[index].peer;
+                    self.established_index.update_index(moved, last, index);
+                }
+            }
+        } else {
+            self.established.retain(|row| row.id != id);
+            let established = &self.established;
+            self.established_index
+                .rebuild(established.len(), |i| established[i].peer);
+        }
     }
 }
 
@@ -205,11 +321,17 @@ impl<K> HandshakeOwner<K> {
         established
             .try_reserve_exact(established_capacity)
             .map_err(|_| HandshakeCreateError::AllocationFailed)?;
+        let pending_index = FixedPeerIndex::try_with_max_entries(record_capacity)
+            .map_err(|_| HandshakeCreateError::AllocationFailed)?;
+        let established_index = FixedPeerIndex::try_with_max_entries(established_capacity)
+            .map_err(|_| HandshakeCreateError::AllocationFailed)?;
         Ok(Self {
             sessions,
             bindings: Bindings {
                 pending,
+                pending_index,
                 established,
+                established_index,
                 established_limit: established_capacity,
             },
             pending_limit: record_capacity,
@@ -235,16 +357,9 @@ impl<K> HandshakeOwner<K> {
         let peer = HandshakePeer::from(source);
         if let Some(existing) = self
             .bindings
-            .pending
-            .iter()
-            .map(|row| (row.peer, row.id))
-            .chain(
-                self.bindings
-                    .established
-                    .iter()
-                    .map(|row| (row.peer, row.id)),
-            )
-            .find_map(|(key, id)| key.same_identity(peer).then_some(id))
+            .find_pending(peer)
+            .map(|row| row.id)
+            .or_else(|| self.bindings.find_established(peer).map(|row| row.id))
         {
             return Err(HandshakeAdmissionError {
                 kind: HandshakeAdmissionKind::DuplicatePeer { existing },
@@ -295,7 +410,7 @@ impl<K> HandshakeOwner<K> {
                 });
             }
         };
-        self.bindings.pending.push(Binding {
+        self.bindings.push_pending(Binding {
             peer,
             selector: pending,
             id,
@@ -320,28 +435,22 @@ impl<K> HandshakeOwner<K> {
         self.bindings.established.len()
     }
 
+    #[inline]
     pub fn pending_for_source(&self, source: SocketAddr) -> Option<(PendingSelector, SessionId)> {
         let peer = HandshakePeer::from(source);
-        let row = self
-            .bindings
-            .pending
-            .iter()
-            .find(|row| row.peer.same_identity(peer))?;
+        let row = self.bindings.find_pending(peer)?;
         let entry = self.sessions.get(row.id)?;
         (entry.peer.same_identity(row.peer) && entry.pending == row.selector)
             .then_some((row.selector, row.id))
     }
 
+    #[inline]
     pub fn established_for_source(
         &self,
         source: SocketAddr,
     ) -> Option<(EstablishedAssociation, SessionId)> {
         let peer = HandshakePeer::from(source);
-        let row = self
-            .bindings
-            .established
-            .iter()
-            .find(|row| row.peer.same_identity(peer))?;
+        let row = self.bindings.find_established(peer)?;
         let entry = self.sessions.get(row.id)?;
         (entry.peer.same_identity(row.peer)
             && EstablishedAssociation(entry.record.metadata.association as u16) == row.selector)
@@ -350,9 +459,8 @@ impl<K> HandshakeOwner<K> {
 
     /// Detach the exact connection's routes, then retire its state and slot.
     pub fn remove(&mut self, id: SessionId) -> Option<HandshakeRecord<K>> {
-        self.sessions.get(id)?;
-        self.bindings.pending.retain(|row| row.id != id);
-        self.bindings.established.retain(|row| row.id != id);
+        let peer = self.sessions.get(id)?.peer;
+        self.bindings.remove_session_bindings(id, peer);
         #[cfg(any(windows, target_os = "linux"))]
         {
             let entry = self.sessions.get_mut(id)?;

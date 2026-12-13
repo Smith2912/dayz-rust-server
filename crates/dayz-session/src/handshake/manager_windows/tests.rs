@@ -3477,9 +3477,7 @@ fn stage4_identity_mission_header_and_monotonic_client_states() {
             .as_ref()
             .unwrap()
             .channel
-            .unacked_reliable
-            .iter()
-            .flatten()
+            .iter_unacked()
             .any(|rec| rec.sequence == rel_seq && rec.payload == reliable_payload)
     );
 
@@ -3512,9 +3510,7 @@ fn stage4_identity_mission_header_and_monotonic_client_states() {
             .as_ref()
             .unwrap()
             .channel
-            .unacked_reliable
-            .iter()
-            .flatten()
+            .iter_unacked()
             .any(|rec| rec.sequence == unrel_seq)
     );
 }
@@ -5803,17 +5799,12 @@ fn matched_channel_retires_old_reliable_records_beyond_ack_history_window() {
         ch.unacked_count, 0,
         "all reliable records older than the 64-bit ACK history window must be retired"
     );
-    assert!(ch.unacked_reliable.iter().all(|slot| slot.is_none()));
+    assert!(ch.iter_unacked().next().is_none());
 
     // Subsequent reliable packets are still tracked without table exhaustion.
     ch.track_reliable_outbound(145, FLAG_RELIABLE, &[0x1E, 0x06], 1_250_000);
     assert_eq!(ch.unacked_count, 1);
-    assert!(
-        ch.unacked_reliable
-            .iter()
-            .flatten()
-            .any(|rec| rec.sequence == 145)
-    );
+    assert!(ch.iter_unacked().any(|rec| rec.sequence == 145));
 }
 
 #[test]
@@ -5837,12 +5828,7 @@ fn sideband_32bit_ack_does_not_retire_packets_in_32_to_63_range() {
         1_100_000,
     );
     assert_eq!(ch.unacked_count, 1);
-    assert!(
-        ch.unacked_reliable
-            .iter()
-            .flatten()
-            .any(|rec| rec.sequence == 1)
-    );
+    assert!(ch.iter_unacked().any(|rec| rec.sequence == 1));
 }
 
 #[test]
@@ -5863,9 +5849,7 @@ fn nack_observed_triggers_fast_retransmit_and_is_not_falsely_retired() {
         1_020_000,
     );
     let rec = ch
-        .unacked_reliable
-        .iter()
-        .flatten()
+        .iter_unacked()
         .find(|r| r.sequence == 10)
         .expect("nacked packet must stay tracked");
     assert!(rec.nack_observed);
@@ -6014,8 +5998,7 @@ fn reliable_retransmit_tracks_overflow_and_max_retries() {
             .get_mut(server_sid)
             .and_then(|e| e.pending_player.as_mut())
             .unwrap();
-        player.channel.unacked_reliable.iter_mut().for_each(|s| *s = None);
-        player.channel.unacked_count = 0;
+        player.channel.clear_all_unacked();
         player
             .channel
             .track_reliable_outbound(7, FLAG_RELIABLE, &[0x1E, 0x07], 1_000_000);
@@ -6370,3 +6353,121 @@ fn p3_out_of_order_flag_part_reassembly_queue_pos_and_join_retry() {
         }
     }
 }
+
+#[test]
+fn reliable_bitset_pool_reuses_buffers_zero_alloc_and_telemetry_tracks_lifecycle() {
+    let mut ch = MatchedJoinChannel::new(1_000_000);
+    let payload = [0xABu8; 512];
+
+    // Warm up slots 1..=32.
+    for seq in 1..=32u32 {
+        assert!(!ch.track_reliable_outbound(
+            seq,
+            FLAG_RELIABLE,
+            &payload,
+            1_000_000 + u64::from(seq) * 10
+        ));
+    }
+    assert_eq!(ch.unacked_count, 32);
+    assert!(!ch.has_due_retransmit_readonly(1_500_000));
+    assert!(ch.has_due_retransmit_readonly(2_000_010));
+
+    let ptrs_before: Vec<(*const u8, usize)> = (1..=32usize)
+        .map(|slot| {
+            let v = &ch.unacked_reliable[slot].payload;
+            assert!(v.capacity() <= MAX_RELIABLE_PAYLOAD_LEN);
+            (v.as_ptr(), v.capacity())
+        })
+        .collect();
+
+    // Retire 1..=32 via cumulative 64-bit ACK.
+    let acked = ch.process_inbound_acks(
+        MatchedControlHeader {
+            flags: FLAG_RELIABLE,
+            sequence: 1,
+            acknowledgment: 32,
+            history: u64::MAX,
+            sideband: None,
+            payload_length: 0,
+        },
+        None,
+        1_050_000,
+    );
+    assert_eq!(acked, 32);
+    assert_eq!(ch.unacked_count, 0);
+    assert_eq!(ch.reliable_packets_acked, 32);
+    assert_eq!(ch.earliest_due_us, u64::MAX);
+
+    // Next wave at seq = 257..=288 maps to the exact same slots (seq & 255 = 1..=32)
+    // and must reuse the retained Vec buffers with zero reallocation!
+    for wave in 1..=4u32 {
+        let base = wave * 256;
+        for off in 1..=32u32 {
+            let seq = base + off;
+            assert!(!ch.track_reliable_outbound(
+                seq,
+                FLAG_RELIABLE,
+                &payload,
+                2_000_000 + u64::from(seq)
+            ));
+        }
+        for off in 1..=32usize {
+            let v = &ch.unacked_reliable[off].payload;
+            assert_eq!((v.as_ptr(), v.capacity()), ptrs_before[off - 1]);
+        }
+        let acked = ch.process_inbound_acks(
+            MatchedControlHeader {
+                flags: FLAG_RELIABLE,
+                sequence: wave + 1,
+                acknowledgment: base + 32,
+                history: u64::MAX,
+                sideband: None,
+                payload_length: 0,
+            },
+            None,
+            2_050_000 + u64::from(wave),
+        );
+        assert_eq!(acked, 32);
+        assert_eq!(ch.unacked_count, 0);
+    }
+    assert_eq!(ch.reliable_packets_acked, 160);
+
+    // Verify TransportTelemetrySnapshot default (timing OFF) vs timing ON.
+    let mut peers = PeerKeyProvider::new(1, HashMode::Reusable).unwrap();
+    let mut handshake = owner();
+    let sid = bind_challenge_peer(&mut handshake, &mut peers, source(1), 6);
+    let mut manager = WindowsInputManager::new(
+        handshake,
+        OuterAssociations::new(256, 1).unwrap(),
+        control(0),
+        values(),
+        Arc::new(OwnedControlEvent::new(false, false).unwrap()),
+    );
+    let _ = manager.prepare_pending_player(sid, 1, 1_000_000).unwrap();
+    let mut sink = TestReply::default();
+
+    assert!(!manager.transport_timing_enabled());
+    let batch: [&[u8]; 2] = [&[0x11; 64], &[0x22; 128]];
+    let _ = manager
+        .send_reliable_game_messages_batch(&mut sink, sid, &batch, 1_100_000)
+        .unwrap();
+    let snap = manager.transport_telemetry();
+    assert!(!snap.timing_enabled);
+    assert_eq!(snap.transport_encrypt_ns, 0);
+    assert_eq!(snap.transport_udp_send_ns, 0);
+    assert_eq!(snap.transport_encrypt_count, 2);
+    assert_eq!(snap.transport_udp_send_count, 2);
+    assert_eq!(snap.reliable_unacked_inflight, 2);
+
+    manager.set_transport_timing_enabled(true);
+    let _ = manager
+        .send_unreliable_game_messages_batch(&mut sink, sid, &batch)
+        .unwrap();
+    let snap2 = manager.transport_telemetry();
+    assert!(snap2.timing_enabled);
+    assert_eq!(snap2.transport_encrypt_count, 4);
+    assert_eq!(snap2.transport_udp_send_count, 4);
+    assert!(snap2.transport_encrypt_ns > 0);
+    assert_eq!(snap2.reliable_unacked_inflight, 2);
+}
+

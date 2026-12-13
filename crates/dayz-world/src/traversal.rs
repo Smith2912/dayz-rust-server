@@ -1,7 +1,7 @@
 //! Queries shared by movement, gathering and water actions. Bounds come from
 //! operator-supplied WRP placements, never from the client's cursor alone.
+use crate::fast_hash::FxHashMap;
 use crate::wrp_doors::StaticBuildingCollider;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +57,7 @@ impl Feature {
     }
 }
 
-type FeatureCells = HashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>;
+type FeatureCells = FxHashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct Features {
@@ -92,6 +92,7 @@ impl Features {
         }
     }
 
+    #[inline]
     pub fn at(
         &self,
         kind: Feature,
@@ -99,38 +100,51 @@ impl Features {
         oid: Option<u64>,
         radius: f32,
     ) -> Option<&StaticBuildingCollider> {
-        if !p.iter().all(|x| x.is_finite()) || !(0.0..=4.0).contains(&radius) {
+        if self.cells.is_empty()
+            || !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+            || !(0.0..=4.0).contains(&radius)
+        {
             return None;
         }
-        self.cells
-            .get(&(cell(p[0]), cell(p[2])))?
-            .iter()
-            .find_map(|(k, b)| {
-                (*k == kind
-                    && oid.is_none_or(|id| id == 0 || id == b.building_oid)
-                    && (0..3).all(|i| p[i] >= b.min[i] - radius && p[i] <= b.max[i] + radius))
-                .then_some(b)
-            })
+        let list = self.cells.get(&(cell(p[0]), cell(p[2])))?;
+        for (k, b) in list {
+            if *k == kind
+                && oid.is_none_or(|id| id == 0 || id == b.building_oid)
+                && p[0] >= b.min[0] - radius
+                && p[0] <= b.max[0] + radius
+                && p[1] >= b.min[1] - radius
+                && p[1] <= b.max[1] + radius
+                && p[2] >= b.min[2] - radius
+                && p[2] <= b.max[2] + radius
+            {
+                return Some(b);
+            }
+        }
+        None
     }
 
     /// Return the local water plane only where the bed is below it.
+    #[inline]
     pub fn water(&self, p: [f32; 3], bed: f32) -> Option<Water> {
-        if !p.iter().all(|v| v.is_finite()) {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
             return None;
         }
-        let pond = self
-            .cells
-            .get(&(cell(p[0]), cell(p[2])))
-            .into_iter()
-            .flatten()
-            .filter(|(kind, b)| {
-                *kind == Feature::Pond
-                    && [0, 2]
-                        .iter()
-                        .all(|&i| (b.min[i]..=b.max[i]).contains(&p[i]))
-            })
-            .map(|(_, b)| b)
-            .max_by(|a, b| a.max[1].total_cmp(&b.max[1]));
+        let mut pond: Option<&StaticBuildingCollider> = None;
+        if !self.cells.is_empty()
+            && let Some(list) = self.cells.get(&(cell(p[0]), cell(p[2])))
+        {
+            for (kind, b) in list {
+                if *kind == Feature::Pond
+                    && p[0] >= b.min[0]
+                    && p[0] <= b.max[0]
+                    && p[2] >= b.min[2]
+                    && p[2] <= b.max[2]
+                    && pond.is_none_or(|cur| b.max[1].total_cmp(&cur.max[1]).is_gt())
+                {
+                    pond = Some(b);
+                }
+            }
+        }
         let level = pond.map_or(0.0, |b| b.max[1]);
         (bed.is_finite() && bed < level).then_some(Water {
             level,
@@ -139,51 +153,62 @@ impl Features {
         })
     }
 
+    #[inline]
     pub fn barrier_crossed(&self, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
         self.barrier_span(a, b).map(|span| span.height)
     }
 
+    #[inline]
     pub(crate) fn barrier_span(&self, a: [f32; 3], b: [f32; 3]) -> Option<BarrierSpan> {
-        self.cells
-            .get(&(cell(a[0]), cell(a[2])))?
-            .iter()
-            .filter_map(|(k, wall)| {
-                if *k != Feature::Barrier || wall.min[1] > a[1] + 1.6 || wall.max[1] <= a[1] + 0.25
-                {
-                    return None;
-                }
-                let i = if wall.max[0] - wall.min[0] < wall.max[2] - wall.min[2] {
-                    0
-                } else {
-                    2
-                };
-                let mid = (wall.min[i] + wall.max[i]) * 0.5;
-                if (a[i] < mid) == (b[i] < mid) {
-                    return None;
-                }
-                let j = 2 - i;
-                let delta = b[i] - a[i];
-                let center = (mid - a[i]) / delta;
-                let along = a[j] + (b[j] - a[j]) * center;
-                if !(wall.min[j]..=wall.max[j]).contains(&along) {
-                    return None;
-                }
-                let half = (wall.max[i] - wall.min[i]) * 0.5 / delta.abs();
-                Some(BarrierSpan {
-                    enter: center - half,
-                    exit: center + half,
-                    height: wall.max[1] - a[1],
-                })
-            })
-            .reduce(|a, b| BarrierSpan {
-                enter: a.enter.min(b.enter),
-                exit: a.exit.max(b.exit),
-                height: a.height.max(b.height),
-            })
+        if self.cells.is_empty() {
+            return None;
+        }
+        let list = self.cells.get(&(cell(a[0]), cell(a[2])))?;
+        let mut acc: Option<BarrierSpan> = None;
+        for (k, wall) in list {
+            if *k != Feature::Barrier || wall.min[1] > a[1] + 1.6 || wall.max[1] <= a[1] + 0.25 {
+                continue;
+            }
+            let i = if wall.max[0] - wall.min[0] < wall.max[2] - wall.min[2] {
+                0
+            } else {
+                2
+            };
+            let mid = (wall.min[i] + wall.max[i]) * 0.5;
+            if (a[i] < mid) == (b[i] < mid) {
+                continue;
+            }
+            let j = 2 - i;
+            let delta = b[i] - a[i];
+            let center = (mid - a[i]) / delta;
+            let along = a[j] + (b[j] - a[j]) * center;
+            if along < wall.min[j] || along > wall.max[j] {
+                continue;
+            }
+            let half = (wall.max[i] - wall.min[i]) * 0.5 / delta.abs();
+            let span = BarrierSpan {
+                enter: center - half,
+                exit: center + half,
+                height: wall.max[1] - a[1],
+            };
+            acc = Some(match acc {
+                Some(prev) => BarrierSpan {
+                    enter: prev.enter.min(span.enter),
+                    exit: prev.exit.max(span.exit),
+                    height: prev.height.max(span.height),
+                },
+                None => span,
+            });
+        }
+        acc
     }
 }
+
+const INV_FEATURE_CELL_M: f32 = 1.0 / 32.0;
+
+#[inline]
 fn cell(x: f32) -> i32 {
-    (x / 32.0).floor() as i32
+    (x * INV_FEATURE_CELL_M).floor() as i32
 }
 
 #[derive(Debug, Clone, Copy)]

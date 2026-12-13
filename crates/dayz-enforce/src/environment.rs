@@ -80,11 +80,25 @@ impl GameDateTime {
     }
 
     /// Deterministically advances the clock by `game_secs` game seconds.
+    #[inline]
     pub fn advance_seconds(&mut self, game_secs: f64) {
-        if !game_secs.is_finite() || game_secs <= 0.0 || !self.is_valid() {
+        if !game_secs.is_finite() || game_secs <= 0.0 {
             return;
         }
+        // Fast path for the common intra-minute tick when `second` stays in `[0.0, 60.0)`.
         let total_secs = self.second + game_secs;
+        if total_secs < 60.0 && self.second >= 0.0 && (1..=12).contains(&self.month)
+            && (1..=31).contains(&self.day)
+            && self.hour < 24
+            && self.minute < 60
+            && (self.day <= 28 || self.to_world_date().is_valid())
+        {
+            self.second = total_secs;
+            return;
+        }
+        if !self.is_valid() {
+            return;
+        }
         let add_mins = (total_secs / 60.0).floor();
         let rem_secs = total_secs - add_mins * 60.0;
         self.second = if !(0.0..60.0).contains(&rem_secs) {
@@ -213,7 +227,29 @@ pub struct EnvironmentSyncSnapshot {
 /// Authoritative server environment state tracking `serverTime`, day/night time
 /// acceleration, smooth weather transitions, and network broadcast dirtiness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "WorldEnvironmentWire")]
 pub struct WorldEnvironment {
+    server_time_secs: f64,
+    date_time: GameDateTime,
+    time_acceleration: f32,
+    night_time_acceleration: f32,
+    weather: WeatherState,
+    overcast_target: WeatherTarget,
+    fog_target: WeatherTarget,
+    rain_target: WeatherTarget,
+    wind_speed_target: WeatherTarget,
+    wind_dir_target: WeatherTarget,
+    storm_target: WeatherTarget,
+    snowfall_target: WeatherTarget,
+    dirty: bool,
+    broadcast_interval_secs: f64,
+    elapsed_since_broadcast_secs: f64,
+    #[serde(skip)]
+    cached_ambient_chill_c: f32,
+}
+
+#[derive(Deserialize)]
+struct WorldEnvironmentWire {
     server_time_secs: f64,
     date_time: GameDateTime,
     time_acceleration: f32,
@@ -231,6 +267,39 @@ pub struct WorldEnvironment {
     elapsed_since_broadcast_secs: f64,
 }
 
+impl From<WorldEnvironmentWire> for WorldEnvironment {
+    fn from(w: WorldEnvironmentWire) -> Self {
+        let cached_ambient_chill_c = compute_ambient_chill_c(w.date_time, &w.weather);
+        Self {
+            server_time_secs: w.server_time_secs,
+            date_time: w.date_time,
+            time_acceleration: w.time_acceleration,
+            night_time_acceleration: w.night_time_acceleration,
+            weather: w.weather,
+            overcast_target: w.overcast_target,
+            fog_target: w.fog_target,
+            rain_target: w.rain_target,
+            wind_speed_target: w.wind_speed_target,
+            wind_dir_target: w.wind_dir_target,
+            storm_target: w.storm_target,
+            snowfall_target: w.snowfall_target,
+            dirty: w.dirty,
+            broadcast_interval_secs: w.broadcast_interval_secs,
+            elapsed_since_broadcast_secs: w.elapsed_since_broadcast_secs,
+            cached_ambient_chill_c,
+        }
+    }
+}
+
+#[inline]
+fn compute_ambient_chill_c(date_time: GameDateTime, weather: &WeatherState) -> f32 {
+    let night = if date_time.is_nighttime() { 1.6 } else { 0.0 };
+    night
+        + weather.rain * 1.8
+        + weather.snowfall * 2.5
+        + (weather.wind_speed * 0.05).clamp(0.0, 1.0) * 0.9
+}
+
 impl Default for WorldEnvironment {
     fn default() -> Self {
         Self::chernarus_plus()
@@ -245,12 +314,14 @@ impl WorldEnvironment {
         night_time_acceleration: f32,
         weather: WeatherState,
     ) -> Self {
+        let weather = weather.clamped();
+        let cached_ambient_chill_c = compute_ambient_chill_c(date_time, &weather);
         Self {
             server_time_secs: 0.0,
             date_time,
             time_acceleration: sanitize_non_negative_f32(time_acceleration, 1.0),
             night_time_acceleration: sanitize_non_negative_f32(night_time_acceleration, 1.0),
-            weather: weather.clamped(),
+            weather,
             overcast_target: WeatherTarget::default(),
             fog_target: WeatherTarget::default(),
             rain_target: WeatherTarget::default(),
@@ -261,7 +332,13 @@ impl WorldEnvironment {
             dirty: true,
             broadcast_interval_secs: DEFAULT_BROADCAST_INTERVAL_SECS,
             elapsed_since_broadcast_secs: 0.0,
+            cached_ambient_chill_c,
         }
+    }
+
+    #[inline]
+    fn refresh_ambient_chill(&mut self) {
+        self.cached_ambient_chill_c = compute_ambient_chill_c(self.date_time, &self.weather);
     }
 
     /// Initializes the vanilla ChernarusPlus 1.30 environment defaults.
@@ -290,6 +367,7 @@ impl WorldEnvironment {
         }
     }
 
+    #[inline]
     pub fn date_time(&self) -> GameDateTime {
         self.date_time
     }
@@ -297,6 +375,7 @@ impl WorldEnvironment {
     pub fn set_date_time(&mut self, date_time: GameDateTime) {
         if date_time.is_valid() {
             self.date_time = date_time;
+            self.refresh_ambient_chill();
             self.dirty = true;
         }
     }
@@ -325,6 +404,7 @@ impl WorldEnvironment {
 
     /// Returns the instantaneous time multiplier (`time_acceleration` in daytime,
     /// `time_acceleration * night_time_acceleration` at night).
+    #[inline]
     pub fn effective_time_acceleration(&self) -> f64 {
         let base = f64::from(self.time_acceleration.max(0.0));
         if self.date_time.is_daytime() {
@@ -334,8 +414,15 @@ impl WorldEnvironment {
         }
     }
 
+    #[inline]
     pub fn weather(&self) -> WeatherState {
         self.weather
+    }
+
+    /// Cached ambient chill factor (°C) used by `SurvivalEngine::step_player` (O(1) single-load read).
+    #[inline]
+    pub fn ambient_chill_c(&self) -> f32 {
+        self.cached_ambient_chill_c
     }
 
     pub fn broadcast_interval_secs(&self) -> f64 {
@@ -413,6 +500,7 @@ impl WorldEnvironment {
             duration_secs,
         );
         if changed {
+            self.refresh_ambient_chill();
             self.dirty = true;
         }
     }
@@ -425,6 +513,7 @@ impl WorldEnvironment {
             duration_secs,
         );
         if changed {
+            self.refresh_ambient_chill();
             self.dirty = true;
         }
     }
@@ -467,6 +556,7 @@ impl WorldEnvironment {
             duration_secs,
         );
         if changed {
+            self.refresh_ambient_chill();
             self.dirty = true;
         }
     }
@@ -484,41 +574,60 @@ impl WorldEnvironment {
 
     /// Advances `serverTime`, game date/time (respecting day/night acceleration),
     /// smooth weather interpolation, and periodic network broadcast dirtiness.
+    #[inline]
     pub fn step(&mut self, dt_secs: f64) {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
 
+        let prev_night = self.date_time.is_nighttime();
         self.server_time_secs += dt_secs;
         self.advance_clock_by_real_secs(dt_secs);
 
         let dt_f32 = dt_secs as f32;
         let mut weather_changed = false;
-        weather_changed |= step_scalar_target(
-            &mut self.weather.overcast,
-            &mut self.overcast_target,
-            dt_f32,
-        );
-        weather_changed |= step_scalar_target(&mut self.weather.fog, &mut self.fog_target, dt_f32);
-        weather_changed |=
-            step_scalar_target(&mut self.weather.rain, &mut self.rain_target, dt_f32);
-        weather_changed |= step_scalar_target(
-            &mut self.weather.wind_speed,
-            &mut self.wind_speed_target,
-            dt_f32,
-        );
-        weather_changed |= step_angle_target(
-            &mut self.weather.wind_dir,
-            &mut self.wind_dir_target,
-            dt_f32,
-        );
-        weather_changed |=
-            step_scalar_target(&mut self.weather.storm, &mut self.storm_target, dt_f32);
-        weather_changed |= step_scalar_target(
-            &mut self.weather.snowfall,
-            &mut self.snowfall_target,
-            dt_f32,
-        );
+        let mut chill_dirty = prev_night != self.date_time.is_nighttime();
+        if self.overcast_target.active
+            || self.fog_target.active
+            || self.rain_target.active
+            || self.wind_speed_target.active
+            || self.wind_dir_target.active
+            || self.storm_target.active
+            || self.snowfall_target.active
+        {
+            weather_changed |= step_scalar_target(
+                &mut self.weather.overcast,
+                &mut self.overcast_target,
+                dt_f32,
+            );
+            weather_changed |=
+                step_scalar_target(&mut self.weather.fog, &mut self.fog_target, dt_f32);
+            let rain_changed =
+                step_scalar_target(&mut self.weather.rain, &mut self.rain_target, dt_f32);
+            let wind_changed = step_scalar_target(
+                &mut self.weather.wind_speed,
+                &mut self.wind_speed_target,
+                dt_f32,
+            );
+            weather_changed |= step_angle_target(
+                &mut self.weather.wind_dir,
+                &mut self.wind_dir_target,
+                dt_f32,
+            );
+            weather_changed |=
+                step_scalar_target(&mut self.weather.storm, &mut self.storm_target, dt_f32);
+            let snow_changed = step_scalar_target(
+                &mut self.weather.snowfall,
+                &mut self.snowfall_target,
+                dt_f32,
+            );
+            weather_changed |= rain_changed | wind_changed | snow_changed;
+            chill_dirty |= rain_changed | wind_changed | snow_changed;
+        }
+
+        if chill_dirty {
+            self.refresh_ambient_chill();
+        }
 
         self.elapsed_since_broadcast_secs += dt_secs;
         let periodic_due = self.broadcast_interval_secs > 0.0
@@ -528,9 +637,30 @@ impl WorldEnvironment {
         }
     }
 
+    #[inline]
     fn advance_clock_by_real_secs(&mut self, dt_secs: f64) {
         let day_rate = f64::from(self.time_acceleration.max(0.0));
-        if day_rate <= 0.0 || !self.date_time.is_valid() {
+        if day_rate <= 0.0 {
+            return;
+        }
+        // Ultra-fast path: common tick stays inside current minute (and thus current day/night half).
+        let rate = self.effective_time_acceleration();
+        if rate > 0.0 {
+            let game_delta = dt_secs * rate;
+            let total_secs = self.date_time.second + game_delta;
+            if total_secs < 60.0
+                && self.date_time.second >= 0.0
+                && (1..=12).contains(&self.date_time.month)
+                && (1..=31).contains(&self.date_time.day)
+                && self.date_time.hour < 24
+                && self.date_time.minute < 60
+                && (self.date_time.day <= 28 || self.date_time.to_world_date().is_valid())
+            {
+                self.date_time.second = total_secs;
+                return;
+            }
+        }
+        if !self.date_time.is_valid() {
             return;
         }
         let night_mult = f64::from(self.night_time_acceleration.max(0.0));
@@ -815,5 +945,40 @@ mod tests {
         assert!(approx_eq(env.weather().overcast, 1.0, 1e-6));
         assert!(approx_eq(env.weather().rain, 0.0, 1e-6));
         assert!(approx_eq(env.weather().wind_speed, 0.0, 1e-6));
+    }
+
+    #[test]
+    fn cached_ambient_chill_tracks_day_night_weather_and_serde_roundtrip() {
+        let mut env = WorldEnvironment::new(
+            GameDateTime::new(2026, 9, 20, 19, 55, 0.0),
+            10.0,
+            1.0,
+            WeatherState::default(),
+        );
+        let day_chill = env.ambient_chill_c();
+        assert!(approx_eq(day_chill, compute_ambient_chill_c(env.date_time(), &env.weather()), 1e-6));
+
+        // Cross into nighttime (20:00+) and verify cache updates
+        env.step(60.0);
+        assert!(env.date_time().is_nighttime());
+        let night_chill = env.ambient_chill_c();
+        assert!(night_chill > day_chill + 1.5);
+        assert!(approx_eq(night_chill, compute_ambient_chill_c(env.date_time(), &env.weather()), 1e-6));
+
+        // Smooth rain + wind + snowfall transition updates cache every dirty step
+        env.set_rain_target(0.8, 10.0);
+        env.set_snowfall_target(0.5, 10.0);
+        env.set_wind_speed_target(20.0, 10.0);
+        env.step(5.0);
+        let storm_chill = env.ambient_chill_c();
+        assert!(approx_eq(storm_chill, compute_ambient_chill_c(env.date_time(), &env.weather()), 1e-6));
+        assert!(storm_chill > night_chill + 1.0);
+
+        // JSON serialize -> deserialize recomputes exact cache without extra wire fields
+        let json = serde_json::to_string(&env).expect("serialize");
+        assert!(!json.contains("cached_ambient_chill_c"));
+        let decoded: WorldEnvironment = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, env);
+        assert!(approx_eq(decoded.ambient_chill_c(), storm_chill, 1e-6));
     }
 }

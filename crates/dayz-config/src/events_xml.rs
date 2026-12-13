@@ -1,9 +1,9 @@
 //! Pure-Rust streaming `db/events.xml` Central Economy event parser and validator.
 
+use crate::fast_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::xml::{
     Cursor, MAX_XML_BYTES, XmlError, unescape_entities, unescape_entities_into, validate_entities,
 };
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub struct EventDef {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventsConfig {
     events: Vec<EventDef>,
-    index: HashMap<String, usize>,
+    index: FxHashMap<String, usize>,
 }
 
 impl EventsConfig {
@@ -160,7 +160,13 @@ impl EventsConfig {
 
         let mut seen_attrs = Vec::with_capacity(8);
         let (root_name, root_self_closing) =
-            cursor.parse_open_tag_with(&mut seen_attrs, |_, raw| validate_entities(raw))?;
+            cursor.parse_open_tag_with_amp(&mut seen_attrs, |_, raw, has_amp| {
+                if has_amp {
+                    validate_entities(raw)
+                } else {
+                    Ok(())
+                }
+            })?;
         if root_name != "events" {
             return Err(EventsXmlError::WrongRoot {
                 found: root_name.to_owned(),
@@ -169,7 +175,7 @@ impl EventsConfig {
 
         let estimated = (trimmed_bom.len() / 512).clamp(8, 2048);
         let mut events = Vec::with_capacity(estimated);
-        let mut index = HashMap::with_capacity(estimated);
+        let mut index = FxHashMap::with_capacity_and_hasher(estimated, FxBuildHasher::default());
         let mut text_buf = String::with_capacity(64);
 
         if !root_self_closing {
@@ -268,7 +274,14 @@ impl EventsConfig {
 
     /// Validate Central Economy event invariants across all parsed `<event>` entries.
     pub fn validate(&self) -> Result<(), EventsXmlError> {
-        let mut seen = HashSet::with_capacity(self.events.len());
+        let mut seen = if self.index.len() != self.events.len() {
+            Some(FxHashSet::with_capacity_and_hasher(
+                self.events.len(),
+                FxBuildHasher::default(),
+            ))
+        } else {
+            None
+        };
         for ev in &self.events {
             if ev.name.trim().is_empty() {
                 return Err(EventsXmlError::Validation {
@@ -276,7 +289,9 @@ impl EventsConfig {
                     message: "event name must not be empty".to_owned(),
                 });
             }
-            if !seen.insert(ev.name.as_str()) {
+            if let Some(seen_set) = seen.as_mut()
+                && !seen_set.insert(ev.name.as_str())
+            {
                 return Err(EventsXmlError::Validation {
                     event_name: ev.name.clone(),
                     message: "duplicate event name".to_owned(),

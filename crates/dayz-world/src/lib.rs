@@ -6,6 +6,7 @@ pub mod combat_spatial;
 pub mod creature_ai;
 pub mod economy;
 pub mod entity;
+pub mod fast_hash;
 pub mod grid_sample;
 mod disposable;
 pub mod disposable_play;
@@ -97,7 +98,8 @@ pub use replication_wire::{
     VOICE_LEVEL_NORMAL, VOICE_LEVEL_WHISPER, VOICE_LEVEL_YELL, VON_INPUT_RANGE_DEFAULTS,
     VoiceLevelMsg, VoiceOnMsg, VonDpidMsg, VonMuteMsg, WeatherInitMsg, WeatherPropertyInitMsg,
     WeatherPropertyMsg, WeatherStormMsg, WeatherUpdateMsg, WeatherWindMsg,
-    coalesce_framed_packets_into_mtu_batches, coalesce_messages_into_mtu_batches,
+    coalesce_framed_packets_into_mtu_batches, coalesce_framed_packets_into_mtu_batches_into,
+    coalesce_messages_into_mtu_batches,
     decode_door_states, decode_door_states_2bit, decode_message_packet, encode_door_states,
     encode_door_states_2bit, encode_message_packet, encode_message_packet_into,
     is_firearm_weapon_class, merge_addon_lists, merge_mission_addons,
@@ -140,7 +142,10 @@ pub use wrp_doors::{
     StaticBuildingInstance, StaticBuildingModel, parse_odol_model_bbox,
 };
 pub use world_runtime::{
-    ClientOutboundBatch, PlayerSpawnRequest, SpawnedPlayerResult, WorldReplicationRuntime,
+    ClientOutboundBatch, DEFAULT_PARALLEL_AUTO_FORCE_REFRESH_CLIENTS,
+    DEFAULT_PARALLEL_AUTO_INITIAL_BURST_CLIENTS, DEFAULT_PARALLEL_AUTO_TRACKED_THRESHOLD,
+    DEFAULT_PARALLEL_REPLICATION_CUTOFF, PlayerSpawnRequest, ReplicationCapacityStats,
+    ReplicationTickProfile, ReplicationWorkerProfile, SpawnedPlayerResult, WorldReplicationRuntime,
     WorldRuntimeError, is_boat_vehicle_class, is_car_vehicle_class,
 };
 pub use wrp_loader::{

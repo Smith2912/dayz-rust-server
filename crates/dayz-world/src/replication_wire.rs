@@ -10,11 +10,12 @@ pub use crate::wire_codec::{
 use crate::wire_codec::{
     ANIMAL_INITIAL_STATE_BYTES, CreatureAgrKind, INFECTED_INITIAL_STATE_BYTES, ParamsReader,
     ParamsWriter, QStreamWriter, WireError, WireReader, encode_ground_create_location,
-    quat_from_matrix3, read_float, read_presence_mask_u64, read_rstring, read_sized_rstring,
-    read_vec3, uleb128_len, write_byte_array, write_f32_array, write_float, write_i32_i32_pairs,
-    write_int, write_int_array, write_matrix3, write_network_id, write_network_id_array,
-    write_presence_mask_u64, write_rstring, write_rstring_array, write_sized_rstring,
-    write_uleb128_u32, write_uleb128_u64, write_vec3, write_zigzag_i32,
+    pack_float_fmt4, pack_matrix3_fmt12, quat_from_matrix3, read_float, read_presence_mask_u64,
+    read_rstring, read_sized_rstring, read_vec3, uleb128_len, write_byte_array, write_f32_array,
+    write_float, write_i32_i32_pairs, write_int, write_int_array, write_matrix3, write_network_id,
+    write_network_id_array, write_presence_mask_u64, write_rstring, write_rstring_array,
+    write_sized_rstring, write_uleb128_u32, write_uleb128_u64, write_uleb128_u64_slice, write_vec3,
+    write_zigzag_i32,
 };
 use std::collections::HashSet;
 
@@ -634,7 +635,23 @@ impl UpdateVehicleMsg {
             | (u64::from(self.animations.is_some()) << 8)
     }
 
-    fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+    #[inline]
+    fn encode_fields_with_mask(&self, mask: u64, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        let vmask = mask & 0x1FF;
+        if vmask == 0 {
+            write_uleb128_u64(buf, self.object_id);
+            return Ok(());
+        }
+        if vmask == 0x03
+            && let (Some(destroyed), Some(hl)) = (self.is_destroyed, self.global_health_level)
+        {
+            let mut pkt = [0u8; 16];
+            let oid_len = write_uleb128_u64_slice(&mut pkt, self.object_id);
+            pkt[oid_len] = u8::from(destroyed);
+            pkt[oid_len + 1..oid_len + 5].copy_from_slice(&hl.to_le_bytes());
+            buf.extend_from_slice(&pkt[..oid_len + 5]);
+            return Ok(());
+        }
         write_uleb128_u64(buf, self.object_id);
         if let Some(v) = self.is_destroyed {
             buf.push(u8::from(v));
@@ -666,6 +683,11 @@ impl UpdateVehicleMsg {
         Ok(())
     }
 
+    #[inline]
+    fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        self.encode_fields_with_mask(self.opt_mask(), buf)
+    }
+
     fn decode_fields_with_mask(mask: u64, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let object_id = rd.read_uleb128_u64()?;
         Ok(Self {
@@ -682,9 +704,23 @@ impl UpdateVehicleMsg {
         })
     }
 
+    #[inline]
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        write_presence_mask_u64(buf, self.opt_mask(), 9);
-        self.encode_fields_after_mask(buf)
+        let mask = self.opt_mask();
+        if mask == 0x03
+            && let (Some(destroyed), Some(hl)) = (self.is_destroyed, self.global_health_level)
+        {
+            let mut pkt = [0u8; 18];
+            pkt[0] = 0x03;
+            let oid_len = write_uleb128_u64_slice(&mut pkt[1..], self.object_id);
+            let p = 1 + oid_len;
+            pkt[p] = u8::from(destroyed);
+            pkt[p + 1..p + 5].copy_from_slice(&hl.to_le_bytes());
+            buf.extend_from_slice(&pkt[..p + 5]);
+            return Ok(());
+        }
+        write_presence_mask_u64(buf, mask, 9);
+        self.encode_fields_with_mask(mask, buf)
     }
 
     fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
@@ -1122,14 +1158,60 @@ impl UpdateTransportMsg {
             | (u64::from(self.crew.is_some()) << 17)
     }
 
+    #[inline]
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        write_presence_mask_u64(buf, self.opt_mask(), 18);
-        self.encode_fields_after_mask(buf)
+        let v_mask = self.vehicle.opt_mask();
+        let ai_fields = self.ai_fields();
+        let ai_mask = entity_ai_update_mask(&ai_fields);
+        let crew_bit = u64::from(self.crew.is_some()) << 17;
+        let mask = v_mask | ai_mask | crew_bit;
+        if mask == (1 << 9)
+            && let Some(pilot_light) = self.pilot_light
+        {
+            // Fast path for `UpdateCar(63)` / `UpdateTransport(60)` headlights toggle (`lights_update`).
+            // Presence mask for bit 9 = [0x80, 0x04].
+            let mut pkt = [0u8; 14];
+            pkt[0] = 0x80;
+            pkt[1] = 0x04;
+            let oid_len = write_uleb128_u64_slice(&mut pkt[2..], self.vehicle.object_id);
+            pkt[2 + oid_len] = u8::from(pilot_light);
+            buf.extend_from_slice(&pkt[..3 + oid_len]);
+            return Ok(());
+        }
+        if mask == (1 << 17)
+            && let Some(ref crew) = self.crew
+        {
+            // Fast path for `UpdateCar(63)` / `UpdateTransport(60)` seat occupant sync (`crew_update`).
+            // Presence mask for bit 17 = [0x80, 0x80, 0x08].
+            buf.reserve(16 + crew.len() * 4);
+            let mut hdr = [0u8; 14];
+            hdr[0] = 0x80;
+            hdr[1] = 0x80;
+            hdr[2] = 0x08;
+            let oid_len = write_uleb128_u64_slice(&mut hdr[3..], self.vehicle.object_id);
+            buf.extend_from_slice(&hdr[..3 + oid_len]);
+            write_network_id_array(buf, crew, 0)?;
+            return Ok(());
+        }
+        write_presence_mask_u64(buf, mask, 18);
+        self.vehicle.encode_fields_with_mask(v_mask, buf)?;
+        if ai_mask != 0 {
+            encode_entity_ai_update_fields(&ai_fields, buf)?;
+        }
+        if let Some(ref crew) = self.crew {
+            write_network_id_array(buf, crew, 0)?;
+        }
+        Ok(())
     }
 
     fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        self.vehicle.encode_fields_after_mask(buf)?;
-        encode_entity_ai_update_fields(&self.ai_fields(), buf)?;
+        let v_mask = self.vehicle.opt_mask();
+        let ai_fields = self.ai_fields();
+        let ai_mask = entity_ai_update_mask(&ai_fields);
+        self.vehicle.encode_fields_with_mask(v_mask, buf)?;
+        if ai_mask != 0 {
+            encode_entity_ai_update_fields(&ai_fields, buf)?;
+        }
         if let Some(ref crew) = self.crew {
             write_network_id_array(buf, crew, 0)?;
         }
@@ -1172,11 +1254,21 @@ pub struct UpdatePositionTransportIncrementalMsg {
 }
 
 impl UpdatePositionTransportIncrementalMsg {
+    #[inline]
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        write_presence_mask_u64(buf, u64::from(self.update_state.is_some()), 1);
-        write_uleb128_u64(buf, self.object_id);
+        let mut hdr = [0u8; 22];
         if let Some(ref state) = self.update_state {
-            write_byte_array(buf, state);
+            hdr[0] = 1;
+            let oid_len = write_uleb128_u64_slice(&mut hdr[1..], self.object_id);
+            let len_len = write_uleb128_u64_slice(&mut hdr[1 + oid_len..], state.len() as u64);
+            let hdr_len = 1 + oid_len + len_len;
+            buf.reserve(hdr_len + state.len());
+            buf.extend_from_slice(&hdr[..hdr_len]);
+            buf.extend_from_slice(state);
+        } else {
+            hdr[0] = 0;
+            let oid_len = write_uleb128_u64_slice(&mut hdr[1..], self.object_id);
+            buf.extend_from_slice(&hdr[..1 + oid_len]);
         }
         Ok(())
     }
@@ -1986,12 +2078,26 @@ impl UpdateEntityAiIncrementalMsg {
         }
     }
 
+    #[inline]
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        let mask = u64::from(self.script_synchronization.is_some());
-        write_presence_mask_u64(buf, mask, 1);
-        write_uleb128_u64(buf, self.object_id);
+        let mut hdr = [0u8; 48];
         if let Some(ref v) = self.script_synchronization {
-            write_byte_array(buf, v);
+            hdr[0] = 1;
+            let oid_len = write_uleb128_u64_slice(&mut hdr[1..], self.object_id);
+            let len_len = write_uleb128_u64_slice(&mut hdr[1 + oid_len..], v.len() as u64);
+            let hdr_len = 1 + oid_len + len_len;
+            if v.len() <= 48 - hdr_len {
+                hdr[hdr_len..hdr_len + v.len()].copy_from_slice(v);
+                buf.extend_from_slice(&hdr[..hdr_len + v.len()]);
+            } else {
+                buf.reserve(hdr_len + v.len());
+                buf.extend_from_slice(&hdr[..hdr_len]);
+                buf.extend_from_slice(v);
+            }
+        } else {
+            hdr[0] = 0;
+            let oid_len = write_uleb128_u64_slice(&mut hdr[1..], self.object_id);
+            buf.extend_from_slice(&hdr[..1 + oid_len]);
         }
         Ok(())
     }
@@ -2090,8 +2196,7 @@ impl UpdateInventoryItemMsg {
 /// Returns `true` when `classname` represents a `Weapon_Base` firearm in `.423` (which must
 /// replicate via `CreateWeapon(43)` rather than `CreateEntityAI(44)`), excluding optics, stocks,
 /// handguards, bayonets, suppressors, magazines, ammo, cases, and melee/apparel items.
-pub fn is_firearm_weapon_class(classname: &str) -> bool {
-    let lower = classname.trim().to_ascii_lowercase();
+fn is_firearm_weapon_class_lower(lower: &str) -> bool {
     if lower.is_empty()
         || lower.starts_with("mag_")
         || lower.starts_with("ammo_")
@@ -2105,7 +2210,7 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
         || lower.contains("compensator")
         || lower.ends_with("light")
         || matches!(
-            lower.as_str(),
+            lower,
             "nvgoggles"
                 | "iceaxe"
                 | "policebaton"
@@ -2120,6 +2225,7 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
     if lower.starts_with("sawedoff") {
         return true;
     }
+    // Strictly sorted alphabetically for O(log N) binary_search; none contain '_'.
     const FIREARM_PREFIXES: &[&str] = &[
         "ak101",
         "ak74",
@@ -2129,19 +2235,19 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
         "aug",
         "augshort",
         "b95",
+        "colt1911",
+        "crossbow",
         "cz527",
         "cz550",
         "cz61",
         "cz75",
-        "colt1911",
-        "crossbow",
         "deagle",
         "derringer",
         "engraved1911",
         "fal",
         "famas",
-        "fnx45",
         "flaregun",
+        "fnx45",
         "glock19",
         "izh18",
         "izh18shotgun",
@@ -2155,13 +2261,13 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
         "m249para",
         "m4a1",
         "m79",
-        "mkii",
-        "mp18",
-        "mp5k",
         "magnum",
         "makarovij70",
+        "mkii",
         "mosin9130",
         "mp133shotgun",
+        "mp18",
+        "mp5k",
         "p1",
         "pm73rak",
         "pp19",
@@ -2169,22 +2275,44 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
         "repeater",
         "rpg7",
         "ruger1022",
+        "saiga",
         "scarh",
         "scarl",
+        "scout",
         "sks",
         "ssg82",
         "sv98",
         "svd",
-        "saiga",
-        "scout",
         "ump45",
-        "vss",
         "vikhr",
+        "vss",
         "winchester70",
     ];
-    FIREARM_PREFIXES.iter().any(|&p| {
-        lower == p || (lower.starts_with(p) && lower.as_bytes().get(p.len()) == Some(&b'_'))
-    })
+    let stem = match lower.as_bytes().iter().position(|&b| b == b'_') {
+        Some(idx) => &lower[..idx],
+        None => lower,
+    };
+    FIREARM_PREFIXES.binary_search(&stem).is_ok()
+}
+
+pub fn is_firearm_weapon_class(classname: &str) -> bool {
+    let trimmed = classname.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() <= 96 {
+        let mut stack = [0u8; 96];
+        for (dst, &b) in stack[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        // SAFETY: ASCII case folding preserves UTF-8 validity of `trimmed`.
+        let lower = unsafe { std::str::from_utf8_unchecked(&stack[..bytes.len()]) };
+        is_firearm_weapon_class_lower(lower)
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        is_firearm_weapon_class_lower(&lower)
+    }
 }
 
 /// `CreateBuilding(98)` (`Building`, `op = -1`, `StreamRoute = -1`):
@@ -2490,6 +2618,7 @@ pub struct UpdatePositionVehicleMsg {
 }
 
 impl UpdatePositionVehicleMsg {
+    #[inline]
     fn opt_mask(&self) -> u64 {
         u64::from(self.delta_t.is_some())
             | (u64::from(self.position.is_some()) << 1)
@@ -2497,21 +2626,66 @@ impl UpdatePositionVehicleMsg {
             | (u64::from(self.pos_flags.is_some()) << 3)
     }
 
+    #[inline]
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        if let (Some(dt), Some(pos), Some(ori), Some(flags)) = (
+            self.delta_t,
+            self.position,
+            self.orientation,
+            self.pos_flags,
+        ) {
+            let q_dt = pack_float_fmt4(dt)?;
+            let mat = pack_matrix3_fmt12(&ori)?;
+            // Max: 1B mask + 10B oid + 1B dt + 12B pos + 10B mat3 + 5B flags = 39B.
+            let mut pkt = [0u8; 40];
+            pkt[0] = 0x0F;
+            let oid_len = write_uleb128_u64_slice(&mut pkt[1..], self.object_id);
+            let p = 1 + oid_len;
+            pkt[p] = q_dt;
+            pkt[p + 1..p + 5].copy_from_slice(&pos[0].to_le_bytes());
+            pkt[p + 5..p + 9].copy_from_slice(&pos[1].to_le_bytes());
+            pkt[p + 9..p + 13].copy_from_slice(&pos[2].to_le_bytes());
+            pkt[p + 13..p + 23].copy_from_slice(&mat);
+            let fl_len = write_uleb128_u64_slice(&mut pkt[p + 23..], u64::from(flags));
+            buf.extend_from_slice(&pkt[..p + 23 + fl_len]);
+            return Ok(());
+        }
         write_presence_mask_u64(buf, self.opt_mask(), 4);
         self.encode_fields_after_mask(buf)
     }
 
+    #[inline]
     fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        if let (Some(dt), Some(pos), Some(ori), Some(flags)) = (
+            self.delta_t,
+            self.position,
+            self.orientation,
+            self.pos_flags,
+        ) {
+            let q_dt = pack_float_fmt4(dt)?;
+            let mat = pack_matrix3_fmt12(&ori)?;
+            // Max: 10B oid + 1B dt + 12B pos + 10B mat3 + 5B flags = 38B.
+            let mut pkt = [0u8; 40];
+            let oid_len = write_uleb128_u64_slice(&mut pkt, self.object_id);
+            pkt[oid_len] = q_dt;
+            pkt[oid_len + 1..oid_len + 5].copy_from_slice(&pos[0].to_le_bytes());
+            pkt[oid_len + 5..oid_len + 9].copy_from_slice(&pos[1].to_le_bytes());
+            pkt[oid_len + 9..oid_len + 13].copy_from_slice(&pos[2].to_le_bytes());
+            pkt[oid_len + 13..oid_len + 23].copy_from_slice(&mat);
+            let fl_len = write_uleb128_u64_slice(&mut pkt[oid_len + 23..], u64::from(flags));
+            buf.extend_from_slice(&pkt[..oid_len + 23 + fl_len]);
+            return Ok(());
+        }
         write_uleb128_u64(buf, self.object_id);
         if let Some(v) = self.delta_t {
-            write_float(buf, v, 4)?;
+            buf.push(pack_float_fmt4(v)?);
         }
         if let Some(v) = self.position {
             write_vec3(buf, v, 0)?;
         }
         if let Some(v) = self.orientation {
-            write_matrix3(buf, v, 12)?;
+            let mat = pack_matrix3_fmt12(&v)?;
+            buf.extend_from_slice(&mat);
         }
         if let Some(v) = self.pos_flags {
             write_uleb128_u32(buf, v);
@@ -4508,6 +4682,7 @@ impl ReplicationMessage {
     fn estimated_wire_bytes(&self) -> usize {
         match self {
             Self::MessagesBatch(items) => items.iter().map(Self::estimated_wire_bytes).sum(),
+            Self::DeleteObject(_) | Self::SelectPlayer(_) => 10,
             Self::CreateDayZPlayer(_) => 288,
             Self::CreateDayZCreature(_) | Self::CreateBuilding(_) => 192,
             Self::MissionHeader(_) => 192,
@@ -4517,10 +4692,14 @@ impl ReplicationMessage {
             | Self::CreateWeapon(_)
             | Self::CreateTransport(_)
             | Self::CreateCar(_)
-            | Self::CreateBoat(_) => 128,
+            | Self::CreateBoat(_)
+            | Self::CreateHelicopter(_) => 128,
             Self::UpdatePositionVehicle(_) | Self::UpdatePositionTransportIncremental(_) => 48,
+            Self::UpdatePositionHelicopter(_) => 64,
+            Self::UpdateEntityAiIncremental(_) => 24,
             Self::BacktrackingStateDayZPlayer(_) | Self::BacktrackingStateVehicle(_) => 64,
-            Self::UpdateDayZPlayer(_) => 112,
+            Self::UpdateDayZPlayer(_) => 80,
+            Self::UpdateHelicopter(_) => 96,
             Self::UpdateEntityAi(_)
             | Self::UpdatePerson(_)
             | Self::UpdateVehicle(_)
@@ -4900,6 +5079,74 @@ pub fn coalesce_messages_into_mtu_batches(
 }
 
 /// Coalesce already-framed messages (e.g. `ClientOutboundBatch` packets) into `.423`
+/// `MessagesBatch(3)` packets bounded by `max_packet_bytes`, writing directly into caller-reused
+/// `slab` + `ranges` buffers with zero steady-state heap allocations.
+pub fn coalesce_framed_packets_into_mtu_batches_into(
+    framed_messages: &[Vec<u8>],
+    max_packet_bytes: usize,
+    slab: &mut Vec<u8>,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) -> Result<(), WireError> {
+    slab.clear();
+    ranges.clear();
+    if max_packet_bytes == 0 {
+        return Err(WireError::InvalidCount(0));
+    }
+    if framed_messages.is_empty() {
+        return Ok(());
+    }
+    let mut i = 0usize;
+    while i < framed_messages.len() {
+        let first = &framed_messages[i];
+        if first.is_empty() {
+            return Err(WireError::Truncated);
+        }
+        if first[0] == MSG_MESSAGES_BATCH as u8 {
+            let start = slab.len();
+            slab.extend_from_slice(first);
+            ranges.push(start..slab.len());
+            i += 1;
+            continue;
+        }
+        let mut count = 1usize;
+        let mut payload_bytes = first.len();
+        let mut end = i + 1;
+        while end < framed_messages.len() {
+            let next = &framed_messages[end];
+            if next.is_empty() {
+                return Err(WireError::Truncated);
+            }
+            if next[0] == MSG_MESSAGES_BATCH as u8 {
+                break;
+            }
+            let next_count = count + 1;
+            let batch_len = 1 + uleb128_len(next_count as u64) + payload_bytes + next.len();
+            if next_count <= MAX_BATCH_ITEMS && batch_len <= max_packet_bytes {
+                payload_bytes += next.len();
+                count = next_count;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let start = slab.len();
+        if count == 1 {
+            slab.extend_from_slice(first);
+        } else {
+            slab.reserve(1 + uleb128_len(count as u64) + payload_bytes);
+            write_uleb128_u32(slab, MSG_MESSAGES_BATCH);
+            write_uleb128_u64(slab, count as u64);
+            for item in &framed_messages[i..end] {
+                slab.extend_from_slice(item);
+            }
+        }
+        ranges.push(start..slab.len());
+        i = end;
+    }
+    Ok(())
+}
+
+/// Coalesce already-framed messages (e.g. `ClientOutboundBatch` packets) into `.423`
 /// `MessagesBatch(3)` packets bounded by `max_packet_bytes`.
 pub fn coalesce_framed_packets_into_mtu_batches(
     framed_messages: &[Vec<u8>],
@@ -4912,22 +5159,51 @@ pub fn coalesce_framed_packets_into_mtu_batches(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(framed_messages.len().min(8));
-    let mut cur_chunk = Vec::with_capacity(max_packet_bytes.min(1536));
-    let mut cur_count = 0usize;
-
-    for item in framed_messages {
-        if item.is_empty() {
+    let mut i = 0usize;
+    while i < framed_messages.len() {
+        let first = &framed_messages[i];
+        if first.is_empty() {
             return Err(WireError::Truncated);
         }
-        append_or_flush_chunk(
-            &mut out,
-            &mut cur_chunk,
-            &mut cur_count,
-            item,
-            max_packet_bytes,
-        );
+        if first[0] == MSG_MESSAGES_BATCH as u8 {
+            out.push(first.clone());
+            i += 1;
+            continue;
+        }
+        let mut count = 1usize;
+        let mut payload_bytes = first.len();
+        let mut end = i + 1;
+        while end < framed_messages.len() {
+            let next = &framed_messages[end];
+            if next.is_empty() {
+                return Err(WireError::Truncated);
+            }
+            if next[0] == MSG_MESSAGES_BATCH as u8 {
+                break;
+            }
+            let next_count = count + 1;
+            let batch_len = 1 + uleb128_len(next_count as u64) + payload_bytes + next.len();
+            if next_count <= MAX_BATCH_ITEMS && batch_len <= max_packet_bytes {
+                payload_bytes += next.len();
+                count = next_count;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if count == 1 {
+            out.push(first.clone());
+        } else {
+            let mut pkt = Vec::with_capacity(1 + uleb128_len(count as u64) + payload_bytes);
+            write_uleb128_u32(&mut pkt, MSG_MESSAGES_BATCH);
+            write_uleb128_u64(&mut pkt, count as u64);
+            for item in &framed_messages[i..end] {
+                pkt.extend_from_slice(item);
+            }
+            out.push(pkt);
+        }
+        i = end;
     }
-    flush_coalesced_chunk(&mut out, &mut cur_chunk, cur_count);
     Ok(out)
 }
 

@@ -13,7 +13,7 @@ pub const PUBLICKEYBLOB_VERSION: u8 = 0x02;
 pub const CALG_RSA_SIGN: u32 = 0x0000_2400;
 pub const MIN_RSA_BITLEN: u32 = 512;
 pub const MAX_RSA_BITLEN: u32 = 8192;
-const MAX_LIMBS: usize = (MAX_RSA_BITLEN as usize) / 32;
+const MAX_LIMBS64: usize = (MAX_RSA_BITLEN as usize) / 64;
 
 /// DER DigestInfo prefix for SHA-1 under EMSA-PKCS1-v1_5 (`RFC 8017` §9.2).
 const SHA1_DIGEST_INFO_PREFIX: [u8; 15] = [
@@ -80,10 +80,11 @@ impl<'a> Rsa1PublicKey<'a> {
         }
         let modulus = BigLimbs::from_le_bytes(self.modulus_le);
         let sig = BigLimbs::from_le_bytes(signature_le);
-        if sig.cmp(&modulus) != Ordering::Less {
+        if cmp_limbs(&sig.limbs[..modulus.len], &modulus.limbs[..modulus.len]) != Ordering::Less {
             return false;
         }
-        let em_limbs = mod_pow(&sig, self.pub_exp, &modulus);
+        let mut em_limbs = BigLimbs::zero(modulus.len);
+        mod_pow_into(&sig, self.pub_exp, &modulus, &mut em_limbs);
         let mut em = [0u8; (MAX_RSA_BITLEN as usize) / 8];
         em_limbs.write_be_bytes(&mut em[..k]);
         verify_pkcs1_v15_sha1_padded(&em[..k], sha1)
@@ -158,31 +159,26 @@ fn verify_pkcs1_v15_sha1_padded(em: &[u8], sha1: &[u8; 20]) -> bool {
 
 #[derive(Clone)]
 struct BigLimbs {
-    limbs: [u32; MAX_LIMBS],
+    limbs: [u64; MAX_LIMBS64],
     len: usize,
 }
 
 impl BigLimbs {
+    #[inline]
     fn zero(len: usize) -> Self {
         Self {
-            limbs: [0u32; MAX_LIMBS],
+            limbs: [0u64; MAX_LIMBS64],
             len,
         }
     }
 
-    fn one(len: usize) -> Self {
-        let mut out = Self::zero(len);
-        out.limbs[0] = 1;
-        out
-    }
-
     fn from_le_bytes(bytes: &[u8]) -> Self {
-        let len = bytes.len().div_ceil(4);
+        let len = bytes.len().div_ceil(8);
         let mut out = Self::zero(len);
-        for (idx, chunk) in bytes.chunks(4).enumerate() {
-            let mut buf = [0u8; 4];
+        for (idx, chunk) in bytes.chunks(8).enumerate() {
+            let mut buf = [0u8; 8];
             buf[..chunk.len()].copy_from_slice(chunk);
-            out.limbs[idx] = u32::from_le_bytes(buf);
+            out.limbs[idx] = u64::from_le_bytes(buf);
         }
         out
     }
@@ -191,96 +187,256 @@ impl BigLimbs {
         let n = out.len();
         for (i, dst) in out.iter_mut().enumerate() {
             let le_idx = n - 1 - i;
-            let limb = self.limbs[le_idx / 4];
-            *dst = ((limb >> ((le_idx % 4) * 8)) & 0xFF) as u8;
+            let limb = self.limbs[le_idx / 8];
+            *dst = ((limb >> ((le_idx % 8) * 8)) & 0xFF) as u8;
         }
-    }
-
-    fn cmp(&self, other: &Self) -> Ordering {
-        for idx in (0..self.len).rev() {
-            match self.limbs[idx].cmp(&other.limbs[idx]) {
-                Ordering::Equal => continue,
-                ord => return ord,
-            }
-        }
-        Ordering::Equal
     }
 
     fn bit_len(&self) -> usize {
         for idx in (0..self.len).rev() {
             let v = self.limbs[idx];
             if v != 0 {
-                return idx * 32 + (32 - v.leading_zeros() as usize);
+                return idx * 64 + (64 - v.leading_zeros() as usize);
             }
         }
         0
     }
+}
 
-    #[inline]
-    fn bit(&self, idx: usize) -> bool {
-        ((self.limbs[idx / 32] >> (idx % 32)) & 1) != 0
+#[inline]
+fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
+    for idx in (0..a.len()).rev() {
+        match a[idx].cmp(&b[idx]) {
+            Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    Ordering::Equal
+}
+
+#[inline]
+fn sub_assign_limbs(a: &mut [u64], b: &[u64]) {
+    let mut borrow = 0u64;
+    for i in 0..a.len() {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        a[i] = d2;
+        borrow = u64::from(b1) + u64::from(b2);
+    }
+}
+
+#[inline]
+fn dbl_mod_limbs(a: &mut [u64], modulus: &[u64]) {
+    let mut carry = 0u64;
+    for limb in a.iter_mut() {
+        let next = (*limb << 1) | carry;
+        carry = *limb >> 63;
+        *limb = next;
+    }
+    if carry != 0 || cmp_limbs(a, modulus) != Ordering::Less {
+        sub_assign_limbs(a, modulus);
+    }
+}
+
+#[inline]
+fn add_mod_limbs(a: &mut [u64], b: &[u64], modulus: &[u64]) {
+    let mut carry = 0u64;
+    for i in 0..a.len() {
+        let (s1, c1) = a[i].overflowing_add(b[i]);
+        let (s2, c2) = s1.overflowing_add(carry);
+        a[i] = s2;
+        carry = u64::from(c1) + u64::from(c2);
+    }
+    if carry != 0 || cmp_limbs(a, modulus) != Ordering::Less {
+        sub_assign_limbs(a, modulus);
+    }
+}
+
+/// Computes `-n0^{-1} mod 2^64` for odd `n0` using 6 Newton-Raphson iterations.
+#[inline]
+fn mont_inv_neg(n0: u64) -> u64 {
+    let mut inv = 1u64;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(inv)));
+    }
+    inv.wrapping_neg()
+}
+
+/// 64-bit limb Coarsely Integrated Operand Scanning (CIOS) Montgomery multiplication:
+/// computes `out = a * b * R^{-1} mod n` where `R = 2^{64 * s}`, `0 <= a, b < n`, and `n` is odd.
+#[inline]
+fn mont_mul(a: &[u64], b: &[u64], n: &[u64], n0_prime: u64, out: &mut [u64]) {
+    let s = n.len();
+    let mut t = [0u64; MAX_LIMBS64 + 2];
+
+    for i in 0..s {
+        let ai = u128::from(a[i]);
+        let mut carry = 0u128;
+        for j in 0..s {
+            let prod = u128::from(t[j]) + ai * u128::from(b[j]) + carry;
+            t[j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let sum = u128::from(t[s]) + carry;
+        t[s] = sum as u64;
+        t[s + 1] = (sum >> 64) as u64;
+
+        let m = u128::from(t[0].wrapping_mul(n0_prime));
+        let mut rcarry = (u128::from(t[0]) + m * u128::from(n[0])) >> 64;
+        for j in 1..s {
+            let prod = u128::from(t[j]) + m * u128::from(n[j]) + rcarry;
+            t[j - 1] = prod as u64;
+            rcarry = prod >> 64;
+        }
+        let rsum = u128::from(t[s]) + rcarry;
+        t[s - 1] = rsum as u64;
+        t[s] = t[s + 1] + (rsum >> 64) as u64;
     }
 
-    fn sub_assign(&mut self, rhs: &Self) {
-        let mut borrow = 0u64;
-        for i in 0..self.len {
-            let a = u64::from(self.limbs[i]);
-            let b = u64::from(rhs.limbs[i]) + borrow;
-            if a >= b {
-                self.limbs[i] = (a - b) as u32;
-                borrow = 0;
-            } else {
-                self.limbs[i] = ((1u64 << 32) + a - b) as u32;
-                borrow = 1;
+    if t[s] != 0 || cmp_limbs(&t[..s], n) != Ordering::Less {
+        sub_assign_limbs(&mut t[..s], n);
+    }
+    out[..s].copy_from_slice(&t[..s]);
+}
+
+/// Computes `out = base^exp mod modulus` using 64-bit CIOS Montgomery exponentiation
+/// for odd moduli (all valid RSA keys), with a bit-level fallback for even moduli.
+fn mod_pow_into(base: &BigLimbs, exp: u32, modulus: &BigLimbs, out: &mut BigLimbs) {
+    let s = modulus.len;
+    let n = &modulus.limbs[..s];
+    if s == 0 || (n[0] & 1) == 0 {
+        mod_pow_even_fallback(base, exp, modulus, out);
+        return;
+    }
+
+    let n0_prime = mont_inv_neg(n[0]);
+
+    // Step 1: Compute r1 = R mod n = 2^{64*s} mod n from 2^{bit_len - 1} (< n) in <= 64 doublings.
+    let n_bits = modulus.bit_len();
+    let mut r1 = [0u64; MAX_LIMBS64];
+    let top_bit = n_bits - 1;
+    r1[top_bit / 64] = 1u64 << (top_bit % 64);
+    let shift_to_r = (64 * s) - top_bit;
+    for _ in 0..shift_to_r {
+        dbl_mod_limbs(&mut r1[..s], n);
+    }
+
+    // Step 2: Compute step_r = 2^64 * R mod n (64 doublings from r1), then exponentiate
+    // by `s` via Montgomery squaring/multiplication to obtain r2 = R^2 mod n in <= 7 muls.
+    let mut step_r = r1;
+    for _ in 0..64 {
+        dbl_mod_limbs(&mut step_r[..s], n);
+    }
+    let mut r2 = r1;
+    let mut tmp = [0u64; MAX_LIMBS64];
+    let mut e = s;
+    while e > 0 {
+        if (e & 1) != 0 {
+            mont_mul(&r2[..s], &step_r[..s], n, n0_prime, &mut tmp[..s]);
+            r2[..s].copy_from_slice(&tmp[..s]);
+        }
+        e >>= 1;
+        if e > 0 {
+            mont_mul(&step_r[..s], &step_r[..s], n, n0_prime, &mut tmp[..s]);
+            step_r[..s].copy_from_slice(&tmp[..s]);
+        }
+    }
+
+    // Step 3: Convert base to Montgomery form: base_m = base * R mod n.
+    let mut base_m = [0u64; MAX_LIMBS64];
+    mont_mul(&base.limbs[..s], &r2[..s], n, n0_prime, &mut base_m[..s]);
+
+    // Step 4: Left-to-right binary exponentiation starting from MSB of exp (always 1 for exp >= 3).
+    let mut acc_m = base_m;
+    let exp_bits = 32 - exp.leading_zeros();
+    if exp_bits > 1 {
+        for bit in (0..exp_bits - 1).rev() {
+            mont_mul(&acc_m[..s], &acc_m[..s], n, n0_prime, &mut tmp[..s]);
+            acc_m[..s].copy_from_slice(&tmp[..s]);
+            if (exp >> bit) & 1 != 0 {
+                mont_mul(&acc_m[..s], &base_m[..s], n, n0_prime, &mut tmp[..s]);
+                acc_m[..s].copy_from_slice(&tmp[..s]);
             }
         }
     }
 
-    fn dbl_mod(&mut self, modulus: &Self) {
-        let mut carry = 0u32;
-        for limb in &mut self.limbs[..self.len] {
-            let next = (*limb << 1) | carry;
-            carry = *limb >> 31;
-            *limb = next;
-        }
-        if carry != 0 || self.cmp(modulus) != Ordering::Less {
-            self.sub_assign(modulus);
-        }
-    }
-
-    fn add_mod(&mut self, rhs: &Self, modulus: &Self) {
-        let mut carry = 0u64;
-        for i in 0..self.len {
-            let sum = u64::from(self.limbs[i]) + u64::from(rhs.limbs[i]) + carry;
-            self.limbs[i] = sum as u32;
-            carry = sum >> 32;
-        }
-        if carry != 0 || self.cmp(modulus) != Ordering::Less {
-            self.sub_assign(modulus);
-        }
-    }
+    // Step 5: Convert out of Montgomery form: out = acc_m * 1 * R^{-1} mod n.
+    let mut one = [0u64; MAX_LIMBS64];
+    one[0] = 1;
+    mont_mul(&acc_m[..s], &one[..s], n, n0_prime, &mut out.limbs[..s]);
+    out.len = s;
 }
 
-fn mul_mod(a: &BigLimbs, b: &BigLimbs, modulus: &BigLimbs) -> BigLimbs {
-    let mut res = BigLimbs::zero(modulus.len);
+fn mul_mod_even_fallback(a: &[u64], b: &BigLimbs, modulus: &[u64], out: &mut [u64]) {
+    out.fill(0);
     let top_bit = b.bit_len();
     for bit_idx in (0..top_bit).rev() {
-        res.dbl_mod(modulus);
-        if b.bit(bit_idx) {
-            res.add_mod(a, modulus);
+        dbl_mod_limbs(out, modulus);
+        if ((b.limbs[bit_idx / 64] >> (bit_idx % 64)) & 1) != 0 {
+            add_mod_limbs(out, a, modulus);
         }
     }
-    res
 }
 
-fn mod_pow(base: &BigLimbs, exp: u32, modulus: &BigLimbs) -> BigLimbs {
-    let mut res = BigLimbs::one(modulus.len);
+fn mod_pow_even_fallback(base: &BigLimbs, exp: u32, modulus: &BigLimbs, out: &mut BigLimbs) {
+    let s = modulus.len;
+    let n = &modulus.limbs[..s];
+    let mut res = BigLimbs::zero(s);
+    res.limbs[0] = 1;
+    let mut tmp = BigLimbs::zero(s);
     let exp_bits = 32 - exp.leading_zeros();
     for bit in (0..exp_bits).rev() {
-        res = mul_mod(&res, &res, modulus);
+        mul_mod_even_fallback(&res.limbs[..s], &res, n, &mut tmp.limbs[..s]);
+        res.limbs[..s].copy_from_slice(&tmp.limbs[..s]);
         if (exp >> bit) & 1 != 0 {
-            res = mul_mod(&res, base, modulus);
+            mul_mod_even_fallback(&res.limbs[..s], base, n, &mut tmp.limbs[..s]);
+            res.limbs[..s].copy_from_slice(&tmp.limbs[..s]);
         }
     }
-    res
+    out.limbs[..s].copy_from_slice(&res.limbs[..s]);
+    out.len = s;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn montgomery_mod_pow_matches_bit_reference_across_key_sizes_and_exponents() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        // Test 512-bit, non-8-byte-aligned 520-bit (65B), 1024-bit, and 2048-bit moduli.
+        for byte_len in [64usize, 65, 128, 256] {
+            let mut mod_bytes = vec![0u8; byte_len];
+            let mut base_bytes = vec![0u8; byte_len];
+            for b in &mut mod_bytes {
+                *b = next_u8();
+            }
+            mod_bytes[0] |= 1; // odd RSA modulus
+            mod_bytes[byte_len - 1] |= 0x80; // MSB set
+            for b in &mut base_bytes {
+                *b = next_u8();
+            }
+            base_bytes[byte_len - 1] &= 0x7F; // guarantee base < modulus
+
+            let modulus = BigLimbs::from_le_bytes(&mod_bytes);
+            let base = BigLimbs::from_le_bytes(&base_bytes);
+
+            for exp in [3u32, 17, 65537] {
+                let mut got = BigLimbs::zero(modulus.len);
+                let mut expected = BigLimbs::zero(modulus.len);
+                mod_pow_into(&base, exp, &modulus, &mut got);
+                mod_pow_even_fallback(&base, exp, &modulus, &mut expected);
+                assert_eq!(
+                    &got.limbs[..modulus.len],
+                    &expected.limbs[..modulus.len],
+                    "mismatch for {byte_len}B modulus, exp={exp}"
+                );
+            }
+        }
+    }
 }

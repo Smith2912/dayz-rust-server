@@ -6813,12 +6813,13 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
             pbo_verifications_rejected: 0,
             rcon_commands_handled: 3,
             anticheat_violations: 0,
-            mods_loaded: vec!["@CF".to_owned()],
+            mods_loaded: std::sync::Arc::from(["@CF".to_owned()]),
             enforce_hooks_executed: 5,
             mod_rpcs_handled: 2,
             persistence_backups_enabled: 3,
             server_locked: false,
             server_ready: true,
+            ..Default::default()
         },
     )
     .unwrap();

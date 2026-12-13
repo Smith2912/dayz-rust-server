@@ -11,8 +11,8 @@ use crate::processed_envelope::{
     EnvelopeDecision, EnvelopeSafetyError, validate_processed_envelope,
 };
 
-const fn make_table() -> [u32; 256] {
-    let mut table = [0; 256];
+const fn make_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut index = 0;
     while index < 256 {
         let mut value = (index as u32) << 24;
@@ -25,23 +25,67 @@ const fn make_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[index] = value;
+        tables[0][index] = value;
         index += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = tables[0][(prev >> 24) as usize] ^ (prev << 8);
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const TABLE: [u32; 256] = make_table();
+const TABLES: [[u32; 256]; 8] = make_tables();
+
+#[inline(never)]
+fn processed_output_hash_slice8(mut state: u32, input: &[u8]) -> u32 {
+    let (chunks, mut rem) = input.as_chunks::<8>();
+    for chunk in chunks {
+        let w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        state = TABLES[7][(state >> 24) as usize]
+            ^ TABLES[6][((state >> 16) & 0xff) as usize]
+            ^ TABLES[5][((state >> 8) & 0xff) as usize]
+            ^ TABLES[4][(state & 0xff) as usize]
+            ^ TABLES[3][chunk[0] as usize]
+            ^ TABLES[2][chunk[1] as usize]
+            ^ TABLES[1][chunk[2] as usize]
+            ^ TABLES[0][chunk[3] as usize]
+            ^ w1;
+    }
+    if rem.len() >= 4 {
+        let w0 = u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        state = TABLES[3][(state >> 24) as usize]
+            ^ TABLES[2][((state >> 16) & 0xff) as usize]
+            ^ TABLES[1][((state >> 8) & 0xff) as usize]
+            ^ TABLES[0][(state & 0xff) as usize]
+            ^ w0;
+        rem = &rem[4..];
+    }
+    for &byte in rem {
+        state = TABLES[0][(state >> 24) as usize] ^ ((state << 8) | u32::from(byte));
+    }
+    !state
+}
 
 /// Exact recovered arithmetic for the supplied readable prefix and u32 seed.
 /// Empty non-null input returns seed; the native pointer-null special case
 /// is deliberately not conflated with an empty Rust slice.
+#[inline]
 pub fn processed_output_hash(input: &[u8], seed: u32) -> u32 {
     let mut state = !seed;
-    for &byte in input {
-        state = TABLE[(state >> 24) as usize] ^ ((state << 8) | u32::from(byte));
+    if input.len() < 8 {
+        for &byte in input {
+            state = TABLES[0][(state >> 24) as usize] ^ ((state << 8) | u32::from(byte));
+        }
+        return !state;
     }
-    !state
+    processed_output_hash_slice8(state, input)
 }
 
 /// Run the retained local envelope checks with the actual recovered hash.

@@ -62,17 +62,18 @@ impl CreatureAgent {
         nav: Option<&DetourNavMesh>,
         closed: &[[f32; 3]],
         open: &[[f32; 3]],
-    ) -> Option<Vault> {
+    ) -> Option<Box<Vault>> {
         if self.kind != CreatureKind::Infected || self.crawling || self.vault_cooldown > 0. {
             return None;
         }
         let [x, y, z] = self.position;
         let dx = goal[0] - x;
         let dz = goal[2] - z;
-        let dist = dx.hypot(dz);
-        if dist < 0.8 {
+        let dist_sq = dx * dx + dz * dz;
+        if dist_sq < 0.8 * 0.8 {
             return None;
         }
+        let dist = dist_sq.sqrt();
         let travel = dist.min(2.0);
         let scale = travel / dist;
         let mut landing = [x + dx * scale, y, z + dz * scale];
@@ -80,9 +81,11 @@ impl CreatureAgent {
         if span.height > 1.60
             || span.enter * travel < 0.22
             || (1. - span.exit) * travel < 0.22
-            || closed
-                .iter()
-                .any(|p| (p[1] - y).abs() < 2.5 && (p[0] - x).hypot(p[2] - z) < 2.5)
+            || closed.iter().any(|p| {
+                let cdx = p[0] - x;
+                let cdz = p[2] - z;
+                (p[1] - y).abs() < 2.5 && cdx * cdx + cdz * cdz < 2.5 * 2.5
+            })
         {
             return None;
         }
@@ -109,10 +112,10 @@ impl CreatureAgent {
         self.yaw_radians = dx.atan2(dz).rem_euclid(TAU);
         self.path_waypoints.clear();
         self.vault_cooldown = 1.4;
-        Some(vault)
+        Some(Box::new(vault))
     }
 
-    pub(super) fn advance_vault(&mut self, mut v: Vault, dt: f32, rev: u64) {
+    pub(super) fn advance_vault(&mut self, mut v: Box<Vault>, dt: f32, rev: u64) {
         v.elapsed += dt;
         let t = (v.elapsed / Vault::DURATION).min(1.);
         self.velocity = [0.; 3];

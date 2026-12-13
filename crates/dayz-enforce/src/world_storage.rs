@@ -1,13 +1,13 @@
 //! Non-blocking crash-safe binary `DZWO01` world object persistence store
 //! (`storage_1/world_objects.bin`) for dynamic loot, stashes, door states, and vehicles.
 
+use crate::fast_hash::{FxHashMap, fx_hash_map_with_capacity, fx_hash_set_with_capacity};
 use crate::storage_file::{
     DEFAULT_MAX_PERSISTENCE_BACKUPS, crc32_ieee, decode_hex, encode_hex,
     open_with_backup_recovery_or_autofix, write_atomic_bytes_with_backups,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
     fmt, fs,
     path::{Path, PathBuf},
     sync::{
@@ -431,12 +431,13 @@ struct WorldObjectJsonRecord {
 #[derive(Debug, Clone)]
 pub struct WorldObjectStore {
     path: PathBuf,
-    objects: HashMap<u64, PersistedWorldObject>,
+    objects: FxHashMap<u64, PersistedWorldObject>,
     auto_flush: bool,
     dirty: bool,
     max_backups: usize,
     encode_scratch: Vec<u8>,
     id_scratch: Vec<u64>,
+    ids_dirty: bool,
 }
 
 impl WorldObjectStore {
@@ -471,20 +472,23 @@ impl WorldObjectStore {
         {
             fs::create_dir_all(parent).map_err(|e| WorldStorageError::Io(e.to_string()))?;
         }
-        let objects = match open_with_backup_recovery_or_autofix(
+        let (objects, id_scratch) = match open_with_backup_recovery_or_autofix(
             &path,
             auto_fix,
             Self::decode_snapshot,
             WorldStorageError::Io,
         )? {
             Some(decoded) => {
-                let mut map = HashMap::with_capacity(decoded.len());
+                let mut map = fx_hash_map_with_capacity(decoded.len());
+                let mut ids = Vec::with_capacity(decoded.len());
                 for obj in decoded {
+                    ids.push(obj.object_id);
                     map.insert(obj.object_id, obj);
                 }
-                map
+                ids.sort_unstable();
+                (map, ids)
             }
-            None => HashMap::new(),
+            None => (FxHashMap::default(), Vec::new()),
         };
         Ok(Self {
             path,
@@ -493,7 +497,8 @@ impl WorldObjectStore {
             dirty: false,
             max_backups: DEFAULT_MAX_PERSISTENCE_BACKUPS,
             encode_scratch: Vec::new(),
-            id_scratch: Vec::new(),
+            id_scratch,
+            ids_dirty: false,
         })
     }
 
@@ -538,15 +543,23 @@ impl WorldObjectStore {
     /// Inserts or replaces a world object in O(1), auto-flushing if `auto_flush` is enabled.
     pub fn upsert(&mut self, obj: PersistedWorldObject) -> Result<(), WorldStorageError> {
         obj.validate()?;
-        if !self.objects.contains_key(&obj.object_id)
-            && self.objects.len() >= MAX_PERSISTED_WORLD_OBJECTS
-        {
-            return Err(WorldStorageError::TooManyObjects {
-                count: self.objects.len() + 1,
-                max: MAX_PERSISTED_WORLD_OBJECTS,
-            });
+        if let Some(existing) = self.objects.get_mut(&obj.object_id) {
+            *existing = obj;
+        } else {
+            if self.objects.len() >= MAX_PERSISTED_WORLD_OBJECTS {
+                return Err(WorldStorageError::TooManyObjects {
+                    count: self.objects.len() + 1,
+                    max: MAX_PERSISTED_WORLD_OBJECTS,
+                });
+            }
+            let id = obj.object_id;
+            self.objects.insert(id, obj);
+            if !self.ids_dirty && self.id_scratch.last().is_none_or(|&last| id > last) {
+                self.id_scratch.push(id);
+            } else {
+                self.ids_dirty = true;
+            }
         }
-        self.objects.insert(obj.object_id, obj);
         self.maybe_flush()
     }
 
@@ -554,6 +567,7 @@ impl WorldObjectStore {
     pub fn remove(&mut self, object_id: u64) -> Result<Option<PersistedWorldObject>, WorldStorageError> {
         let removed = self.objects.remove(&object_id);
         if removed.is_some() {
+            self.ids_dirty = true;
             self.maybe_flush()?;
         }
         Ok(removed)
@@ -570,9 +584,18 @@ impl WorldObjectStore {
         out
     }
 
-    fn encode_snapshot_with_scratch(
+    fn refresh_sorted_ids(&mut self) {
+        if self.ids_dirty {
+            self.id_scratch.clear();
+            self.id_scratch.extend(self.objects.keys().copied());
+            self.id_scratch.sort_unstable();
+            self.ids_dirty = false;
+        }
+    }
+
+    fn encode_snapshot_with_sorted_ids(
         &self,
-        id_scratch: &mut Vec<u64>,
+        sorted_ids: &[u64],
         buf: &mut Vec<u8>,
     ) -> Result<(), WorldStorageError> {
         if self.objects.len() > MAX_PERSISTED_WORLD_OBJECTS {
@@ -582,27 +605,28 @@ impl WorldObjectStore {
             });
         }
 
-        id_scratch.clear();
-        id_scratch.extend(self.objects.keys().copied());
-        id_scratch.sort_unstable();
-
         buf.clear();
-        let est = MIN_WORLD_FILE_LEN + id_scratch.len() * 64;
+        let est = MIN_WORLD_FILE_LEN + sorted_ids.len() * 64;
         if buf.capacity() < est {
             buf.reserve(est - buf.capacity());
         }
 
         buf.extend_from_slice(&WORLD_STORAGE_MAGIC);
         buf.extend_from_slice(&WORLD_STORAGE_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(id_scratch.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(sorted_ids.len() as u32).to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved flags
 
-        for &id in id_scratch.iter() {
+        for &id in sorted_ids {
             let obj = self
                 .objects
                 .get(&id)
-                .expect("id_scratch key present in objects");
-            obj.validate()?;
+                .expect("sorted_ids key present in objects");
+            if obj.payload.len() > MAX_WORLD_OBJECT_PAYLOAD_BYTES {
+                return Err(WorldStorageError::PayloadTooLarge {
+                    len: obj.payload.len(),
+                    max: MAX_WORLD_OBJECT_PAYLOAD_BYTES,
+                });
+            }
             buf.extend_from_slice(&obj.object_id.to_le_bytes());
             buf.push(obj.kind.as_u8());
             for coord in obj.position {
@@ -624,17 +648,20 @@ impl WorldObjectStore {
 
     /// Encodes all objects into `buf` using deterministic `object_id` sort order and trailing IEEE CRC-32.
     pub fn encode_snapshot_into(&mut self, buf: &mut Vec<u8>) -> Result<(), WorldStorageError> {
-        let mut id_scratch = std::mem::take(&mut self.id_scratch);
-        let res = self.encode_snapshot_with_scratch(&mut id_scratch, buf);
-        self.id_scratch = id_scratch;
-        res
+        self.refresh_sorted_ids();
+        self.encode_snapshot_with_sorted_ids(&self.id_scratch, buf)
     }
 
     /// Encodes a fresh binary `DZWO01` snapshot vector.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, WorldStorageError> {
-        let mut id_scratch = Vec::with_capacity(self.objects.len());
         let mut buf = Vec::new();
-        self.encode_snapshot_with_scratch(&mut id_scratch, &mut buf)?;
+        if !self.ids_dirty {
+            self.encode_snapshot_with_sorted_ids(&self.id_scratch, &mut buf)?;
+        } else {
+            let mut id_scratch: Vec<u64> = self.objects.keys().copied().collect();
+            id_scratch.sort_unstable();
+            self.encode_snapshot_with_sorted_ids(&id_scratch, &mut buf)?;
+        }
         Ok(buf)
     }
 
@@ -650,17 +677,16 @@ impl WorldObjectStore {
         if !self.dirty {
             return Ok(false);
         }
+        self.refresh_sorted_ids();
         let mut buf = std::mem::take(&mut self.encode_scratch);
-        let mut id_scratch = std::mem::take(&mut self.id_scratch);
         let max_backups = self.max_backups;
         let res = self
-            .encode_snapshot_with_scratch(&mut id_scratch, &mut buf)
+            .encode_snapshot_with_sorted_ids(&self.id_scratch, &mut buf)
             .and_then(|()| {
                 write_atomic_bytes_with_backups(&self.path, &buf, max_backups)
                     .map_err(WorldStorageError::Io)
             });
         self.encode_scratch = buf;
-        self.id_scratch = id_scratch;
         res?;
         self.dirty = false;
         Ok(true)
@@ -720,8 +746,8 @@ impl WorldObjectStore {
             });
         }
 
-        let mut map = HashMap::with_capacity(parsed.objects.len());
-        let mut seen_ids = HashSet::with_capacity(parsed.objects.len());
+        let mut map = fx_hash_map_with_capacity(parsed.objects.len());
+        let mut seen_ids = fx_hash_set_with_capacity(parsed.objects.len());
 
         for rec in parsed.objects {
             if !seen_ids.insert(rec.object_id) {
@@ -757,6 +783,7 @@ impl WorldObjectStore {
 
         let count = map.len();
         self.objects = map;
+        self.ids_dirty = true;
         self.maybe_flush()?;
         Ok(count)
     }

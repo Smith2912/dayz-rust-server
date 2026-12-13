@@ -32,8 +32,8 @@ pub const PACKET_TYPE_LOGIN: u8 = 0x00;
 pub const PACKET_TYPE_COMMAND: u8 = 0x01;
 pub const PACKET_TYPE_SERVER_MESSAGE: u8 = 0x02;
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -46,24 +46,70 @@ const fn build_crc32_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-/// Compile-time 256-entry IEEE CRC-32 (`0xEDB88320`) lookup table.
-pub const CRC32_TABLE: [u32; 256] = build_crc32_table();
+const CRC32_SLICE8: [[u32; 256]; 8] = build_crc32_tables();
 
-/// Computes standard IEEE CRC-32 (`0xEDB88320`) using `CRC32_TABLE`.
-#[inline]
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in data {
+/// Compile-time 256-entry IEEE CRC-32 (`0xEDB88320`) lookup table.
+pub const CRC32_TABLE: [u32; 256] = CRC32_SLICE8[0];
+
+/// Running IEEE CRC-32 state after feeding `[RCON_HEADER_FLAG (0xFF)]` into `0xFFFF_FFFF`:
+/// `((0xFFFF_FFFF ^ 0xFF) & 0xFF) == 0`, `CRC32_TABLE[0] == 0`, so `(0xFFFF_FFFF >> 8) == 0x00FF_FFFF`.
+const CRC32_STATE_AFTER_FF: u32 = 0x00FF_FFFF;
+
+#[inline(never)]
+fn crc32_ieee_update_slice8(mut crc: u32, data: &[u8]) -> u32 {
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_SLICE8[7][(lo & 0xFF) as usize]
+            ^ CRC32_SLICE8[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][(lo >> 24) as usize]
+            ^ CRC32_SLICE8[3][(hi & 0xFF) as usize]
+            ^ CRC32_SLICE8[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[0][(hi >> 24) as usize];
+    }
+    for &byte in rem {
         let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
-    !crc
+    crc
+}
+
+#[inline]
+fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
+    if data.len() < 8 {
+        for &byte in data {
+            let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        }
+        return crc;
+    }
+    crc32_ieee_update_slice8(crc, data)
+}
+
+/// Computes standard IEEE CRC-32 (`0xEDB88320`) using a tiny inline 1-byte LUT
+/// fast path for short buffers (`< 8` bytes) and slicing-by-8 for `>= 8` bytes.
+#[inline]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_ieee_update(0xFFFF_FFFF_u32, data)
 }
 
 #[inline]
@@ -100,18 +146,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Encodes a single `BERCon` v2 frame into a caller-provided slice without allocating.
 /// `body` starts at the packet type byte (i.e. `[packet_type, ...]`).
+///
+/// Computes the CRC-32 directly over `(0xFF, packet_type, body)` in registers and
+/// from the read-only `body` slice before writing the 8-byte header in a single
+/// store, eliminating store-to-load forwarding stalls on small frames.
+#[inline]
 pub fn write_rcon_frame_into(out: &mut [u8], packet_type: u8, body: &[u8]) -> Option<usize> {
     let total_len = RCON_MIN_PACKET_LEN.checked_add(body.len())?;
     if total_len > RCON_MAX_UDP_PACKET_LEN || out.len() < total_len {
         return None;
     }
-    out[0] = RCON_MAGIC_0;
-    out[1] = RCON_MAGIC_1;
-    out[6] = RCON_HEADER_FLAG;
-    out[7] = packet_type;
-    out[8..total_len].copy_from_slice(body);
-    let crc = crc32_ieee(&out[6..total_len]);
-    out[2..6].copy_from_slice(&crc.to_le_bytes());
+    let crc = (CRC32_STATE_AFTER_FF >> 8)
+        ^ CRC32_TABLE[(0xFF ^ usize::from(packet_type)) & 0xFF];
+    let crc = !crc32_ieee_update(crc, body);
+    let crc_bytes = crc.to_le_bytes();
+    let header = [
+        RCON_MAGIC_0,
+        RCON_MAGIC_1,
+        crc_bytes[0],
+        crc_bytes[1],
+        crc_bytes[2],
+        crc_bytes[3],
+        RCON_HEADER_FLAG,
+        packet_type,
+    ];
+    let dst = &mut out[..total_len];
+    dst[..8].copy_from_slice(&header);
+    if body.len() == 1 {
+        dst[8] = body[0];
+    } else {
+        dst[8..].copy_from_slice(body);
+    }
     Some(total_len)
 }
 
@@ -179,156 +244,225 @@ pub enum BeRconCommand {
     Unknown(String),
 }
 
+#[inline]
+fn is_ascii_ws_or_nul(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C | 0x00)
+}
+
+#[inline]
+fn trim_ws_and_nul(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && is_ascii_ws_or_nul(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_ascii_ws_or_nul(bytes[end - 1]) {
+        end -= 1;
+    }
+    let slice = &s[start..end];
+    if slice.is_ascii() {
+        slice
+    } else {
+        slice.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+    }
+}
+
 impl BeRconCommand {
     pub fn parse(raw: &str) -> Self {
-        let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        let trimmed = trim_ws_and_nul(raw);
         if trimmed.is_empty() {
             return Self::Unknown(String::new());
         }
         // Per BEServer_x64.dll 0x18000C716: strip leading '/' when present before dispatching.
-        let has_slash_prefix = trimmed.starts_with('/');
-        let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+        let has_slash_prefix = trimmed.as_bytes()[0] == b'/';
+        let normalized = if has_slash_prefix {
+            trim_start_ws(&trimmed[1..])
+        } else {
+            trimmed
+        };
         let (verb, rest) = split_first_token(normalized);
-        if verb.eq_ignore_ascii_case("commands") && rest.is_empty() {
-            return Self::Commands;
+        let vb = verb.as_bytes();
+        if vb.is_empty() {
+            return Self::Unknown(trimmed.to_owned());
         }
-        if verb.eq_ignore_ascii_case("admins") && rest.is_empty() {
-            return Self::Admins;
-        }
-        if verb.eq_ignore_ascii_case("version") && rest.is_empty() {
-            return Self::Version;
-        }
-        if verb.eq_ignore_ascii_case("players") && rest.is_empty() {
-            return Self::Players;
-        }
-        if verb.eq_ignore_ascii_case("bans") && rest.is_empty() {
-            return Self::Bans;
-        }
-        if (verb.eq_ignore_ascii_case("loadbans") || verb.eq_ignore_ascii_case("reloadbans"))
-            && rest.is_empty()
-        {
-            return Self::ReloadBans;
-        }
-        if verb.eq_ignore_ascii_case("missions") && rest.is_empty() {
-            return Self::Missions;
-        }
-        if (verb.eq_ignore_ascii_case("#lock")
-            || (has_slash_prefix && verb.eq_ignore_ascii_case("lock")))
-            && rest.is_empty()
-        {
-            return Self::Lock;
-        }
-        if (verb.eq_ignore_ascii_case("#unlock")
-            || (has_slash_prefix && verb.eq_ignore_ascii_case("unlock")))
-            && rest.is_empty()
-        {
-            return Self::Unlock;
-        }
-        if (verb.eq_ignore_ascii_case("#shutdown")
-            || (has_slash_prefix && verb.eq_ignore_ascii_case("shutdown")))
-            && rest.is_empty()
-        {
-            return Self::Shutdown;
-        }
-        if (verb.eq_ignore_ascii_case("#restart")
-            || (has_slash_prefix && verb.eq_ignore_ascii_case("restart")))
-            && rest.is_empty()
-        {
-            return Self::Restart;
-        }
-        if verb.eq_ignore_ascii_case("say") {
-            let (target_tok, msg) = split_first_token(rest);
-            if let Ok(target) = target_tok.parse::<i32>()
-                && !msg.is_empty()
+        match (vb.len(), vb[0].to_ascii_lowercase()) {
+            (3, b's') if verb.eq_ignore_ascii_case("say") => {
+                let (target_tok, msg) = split_first_token(rest);
+                if let Ok(target) = target_tok.parse::<i32>()
+                    && !msg.is_empty()
+                {
+                    return Self::Say {
+                        target,
+                        message: msg.to_owned(),
+                    };
+                }
+            }
+            (3, b'b') if verb.eq_ignore_ascii_case("ban") => {
+                let (id_tok, after_id) = split_first_token(rest);
+                let (min_tok, reason) = split_first_token(after_id);
+                if let (Ok(player_id), Ok(minutes)) =
+                    (id_tok.parse::<u32>(), min_tok.parse::<u32>())
+                {
+                    return Self::Ban {
+                        player_id,
+                        minutes,
+                        reason: reason.to_owned(),
+                    };
+                }
+            }
+            (4, b'k') if verb.eq_ignore_ascii_case("kick") => {
+                let (id_tok, reason) = split_first_token(rest);
+                if let Ok(player_id) = id_tok.parse::<u32>() {
+                    return Self::Kick {
+                        player_id,
+                        reason: reason.to_owned(),
+                    };
+                }
+            }
+            (4, b'b') if rest.is_empty() && verb.eq_ignore_ascii_case("bans") => {
+                return Self::Bans;
+            }
+            (4, b'l') if has_slash_prefix && rest.is_empty() && verb.eq_ignore_ascii_case("lock") =>
             {
-                return Self::Say {
-                    target,
-                    message: msg.to_owned(),
-                };
+                return Self::Lock;
             }
-            return Self::Unknown(trimmed.to_owned());
-        }
-        if verb.eq_ignore_ascii_case("kick") {
-            let (id_tok, reason) = split_first_token(rest);
-            if let Ok(player_id) = id_tok.parse::<u32>() {
-                return Self::Kick {
-                    player_id,
-                    reason: reason.to_owned(),
-                };
+            (5, b'#') if rest.is_empty() && verb.eq_ignore_ascii_case("#lock") => {
+                return Self::Lock;
             }
-            return Self::Unknown(trimmed.to_owned());
-        }
-        if verb.eq_ignore_ascii_case("ban") {
-            let (id_tok, after_id) = split_first_token(rest);
-            let (min_tok, reason) = split_first_token(after_id);
-            if let (Ok(player_id), Ok(minutes)) = (id_tok.parse::<u32>(), min_tok.parse::<u32>()) {
-                return Self::Ban {
-                    player_id,
-                    minutes,
-                    reason: reason.to_owned(),
-                };
+            (5, b'b') if verb.eq_ignore_ascii_case("banip") => {
+                let (id_tok, after_id) = split_first_token(rest);
+                let (min_tok, reason) = split_first_token(after_id);
+                if let (Ok(player_id), Ok(minutes)) =
+                    (id_tok.parse::<u32>(), min_tok.parse::<u32>())
+                {
+                    return Self::BanIp {
+                        player_id,
+                        minutes,
+                        reason: reason.to_owned(),
+                    };
+                }
             }
-            return Self::Unknown(trimmed.to_owned());
-        }
-        if verb.eq_ignore_ascii_case("banip") {
-            let (id_tok, after_id) = split_first_token(rest);
-            let (min_tok, reason) = split_first_token(after_id);
-            if let (Ok(player_id), Ok(minutes)) = (id_tok.parse::<u32>(), min_tok.parse::<u32>()) {
-                return Self::BanIp {
-                    player_id,
-                    minutes,
-                    reason: reason.to_owned(),
-                };
+            (6, b'a') => {
+                if rest.is_empty() && verb.eq_ignore_ascii_case("admins") {
+                    return Self::Admins;
+                }
+                if verb.eq_ignore_ascii_case("addban") {
+                    let (uid_tok, after_uid) = split_first_token(rest);
+                    let (min_tok, reason) = split_first_token(after_uid);
+                    if !uid_tok.is_empty()
+                        && let Ok(minutes) = min_tok.parse::<u32>()
+                    {
+                        return Self::AddBan {
+                            uid: uid_tok.to_owned(),
+                            minutes,
+                            reason: reason.to_owned(),
+                        };
+                    }
+                }
             }
-            return Self::Unknown(trimmed.to_owned());
-        }
-        if verb.eq_ignore_ascii_case("addban") {
-            let (uid_tok, after_uid) = split_first_token(rest);
-            let (min_tok, reason) = split_first_token(after_uid);
-            if !uid_tok.is_empty()
-                && let Ok(minutes) = min_tok.parse::<u32>()
+            (6, b'u')
+                if has_slash_prefix && rest.is_empty() && verb.eq_ignore_ascii_case("unlock") =>
             {
-                return Self::AddBan {
-                    uid: uid_tok.to_owned(),
-                    minutes,
-                    reason: reason.to_owned(),
-                };
+                return Self::Unlock;
             }
-            return Self::Unknown(trimmed.to_owned());
-        }
-        if verb.eq_ignore_ascii_case("removeban") {
-            let (idx_tok, extra) = split_first_token(rest);
-            if extra.is_empty()
-                && let Ok(index) = idx_tok.parse::<usize>()
+            (7, b'p') if rest.is_empty() && verb.eq_ignore_ascii_case("players") => {
+                return Self::Players;
+            }
+            (7, b'v') if rest.is_empty() && verb.eq_ignore_ascii_case("version") => {
+                return Self::Version;
+            }
+            (7, b'm') if verb.eq_ignore_ascii_case("maxping") => {
+                let (ms_tok, extra) = split_first_token(rest);
+                if extra.is_empty()
+                    && let Ok(ms) = ms_tok.parse::<u32>()
+                {
+                    return Self::MaxPing(ms);
+                }
+            }
+            (7, b'#') if rest.is_empty() && verb.eq_ignore_ascii_case("#unlock") => {
+                return Self::Unlock;
+            }
+            (7, b'r')
+                if has_slash_prefix && rest.is_empty() && verb.eq_ignore_ascii_case("restart") =>
             {
-                return Self::RemoveBan { index };
+                return Self::Restart;
             }
-            return Self::Unknown(trimmed.to_owned());
-        }
-        if verb.eq_ignore_ascii_case("maxping") {
-            let (ms_tok, extra) = split_first_token(rest);
-            if extra.is_empty()
-                && let Ok(ms) = ms_tok.parse::<u32>()
+            (8, b'c') if rest.is_empty() && verb.eq_ignore_ascii_case("commands") => {
+                return Self::Commands;
+            }
+            (8, b'l') if rest.is_empty() && verb.eq_ignore_ascii_case("loadbans") => {
+                return Self::ReloadBans;
+            }
+            (8, b'm') if rest.is_empty() && verb.eq_ignore_ascii_case("missions") => {
+                return Self::Missions;
+            }
+            (8, b'#') if rest.is_empty() && verb.eq_ignore_ascii_case("#restart") => {
+                return Self::Restart;
+            }
+            (8, b's')
+                if has_slash_prefix && rest.is_empty() && verb.eq_ignore_ascii_case("shutdown") =>
             {
-                return Self::MaxPing(ms);
+                return Self::Shutdown;
             }
-            return Self::Unknown(trimmed.to_owned());
+            (9, b'#') if rest.is_empty() && verb.eq_ignore_ascii_case("#shutdown") => {
+                return Self::Shutdown;
+            }
+            (9, b'r') if verb.eq_ignore_ascii_case("removeban") => {
+                let (idx_tok, extra) = split_first_token(rest);
+                if extra.is_empty()
+                    && let Ok(index) = idx_tok.parse::<usize>()
+                {
+                    return Self::RemoveBan { index };
+                }
+            }
+            (10, b'r') if rest.is_empty() && verb.eq_ignore_ascii_case("reloadbans") => {
+                return Self::ReloadBans;
+            }
+            _ => {}
         }
         Self::Unknown(trimmed.to_owned())
     }
 }
 
 #[inline]
-fn split_first_token(s: &str) -> (&str, &str) {
-    let trimmed = s.trim_start();
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => {
-            let tok = &trimmed[..idx];
-            let rest = trimmed[idx..].trim_start();
-            (tok, rest)
-        }
-        None => (trimmed, ""),
+fn trim_start_ws(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
     }
+    let rest = &s[start..];
+    if rest.as_bytes().first().is_none_or(|&b| b < 0x80) {
+        rest
+    } else {
+        rest.trim_start()
+    }
+}
+
+#[inline]
+fn split_first_token(s: &str) -> (&str, &str) {
+    let trimmed = trim_start_ws(s);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() {
+                return (&trimmed[..i], trim_start_ws(&trimmed[i + 1..]));
+            }
+            i += 1;
+        } else {
+            return match trimmed[i..].find(char::is_whitespace) {
+                Some(rel) => {
+                    let idx = i + rel;
+                    (&trimmed[..idx], trimmed[idx..].trim_start())
+                }
+                None => (trimmed, ""),
+            };
+        }
+    }
+    (trimmed, "")
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -534,6 +668,9 @@ impl BeRconServer {
 
     /// Prunes admins idle for `>= idle_timeout_ms` and retransmits unacked `0x02` ServerMessages.
     pub fn tick(&mut self, now_ms: u64, out: &mut Vec<BeRconOutboundPacket>) -> usize {
+        if self.admins.is_empty() {
+            return 0;
+        }
         let timeout = self.config.idle_timeout_ms;
         let before = self.admins.len();
         self.admins
@@ -681,17 +818,29 @@ impl BeRconServer {
             .max_chunk_bytes
             .clamp(64, RCON_MAX_UDP_PACKET_LEN - 16)
             .min(scratch.len().saturating_sub(16));
+        let crc_after_type = (CRC32_STATE_AFTER_FF >> 8)
+            ^ CRC32_TABLE[(0xFF ^ usize::from(PACKET_TYPE_COMMAND)) & 0xFF];
+        let crc_after_seq = (crc_after_type >> 8)
+            ^ CRC32_TABLE[((crc_after_type ^ u32::from(seq)) & 0xFF) as usize];
         if response.len() <= max_chunk {
-            let body_len = 1 + response.len();
-            if body_len + RCON_MIN_PACKET_LEN <= scratch.len() {
-                let mut body = [0u8; 2048];
-                body[0] = seq;
-                body[1..body_len].copy_from_slice(response);
-                if let Some(len) =
-                    write_rcon_frame_into(scratch, PACKET_TYPE_COMMAND, &body[..body_len])
-                {
-                    reply_sink(target, &scratch[..len]);
-                }
+            let total_len = RCON_MIN_PACKET_LEN + 1 + response.len();
+            if total_len <= scratch.len() && total_len <= RCON_MAX_UDP_PACKET_LEN {
+                let crc = !crc32_ieee_update(crc_after_seq, response);
+                let cb = crc.to_le_bytes();
+                let header = [
+                    RCON_MAGIC_0,
+                    RCON_MAGIC_1,
+                    cb[0],
+                    cb[1],
+                    cb[2],
+                    cb[3],
+                    RCON_HEADER_FLAG,
+                    PACKET_TYPE_COMMAND,
+                    seq,
+                ];
+                scratch[..9].copy_from_slice(&header);
+                scratch[9..total_len].copy_from_slice(response);
+                reply_sink(target, &scratch[..total_len]);
             }
             return;
         }
@@ -699,22 +848,31 @@ impl BeRconServer {
             .len()
             .div_ceil(max_chunk)
             .min(RCON_MAX_MULTIPART_CHUNKS) as u8;
-        let mut body = [0u8; 2048];
+        let crc_after_zero = (crc_after_seq >> 8) ^ CRC32_TABLE[(crc_after_seq & 0xFF) as usize];
+        let crc_after_total = (crc_after_zero >> 8)
+            ^ CRC32_TABLE[((crc_after_zero ^ u32::from(total)) & 0xFF) as usize];
+        scratch[0] = RCON_MAGIC_0;
+        scratch[1] = RCON_MAGIC_1;
+        scratch[6] = RCON_HEADER_FLAG;
+        scratch[7] = PACKET_TYPE_COMMAND;
+        scratch[8] = seq;
+        scratch[9] = 0x00;
+        scratch[10] = total;
         for (idx, chunk) in response
             .chunks(max_chunk)
             .take(RCON_MAX_MULTIPART_CHUNKS)
             .enumerate()
         {
-            let body_len = 4 + chunk.len();
-            body[0] = seq;
-            body[1] = 0x00;
-            body[2] = total;
-            body[3] = idx as u8;
-            body[4..body_len].copy_from_slice(chunk);
-            if let Some(len) =
-                write_rcon_frame_into(scratch, PACKET_TYPE_COMMAND, &body[..body_len])
-            {
-                reply_sink(target, &scratch[..len]);
+            let total_len = RCON_MIN_PACKET_LEN + 4 + chunk.len();
+            if total_len <= scratch.len() && total_len <= RCON_MAX_UDP_PACKET_LEN {
+                let idx_u8 = idx as u8;
+                let crc_after_idx = (crc_after_total >> 8)
+                    ^ CRC32_TABLE[((crc_after_total ^ u32::from(idx_u8)) & 0xFF) as usize];
+                let crc = !crc32_ieee_update(crc_after_idx, chunk);
+                scratch[2..6].copy_from_slice(&crc.to_le_bytes());
+                scratch[11] = idx_u8;
+                scratch[12..total_len].copy_from_slice(chunk);
+                reply_sink(target, &scratch[..total_len]);
             }
         }
     }
@@ -1103,10 +1261,12 @@ impl BeRconUdpEndpoint {
             }
         }
 
-        self.outbound_scratch.clear();
-        let _ = self.server.tick(now_ms, &mut self.outbound_scratch);
-        for pkt in self.outbound_scratch.drain(..) {
-            let _ = self.socket.send_to(&pkt.bytes, pkt.target);
+        if self.server.admin_count() > 0 {
+            self.outbound_scratch.clear();
+            let _ = self.server.tick(now_ms, &mut self.outbound_scratch);
+            for pkt in self.outbound_scratch.drain(..) {
+                let _ = self.socket.send_to(&pkt.bytes, pkt.target);
+            }
         }
         Ok(drained)
     }

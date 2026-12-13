@@ -1,10 +1,12 @@
 //! Static WRP placements, ODOL collisions and ViewGeometry door resolution.
 
+use crate::fast_hash::{FxHashMap, FxHashSet, fx_hash_map_with_capacity};
 use crate::static_mesh::{self, IDENTITY, Placed, Point, sub, transform};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 #[cfg(test)]
@@ -18,6 +20,7 @@ const MAX_PBO_STRING_LEN: usize = 4096;
 const MAX_WRP_SCAN_BYTES: usize = 24 * 1024 * 1024;
 const VIEW_GEOMETRY_RES: f32 = 6.0e15;
 const STATIC_COLLIDER_CELL_M: f32 = 64.0;
+const INV_STATIC_COLLIDER_CELL_M: f32 = 1.0 / STATIC_COLLIDER_CELL_M;
 
 /// World-space static AABB collider for a placed WRP building.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,10 +34,11 @@ pub struct StaticBuildingCollider {
 #[derive(Debug, Clone, Default)]
 pub struct StaticBuildingColliderIndex {
     pub features: crate::traversal::Features,
-    meshes: Arc<HashMap<usize, Placed>>,
-    open: Arc<RwLock<HashSet<(u64, usize)>>>,
+    meshes: Arc<FxHashMap<usize, Placed>>,
+    open: Arc<RwLock<FxHashSet<(u64, usize)>>>,
+    has_open_doors: Arc<AtomicBool>,
     colliders: Arc<[StaticBuildingCollider]>,
-    cells: Arc<HashMap<(i32, i32), Vec<usize>>>,
+    cells: Arc<FxHashMap<(i32, i32), Vec<usize>>>,
 }
 
 impl StaticBuildingColliderIndex {
@@ -43,17 +47,17 @@ impl StaticBuildingColliderIndex {
     }
 
     pub fn from_colliders(colliders: Vec<StaticBuildingCollider>) -> Self {
-        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        let mut cells: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
         for (idx, c) in colliders.iter().enumerate() {
             if !(0..3)
                 .all(|i| c.min[i].is_finite() && (0.0..=4096.).contains(&(c.max[i] - c.min[i])))
             {
                 continue;
             }
-            let min_cx = (c.min[0] / STATIC_COLLIDER_CELL_M).floor() as i32;
-            let max_cx = (c.max[0] / STATIC_COLLIDER_CELL_M).floor() as i32;
-            let min_cz = (c.min[2] / STATIC_COLLIDER_CELL_M).floor() as i32;
-            let max_cz = (c.max[2] / STATIC_COLLIDER_CELL_M).floor() as i32;
+            let min_cx = (c.min[0] * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+            let max_cx = (c.max[0] * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+            let min_cz = (c.min[2] * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+            let max_cz = (c.max[2] * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
             for cx in min_cx..=max_cx {
                 for cz in min_cz..=max_cz {
                     cells.entry((cx, cz)).or_default().push(idx);
@@ -67,35 +71,36 @@ impl StaticBuildingColliderIndex {
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.colliders.is_empty()
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.colliders.len()
     }
 
     /// Returns `true` when `pos` lies within `radius_m` (XZ expanded AABB) of any static building collider.
+    #[inline]
     pub fn has_collider_near(&self, pos: [f32; 3], radius_m: f32) -> bool {
         if self.colliders.is_empty()
-            || !pos.iter().all(|v| v.is_finite())
+            || !(pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite())
             || !radius_m.is_finite()
             || !(0.0..=50_000.0).contains(&radius_m)
         {
             return false;
         }
-        let min_cx = ((pos[0] - radius_m) / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let max_cx = ((pos[0] + radius_m) / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let min_cz = ((pos[2] - radius_m) / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let max_cz = ((pos[2] + radius_m) / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let mut seen = HashSet::new();
+        let min_cx = ((pos[0] - radius_m) * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+        let max_cx = ((pos[0] + radius_m) * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+        let min_cz = ((pos[2] - radius_m) * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+        let max_cz = ((pos[2] + radius_m) * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
+        let radius_sq = radius_m * radius_m;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
                 if let Some(indices) = self.cells.get(&(cx, cz)) {
                     for &idx in indices {
-                        if seen.insert(idx)
-                            && let Some(c) = self.colliders.get(idx)
-                        {
+                        if let Some(c) = self.colliders.get(idx) {
                             let dx = if pos[0] < c.min[0] {
                                 c.min[0] - pos[0]
                             } else if pos[0] > c.max[0] {
@@ -117,7 +122,7 @@ impl StaticBuildingColliderIndex {
                             } else {
                                 0.0
                             };
-                            if dx * dx + dy * dy + dz * dz <= radius_m * radius_m {
+                            if dx * dx + dy * dy + dz * dz <= radius_sq {
                                 return true;
                             }
                         }
@@ -143,96 +148,158 @@ impl StaticBuildingColliderIndex {
         } else {
             doors.remove(&(oid, index));
         }
+        self.has_open_doors.store(!doors.is_empty(), Ordering::Release);
     }
 
+    #[inline]
     pub fn segment_intersects_static(&self, origin: Point, target: Point) -> bool {
-        self.raycast(origin, target).is_some()
+        self.cast(origin, target, [0.; 3], false, true).is_some()
     }
 
     /// Closest intersection as (WRP id, fraction along the segment).
+    #[inline]
     pub fn raycast(&self, origin: Point, target: Point) -> Option<(u64, f32)> {
-        self.cast(origin, target, [0.; 3], false)
+        self.cast(origin, target, [0.; 3], false, false)
     }
+
+    #[inline]
     pub fn mesh_occludes(&self, origin: Point, target: Point) -> bool {
-        self.cast(origin, target, [0.; 3], true).is_some()
+        self.cast(origin, target, [0.; 3], true, true).is_some()
     }
 
     /// Sweep a torso, allowing a 35 cm step. A fallback building envelope
     /// cannot safely distinguish a wall from an entrance or a staircase.
+    #[inline]
     pub fn blocks_movement(&self, mut a: Point, mut b: Point, height: f32) -> bool {
         let half_y = (height.clamp(0.5, 2.0) - 0.35) * 0.5;
         a[1] += half_y + 0.35;
         b[1] += half_y + 0.35;
-        self.cast(a, b, [0.22, half_y, 0.22], true).is_some()
+        self.cast(a, b, [0.22, half_y, 0.22], true, true).is_some()
     }
 
-    fn cast(&self, a: Point, b: Point, half: Point, precise_only: bool) -> Option<(u64, f32)> {
+    fn cast(
+        &self,
+        a: Point,
+        b: Point,
+        half: Point,
+        precise_only: bool,
+        any_hit: bool,
+    ) -> Option<(u64, f32)> {
         if self.is_empty()
             || (precise_only && self.meshes.is_empty())
-            || !half.iter().all(|v| v.is_finite())
+            || !(half[0].is_finite() && half[1].is_finite() && half[2].is_finite())
             || a == b
-            || !a
-                .into_iter()
-                .chain(b)
-                .all(|v| v.is_finite() && v.abs() <= 1_000_000.)
+            || !(a[0].is_finite()
+                && a[1].is_finite()
+                && a[2].is_finite()
+                && b[0].is_finite()
+                && b[1].is_finite()
+                && b[2].is_finite()
+                && a[0].abs() <= 1_000_000.
+                && a[1].abs() <= 1_000_000.
+                && a[2].abs() <= 1_000_000.
+                && b[0].abs() <= 1_000_000.
+                && b[1].abs() <= 1_000_000.
+                && b[2].abs() <= 1_000_000.)
         {
             return None;
         }
-        let open = self.open.read().unwrap();
-        let mut best = None;
-        let mut visit = |idx: usize| {
-            let c = &self.colliders[idx];
-            let lo = sub(c.min, half);
-            let hi = std::array::from_fn(|i| c.max[i] + half[i]);
-            let Some(entry) = segment_entry(a, b, lo, hi) else {
-                return;
-            };
-            if best.is_some_and(|(_, t)| t < entry) {
-                return;
-            }
-            let fraction = if let Some(placed) = self.meshes.get(&idx) {
-                let start = sub(a, placed.offset);
-                let end = sub(b, placed.offset);
-                placed
-                    .parts
-                    .iter()
-                    .filter(|part| {
-                        part.door
-                            .is_none_or(|d| !open.contains(&(c.building_oid, d)))
-                    })
-                    .filter_map(|part| part.cast(start, end, placed.basis, half))
-                    .min_by(f32::total_cmp)
-            } else if precise_only || (point_inside_aabb(a, lo, hi) && point_inside_aabb(b, lo, hi))
-            {
-                None
-            } else {
-                Some(entry)
-            };
-            if let Some(t) = fraction
-                && best.is_none_or(|(id, old)| t < old || (t == old && c.building_oid < id))
-            {
-                best = Some((c.building_oid, t));
-            }
-        };
-        let cell = |v: f32| (v / STATIC_COLLIDER_CELL_M).floor() as i32;
+        let open_guard = (!self.meshes.is_empty() && self.has_open_doors.load(Ordering::Acquire))
+            .then(|| self.open.read().unwrap());
+        let dir = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let parallel = [
+            dir[0].abs() < 1e-8,
+            dir[1].abs() < 1e-8,
+            dir[2].abs() < 1e-8,
+        ];
+        let inv_dir = [
+            if parallel[0] { 0.0 } else { 1.0 / dir[0] },
+            if parallel[1] { 0.0 } else { 1.0 / dir[1] },
+            if parallel[2] { 0.0 } else { 1.0 / dir[2] },
+        ];
+        let mut best: Option<(u64, f32)> = None;
+        let dx = dir[0];
+        let dz = dir[2];
+        let cell = |v: f32| (v * INV_STATIC_COLLIDER_CELL_M).floor() as i32;
         // Clip to each crossed X slab, visiting only the covered Z interval.
         // Include both sides of cell boundaries for wide sweeps.
-        let dx = b[0] - a[0];
-        for x in cell(a[0].min(b[0]) - half[0])..=cell(a[0].max(b[0]) + half[0]) {
-            let (z0, z1) = if dx.abs() < 1e-6 {
+        let min_x_cell = cell(a[0].min(b[0]) - half[0]);
+        let max_x_cell = cell(a[0].max(b[0]) + half[0]);
+        let pad = half[2] + 0.001;
+        for x in min_x_cell..=max_x_cell {
+            let (z0, z1) = if parallel[0] || dx.abs() < 1e-6 {
                 (a[2], b[2])
             } else {
-                let z_at = |px: f32| a[2] + (b[2] - a[2]) * ((px - a[0]) / dx).clamp(0., 1.);
+                let z_at = |px: f32| a[2] + dz * ((px - a[0]) * inv_dir[0]).clamp(0., 1.);
                 (
                     z_at(x as f32 * STATIC_COLLIDER_CELL_M - half[0]),
                     z_at((x + 1) as f32 * STATIC_COLLIDER_CELL_M + half[0]),
                 )
             };
-            let pad = half[2] + 0.001;
-            for z in cell(z0.min(z1) - pad)..=cell(z0.max(z1) + pad) {
-                if let Some(indices) = self.cells.get(&(x, z)) {
-                    for &idx in indices {
-                        visit(idx)
+            let min_z_cell = cell(z0.min(z1) - pad);
+            let max_z_cell = cell(z0.max(z1) + pad);
+            for z in min_z_cell..=max_z_cell {
+                let Some(indices) = self.cells.get(&(x, z)) else {
+                    continue;
+                };
+                for &idx in indices {
+                    let c = &self.colliders[idx];
+                    let lo = [c.min[0] - half[0], c.min[1] - half[1], c.min[2] - half[2]];
+                    let hi = [c.max[0] + half[0], c.max[1] + half[1], c.max[2] + half[2]];
+                    let Some(entry) = segment_entry_precomputed(a, parallel, inv_dir, lo, hi) else {
+                        continue;
+                    };
+                    if best.is_some_and(|(_, t)| t < entry) {
+                        continue;
+                    }
+                    let fraction = if let Some(placed) = self.meshes.get(&idx) {
+                        let start = sub(a, placed.offset);
+                        let end = sub(b, placed.offset);
+                        if any_hit {
+                            let mut hit_t = None;
+                            for part in placed.parts.iter() {
+                                if part.door.is_some_and(|d| {
+                                    open_guard
+                                        .as_ref()
+                                        .is_some_and(|open| open.contains(&(c.building_oid, d)))
+                                }) {
+                                    continue;
+                                }
+                                if let Some(t) = part.cast(start, end, placed.basis, half) {
+                                    hit_t = Some(t);
+                                    break;
+                                }
+                            }
+                            hit_t
+                        } else {
+                            placed
+                                .parts
+                                .iter()
+                                .filter(|part| {
+                                    part.door.is_none_or(|d| {
+                                        open_guard
+                                            .as_ref()
+                                            .is_none_or(|open| !open.contains(&(c.building_oid, d)))
+                                    })
+                                })
+                                .filter_map(|part| part.cast(start, end, placed.basis, half))
+                                .min_by(f32::total_cmp)
+                        }
+                    } else if precise_only
+                        || (point_inside_aabb(a, lo, hi) && point_inside_aabb(b, lo, hi))
+                    {
+                        None
+                    } else {
+                        Some(entry)
+                    };
+                    if let Some(t) = fraction {
+                        if any_hit {
+                            return Some((c.building_oid, t));
+                        }
+                        if best.is_none_or(|(id, old)| t < old || (t == old && c.building_oid < id))
+                        {
+                            best = Some((c.building_oid, t));
+                        }
                     }
                 }
             }
@@ -252,21 +319,22 @@ fn point_inside_aabb(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
 }
 
 #[inline]
-fn segment_entry(origin: [f32; 3], target: [f32; 3], min: [f32; 3], max: [f32; 3]) -> Option<f32> {
-    let dir = [
-        target[0] - origin[0],
-        target[1] - origin[1],
-        target[2] - origin[2],
-    ];
+fn segment_entry_precomputed(
+    origin: [f32; 3],
+    parallel: [bool; 3],
+    inv_dir: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+) -> Option<f32> {
     let mut t_min = 0.0f32;
     let mut t_max = 1.0f32;
     for axis in 0..3 {
-        if dir[axis].abs() < 1e-8 {
+        if parallel[axis] {
             if origin[axis] < min[axis] || origin[axis] > max[axis] {
                 return None;
             }
         } else {
-            let inv = 1.0 / dir[axis];
+            let inv = inv_dir[axis];
             let mut t1 = (min[axis] - origin[axis]) * inv;
             let mut t2 = (max[axis] - origin[axis]) * inv;
             if t1 > t2 {
@@ -355,10 +423,10 @@ pub struct StaticBuildingInstance {
 /// Authoritative index mapping pre-baked map `object_id` and `componentIndex` to `doorIndex`.
 #[derive(Debug, Clone, Default)]
 pub struct StaticBuildingDoorIndex {
-    extra_animations: HashMap<usize, Vec<(usize, usize)>>,
-    anchors: HashMap<(u64, usize), Vec<Point>>,
+    extra_animations: FxHashMap<usize, Vec<(usize, usize)>>,
+    anchors: FxHashMap<(u64, usize), Vec<Point>>,
     models: Vec<StaticBuildingModel>,
-    by_object_id: HashMap<u64, StaticBuildingInstance>,
+    by_object_id: FxHashMap<u64, StaticBuildingInstance>,
 }
 
 impl StaticBuildingDoorIndex {
@@ -370,7 +438,7 @@ impl StaticBuildingDoorIndex {
         models: Vec<StaticBuildingModel>,
         instances: Vec<StaticBuildingInstance>,
     ) -> Self {
-        let mut by_object_id = HashMap::with_capacity(instances.len());
+        let mut by_object_id = fx_hash_map_with_capacity(instances.len());
         for inst in instances {
             if inst.model_idx < models.len() {
                 by_object_id.insert(inst.object_id, inst);
@@ -399,6 +467,7 @@ impl StaticBuildingDoorIndex {
         self.by_object_id.values()
     }
 
+    #[inline]
     pub fn get_building(
         &self,
         object_id: u64,
@@ -413,6 +482,7 @@ impl StaticBuildingDoorIndex {
     }
 
     /// Doorway center followed by additional portal samples for broad gates.
+    #[inline]
     pub fn door_points(&self, oid: u64, door: usize) -> &[Point] {
         self.anchors.get(&(oid, door)).map_or(&[], Vec::as_slice)
     }
@@ -427,7 +497,9 @@ impl StaticBuildingDoorIndex {
         let (inst, model) = self.get_building(oid)?;
         let mut matches = (0..model.door_count).filter(|&d| {
             self.door_points(oid, d).iter().any(|p| {
-                (p[0] - hit[0]).hypot(p[2] - hit[2]) <= 1.1 && (p[1] - hit[1]).abs() <= 1.25
+                let dx = p[0] - hit[0];
+                let dz = p[2] - hit[2];
+                dx * dx + dz * dz <= 1.1 * 1.1 && (p[1] - hit[1]).abs() <= 1.25
             })
         });
         let idx = matches.next()?;
@@ -659,7 +731,7 @@ impl StaticBuildingDoorIndex {
 
         let mut cache = HashMap::new();
         let mut doors = Self::default();
-        let mut meshes = HashMap::new();
+        let mut meshes = FxHashMap::default();
         let mut colliders = Vec::with_capacity(wrp_entries.len());
         use crate::traversal::{Feature, Features};
         let mut features = Features::default();

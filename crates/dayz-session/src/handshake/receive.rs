@@ -46,12 +46,7 @@ impl<K> HandshakeOwner<K> {
         F: FnOnce(&mut K, &mut [u8], &mut u64, u64) -> Result<u32, E>,
     {
         let peer = HandshakePeer::from(source);
-        let row = self
-            .bindings
-            .established
-            .iter()
-            .find(|row| row.peer.same_identity(peer))
-            .copied();
+        let row = self.bindings.find_established(peer);
         let Some(row) = row else {
             let local = process_local_receive_tracked(
                 ReceiveSelection::<()>::Missing,
@@ -438,6 +433,7 @@ mod tests {
             peer: HandshakePeer::from(source(1)),
             selector: EstablishedAssociation(101),
         };
+        owner.bindings.rebuild_established_index();
         count = 8;
         assert_eq!(
             owner.receive_local_with(

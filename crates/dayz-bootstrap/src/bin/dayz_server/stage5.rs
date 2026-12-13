@@ -120,6 +120,7 @@ pub(super) struct ActivePlayerSession {
     pub phase_c_ask_sent: bool,
     pub god_mode: bool,
     pub joined_at_ms: u64,
+    pub inventory_dirty: bool,
 }
 
 /// Converts a heading angle (yaw radians) into a normalized 3x3 world rotation matrix.
@@ -886,10 +887,11 @@ pub(super) fn spawn_vanilla_vehicles_from_events(
             if taken >= 2 || candidates.len() >= 16 {
                 break;
             }
-            if candidates
-                .iter()
-                .any(|(_, p, _)| (p[0] - site.x).hypot(p[2] - site.z) < 25.0)
-            {
+            if candidates.iter().any(|(_, p, _)| {
+                let dx = p[0] - site.x;
+                let dz = p[2] - site.z;
+                dx * dx + dz * dz < 625.0
+            }) {
                 continue;
             }
             let cls = ev.children[taken % ev.children.len()].type_name.clone();
@@ -1533,45 +1535,52 @@ pub(super) fn equip_vehicle_from_spawnable_types(
     spawnable_types: &SpawnableTypesConfig,
     now_ms: u64,
 ) -> Option<VehicleRuntimeState> {
-    let obj = world.registry().get(veh_net_id)?.clone();
-    if obj.kind != EntityKind::Vehicle {
+    if spawnable_types.is_empty() {
         return None;
     }
-    if spawnable_types.is_empty()
-        || spawnable_types.get(&obj.shape).is_none()
-        || !world.registry().children_of(veh_net_id).is_empty()
-    {
-        return None;
-    }
+    let (oid, shape, pos, yaw) = {
+        let reg = world.registry();
+        let obj = reg.get(veh_net_id)?;
+        if obj.kind != EntityKind::Vehicle
+            || spawnable_types.get(&obj.shape).is_none()
+            || !reg.children_of(veh_net_id).is_empty()
+        {
+            return None;
+        }
+        (
+            obj.object_id,
+            obj.shape.clone(),
+            obj.position,
+            obj.orientation[6].atan2(obj.orientation[8]),
+        )
+    };
     attach_spawnable_children_for_object(
         world,
         veh_net_id,
-        &obj.shape,
-        obj.position,
+        &shape,
+        pos,
         spawnable_types,
-        obj.object_id,
+        oid,
         now_ms,
     );
-    let yaw = obj.orientation[6].atan2(obj.orientation[8]);
-    let mut v = VehicleRuntimeState::new_with_defaults(obj.object_id, obj.shape.clone(), obj.position, yaw);
+    let mut v = VehicleRuntimeState::new_with_defaults(oid, shape, pos, yaw);
     v.parts = dayz_enforce::vehicles::VehiclePartsState::empty(&v.spec);
 
-    let children: Vec<(u64, String)> = world
-        .registry()
-        .children_of(veh_net_id)
-        .iter()
-        .filter(|&&cid| matches!(world.item_location(cid), Some(CreateLocation::Attachment { .. })))
-        .filter_map(|&cid| world.registry().get(cid).map(|c| (c.object_id, c.shape.clone())))
-        .collect();
-    for (coid, ccls) in children {
-        v.parts.attach_part(&v.spec, coid, &ccls, 1.0);
+    let reg = world.registry();
+    for &cid in reg.children_of(veh_net_id) {
+        if !matches!(world.item_location(cid), Some(CreateLocation::Attachment { .. })) {
+            continue;
+        }
+        if let Some(c) = reg.get(cid) {
+            v.parts.attach_part(&v.spec, c.object_id, &c.shape, 1.0);
+        }
     }
     if let Some(store) = world_store {
         let _ = store.upsert(PersistedWorldObject {
-            object_id: obj.object_id,
+            object_id: oid,
             kind: WorldObjectKind::Vehicle,
             classname: v.classname.clone(),
-            position: obj.position,
+            position: pos,
             yaw,
             health01: v.chassis_health01,
             state_flags: 0,
@@ -1989,6 +1998,37 @@ pub(super) fn build_hud_and_stamina_sync_packets_with_medical(
     out: &mut Vec<Vec<u8>>,
 ) {
     out.clear();
+    append_hud_and_stamina_sync_packets_with_medical(
+        object_id,
+        vitals,
+        stomach,
+        medical,
+        stamina_handler,
+        activity,
+        last_stamina,
+        last_stamina_cap,
+        last_cooldown,
+        last_stamina_misc,
+        last_hud_masks,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_hud_and_stamina_sync_packets_with_medical(
+    object_id: u64,
+    vitals: &PlayerVitals,
+    stomach: Option<&StomachDigestion>,
+    medical: &MedicalStatusState,
+    stamina_handler: &StaminaHandler,
+    activity: ActivityLevel,
+    last_stamina: &mut f32,
+    last_stamina_cap: &mut f32,
+    last_cooldown: &mut bool,
+    last_stamina_misc: &mut Option<(f32, f32)>,
+    last_hud_masks: &mut [i32; 2],
+    out: &mut Vec<Vec<u8>>,
+) {
     let (stamina, stamina_cap, cooldown) = stamina_handler.stamina_sync_params();
     if *last_stamina < 0.0
         || (stamina - *last_stamina).abs() >= 0.5

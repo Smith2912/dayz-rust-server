@@ -313,19 +313,38 @@ impl<'a> WireReader<'a> {
     }
 }
 
+/// Encode `value` as ULEB128 directly into a caller-provided stack buffer (`dst.len() >= 10`)
+/// and return the number of bytes written.
 #[inline]
-pub fn write_uleb128_u64(buf: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn write_uleb128_u64_slice(dst: &mut [u8], mut value: u64) -> usize {
+    if value < 0x80 {
+        dst[0] = value as u8;
+        return 1;
+    }
+    let mut i = 0usize;
     loop {
         let mut byte = (value & 0x7F) as u8;
         value >>= 7;
         if value != 0 {
             byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
+            dst[i] = byte;
+            i += 1;
+        } else {
+            dst[i] = byte;
+            return i + 1;
         }
     }
+}
+
+#[inline]
+pub fn write_uleb128_u64(buf: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        buf.push(value as u8);
+        return;
+    }
+    let mut tmp = [0u8; MAX_VARINT_BYTES];
+    let n = write_uleb128_u64_slice(&mut tmp, value);
+    buf.extend_from_slice(&tmp[..n]);
 }
 
 #[inline]
@@ -516,7 +535,32 @@ fn quantize_params_zigzag(fmt: u8) -> Option<(f32, f32)> {
     }
 }
 
+#[inline(always)]
+fn is_finite_f32(v: f32) -> bool {
+    (v.to_bits() & 0x7F80_0000) != 0x7F80_0000
+}
+
+#[inline(always)]
+fn all_finite_f32<const N: usize>(vals: &[f32; N]) -> bool {
+    let mut ok = true;
+    for &v in vals {
+        ok &= is_finite_f32(v);
+    }
+    ok
+}
+
+/// Fast `WriteFloat` (`fmt=4`, `[0.0, 1.0] -> u8`) stack quantizer used by `UpdatePositionVehicle(37)`
+/// (`deltaT`) and helicopter rotor fields.
+#[inline]
+pub(crate) fn pack_float_fmt4(v: f32) -> Result<u8, WireError> {
+    if !is_finite_f32(v) {
+        return Err(WireError::NonFiniteFloat);
+    }
+    Ok((v * 254.0).round().clamp(0.0, 254.0) as u8)
+}
+
 /// Encode a single `f32` via `WriteFloat` (`0x140868390`, `fmt=0..=10`).
+#[inline]
 pub fn write_float(buf: &mut Vec<u8>, v: f32, fmt: u8) -> Result<(), WireError> {
     match fmt {
         0 | 2 => {
@@ -525,7 +569,7 @@ pub fn write_float(buf: &mut Vec<u8>, v: f32, fmt: u8) -> Result<(), WireError> 
         }
         1 | 3 => Err(WireError::UnsupportedFormat(fmt)),
         4..=7 => {
-            if !v.is_finite() {
+            if !is_finite_f32(v) {
                 return Err(WireError::NonFiniteFloat);
             }
             let (offset, scale) = quantize_params_u8(fmt).expect("4..=7");
@@ -534,7 +578,7 @@ pub fn write_float(buf: &mut Vec<u8>, v: f32, fmt: u8) -> Result<(), WireError> 
             Ok(())
         }
         8 | 9 => {
-            if !v.is_finite() {
+            if !is_finite_f32(v) {
                 return Err(WireError::NonFiniteFloat);
             }
             let (offset, scale) = quantize_params_zigzag(fmt).expect("8|9");
@@ -545,7 +589,7 @@ pub fn write_float(buf: &mut Vec<u8>, v: f32, fmt: u8) -> Result<(), WireError> 
             Ok(())
         }
         10 => {
-            if !v.is_finite() {
+            if !is_finite_f32(v) {
                 return Err(WireError::NonFiniteFloat);
             }
             let q = (v * 256.0)
@@ -593,16 +637,19 @@ fn sign_extend(raw: u32, bits: u32) -> i32 {
 }
 
 /// Encode `Vec3` (`[f32; 3]`) via `WriteVec3` (`0x1408681B0`, `fmt=0, 2, 4, 11`).
+#[inline]
 pub fn write_vec3(buf: &mut Vec<u8>, v: [f32; 3], fmt: u8) -> Result<(), WireError> {
     match fmt {
         0 | 2 => {
-            for c in v {
-                buf.extend_from_slice(&c.to_le_bytes());
-            }
+            let mut out = [0u8; 12];
+            out[0..4].copy_from_slice(&v[0].to_le_bytes());
+            out[4..8].copy_from_slice(&v[1].to_le_bytes());
+            out[8..12].copy_from_slice(&v[2].to_le_bytes());
+            buf.extend_from_slice(&out);
             Ok(())
         }
         4 => {
-            if !v.iter().all(|c| c.is_finite()) {
+            if !all_finite_f32(&v) {
                 return Err(WireError::NonFiniteFloat);
             }
             let x_q = (v[0] * -1023.0).round().clamp(-1023.0, 1023.0) as i32;
@@ -618,7 +665,7 @@ pub fn write_vec3(buf: &mut Vec<u8>, v: [f32; 3], fmt: u8) -> Result<(), WireErr
                 buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
                 return Ok(());
             }
-            if !v.iter().all(|c| c.is_finite()) {
+            if !all_finite_f32(&v) {
                 return Err(WireError::NonFiniteFloat);
             }
             let dx = (v[0] - WORLD_POS_CENTER[0]) * WORLD_POS_SCALE[0];
@@ -674,32 +721,44 @@ pub fn read_vec3(rd: &mut WireReader<'_>, fmt: u8) -> Result<[f32; 3], WireError
     }
 }
 
+/// Pack `Matrix3` (`fmt=12`, 10 bytes) directly into a stack `[u8; 10]` matching `0x140867FF0`.
+#[inline]
+pub(crate) fn pack_matrix3_fmt12(m: &[f32; 9]) -> Result<[u8; 10], WireError> {
+    if !all_finite_f32(m) {
+        return Err(WireError::NonFiniteFloat);
+    }
+    let up_len_sq = m[6] * m[6] + m[7] * m[7] + m[8] * m[8];
+    if up_len_sq < 0.25 {
+        return Ok([0u8; 10]);
+    }
+    let q3 = (m[3] * 16384.0).round().clamp(-16384.0, 16384.0) as i16;
+    let q4 = (m[4] * 16384.0).round().clamp(-16384.0, 16384.0) as i16;
+    let q6 = (m[6] * 16384.0).round().clamp(-16384.0, 16384.0) as i16;
+    let q7 = (m[7] * 16384.0).round().clamp(-16384.0, 16384.0) as i16;
+    let s5: i8 = if m[5] >= 0.0 { 1 } else { -1 };
+    let s8: i8 = if m[8] >= 0.0 { 1 } else { -1 };
+    let [b0, b1] = q3.to_le_bytes();
+    let [b2, b3] = q4.to_le_bytes();
+    let [b4, b5] = q6.to_le_bytes();
+    let [b6, b7] = q7.to_le_bytes();
+    Ok([b0, b1, b2, b3, b4, b5, b6, b7, s5 as u8, s8 as u8])
+}
+
 /// Encode `Matrix3` (`[f32; 9]`) via `WriteMatrix` (`0x140867FF0`, `fmt=0, 2, 12`).
+#[inline]
 pub fn write_matrix3(buf: &mut Vec<u8>, m: [f32; 9], fmt: u8) -> Result<(), WireError> {
     match fmt {
         0 | 2 => {
-            for c in m {
-                buf.extend_from_slice(&c.to_le_bytes());
+            let mut out = [0u8; 36];
+            for (i, c) in m.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
             }
+            buf.extend_from_slice(&out);
             Ok(())
         }
         12 => {
-            if !m.iter().all(|c| c.is_finite()) {
-                return Err(WireError::NonFiniteFloat);
-            }
-            let up_len_sq = m[6] * m[6] + m[7] * m[7] + m[8] * m[8];
-            if up_len_sq < 0.25 {
-                buf.extend_from_slice(&[0u8; 10]);
-                return Ok(());
-            }
-            for v in [m[3], m[4], m[6], m[7]] {
-                let q = (v * 16384.0).round().clamp(-16384.0, 16384.0) as i16;
-                buf.extend_from_slice(&q.to_le_bytes());
-            }
-            let s5: i8 = if m[5] >= 0.0 { 1 } else { -1 };
-            let s8: i8 = if m[8] >= 0.0 { 1 } else { -1 };
-            buf.push(s5 as u8);
-            buf.push(s8 as u8);
+            let packed = pack_matrix3_fmt12(&m)?;
+            buf.extend_from_slice(&packed);
             Ok(())
         }
         _ => Err(WireError::UnsupportedFormat(fmt)),
@@ -750,7 +809,7 @@ pub fn write_quat(buf: &mut Vec<u8>, q: [f32; 4], fmt: u8) -> Result<(), WireErr
             Ok(())
         }
         13 => {
-            if !q.iter().all(|c| c.is_finite()) {
+            if !all_finite_f32(&q) {
                 return Err(WireError::NonFiniteFloat);
             }
             let len_sq: f32 = q.iter().map(|c| c * c).sum();
@@ -972,45 +1031,82 @@ impl<'a> MsbBitReader<'a> {
 
 struct MsbBitWriter {
     bytes: Vec<u8>,
-    bit_pos: usize,
+    acc: u64,
+    acc_bits: u32,
 }
 
 impl MsbBitWriter {
+    #[inline]
     fn with_capacity_bytes(cap: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(cap),
-            bit_pos: 0,
+            acc: 0,
+            acc_bits: 0,
         }
     }
 
+    #[inline]
+    fn with_chunk_header_capacity(payload_cap: usize) -> Self {
+        let mut bytes = Vec::with_capacity(payload_cap + 2);
+        bytes.extend_from_slice(&[0u8, 0u8]);
+        Self {
+            bytes,
+            acc: 0,
+            acc_bits: 0,
+        }
+    }
+
+    #[inline]
     fn write_bits_msb(&mut self, value: u32, count: usize) {
-        for i in (0..count).rev() {
-            let byte_idx = self.bit_pos / 8;
-            if byte_idx >= self.bytes.len() {
-                self.bytes.push(0);
-            }
-            if ((value >> i) & 1) != 0 {
-                let bit_in_byte = 7 - (self.bit_pos % 8);
-                self.bytes[byte_idx] |= 1u8 << bit_in_byte;
-            }
-            self.bit_pos += 1;
+        let count = count as u32;
+        if count == 0 {
+            return;
+        }
+        debug_assert!(count <= 32 && self.acc_bits < 8);
+        let mask = if count >= 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << count) - 1
+        };
+        self.acc = (self.acc << count) | (u64::from(value) & mask);
+        self.acc_bits += count;
+        if self.acc_bits >= 32 {
+            self.acc_bits -= 32;
+            let word = (self.acc >> self.acc_bits) as u32;
+            self.bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        while self.acc_bits >= 8 {
+            self.acc_bits -= 8;
+            self.bytes.push((self.acc >> self.acc_bits) as u8);
         }
     }
 
+    #[inline]
     fn write_f32_le_bytes_msb(&mut self, value: f32) {
         let safe = if value.is_finite() { value } else { 0.0 };
-        for b in safe.to_le_bytes() {
-            self.write_bits_msb(u32::from(b), 8);
-        }
+        self.write_bits_msb(u32::from_be_bytes(safe.to_le_bytes()), 32);
     }
 
+    #[inline]
     fn write_i32_le_bytes_msb(&mut self, value: i32) {
-        for b in value.to_le_bytes() {
-            self.write_bits_msb(u32::from(b), 8);
-        }
+        self.write_bits_msb(u32::from_be_bytes(value.to_le_bytes()), 32);
     }
 
-    fn finish(self) -> Vec<u8> {
+    #[inline]
+    fn finish(mut self) -> Vec<u8> {
+        if self.acc_bits > 0 {
+            self.bytes.push((self.acc << (8 - self.acc_bits)) as u8);
+        }
+        self.bytes
+    }
+
+    #[inline]
+    fn finish_chunked(mut self) -> Vec<u8> {
+        if self.acc_bits > 0 {
+            self.bytes.push((self.acc << (8 - self.acc_bits)) as u8);
+        }
+        let payload_len = (self.bytes.len().saturating_sub(2)) as u16;
+        self.bytes[0..2].copy_from_slice(&payload_len.to_le_bytes());
         self.bytes
     }
 }
@@ -1022,8 +1118,9 @@ pub fn quat_from_yaw(yaw_radians: f32) -> [f32; 4] {
 }
 
 /// Extract a `[x, y, z, w]` unit quaternion from a 3x3 basis-row orientation matrix.
+#[inline]
 pub fn quat_from_matrix3(m: &[f32; 9]) -> [f32; 4] {
-    if !m.iter().all(|v| v.is_finite()) {
+    if !all_finite_f32(m) {
         return [0.0, 0.0, 0.0, 1.0];
     }
     let trace = m[0] + m[4] + m[8];
@@ -1032,10 +1129,11 @@ pub fn quat_from_matrix3(m: &[f32; 9]) -> [f32; 4] {
         if s < 1e-6 {
             [0.0, 0.0, 0.0, 1.0]
         } else {
+            let inv_s = 1.0 / s;
             [
-                (m[5] - m[7]) / s,
-                (m[6] - m[2]) / s,
-                (m[1] - m[3]) / s,
+                (m[5] - m[7]) * inv_s,
+                (m[6] - m[2]) * inv_s,
+                (m[1] - m[3]) * inv_s,
                 0.25 * s,
             ]
         }
@@ -1044,11 +1142,12 @@ pub fn quat_from_matrix3(m: &[f32; 9]) -> [f32; 4] {
         if s < 1e-6 {
             [0.0, 0.0, 0.0, 1.0]
         } else {
+            let inv_s = 1.0 / s;
             [
                 0.25 * s,
-                (m[1] + m[3]) / s,
-                (m[6] + m[2]) / s,
-                (m[5] - m[7]) / s,
+                (m[1] + m[3]) * inv_s,
+                (m[6] + m[2]) * inv_s,
+                (m[5] - m[7]) * inv_s,
             ]
         }
     } else if m[4] > m[8] {
@@ -1056,11 +1155,12 @@ pub fn quat_from_matrix3(m: &[f32; 9]) -> [f32; 4] {
         if s < 1e-6 {
             [0.0, 0.0, 0.0, 1.0]
         } else {
+            let inv_s = 1.0 / s;
             [
-                (m[1] + m[3]) / s,
+                (m[1] + m[3]) * inv_s,
                 0.25 * s,
-                (m[5] + m[7]) / s,
-                (m[6] - m[2]) / s,
+                (m[5] + m[7]) * inv_s,
+                (m[6] - m[2]) * inv_s,
             ]
         }
     } else {
@@ -1068,16 +1168,17 @@ pub fn quat_from_matrix3(m: &[f32; 9]) -> [f32; 4] {
         if s < 1e-6 {
             [0.0, 0.0, 0.0, 1.0]
         } else {
+            let inv_s = 1.0 / s;
             [
-                (m[6] + m[2]) / s,
-                (m[5] + m[7]) / s,
+                (m[6] + m[2]) * inv_s,
+                (m[5] + m[7]) * inv_s,
                 0.25 * s,
-                (m[1] - m[3]) / s,
+                (m[1] - m[3]) * inv_s,
             ]
         }
     };
-    let len_sq: f32 = q.iter().map(|c| c * c).sum();
-    if len_sq > 1e-12 && len_sq.is_finite() {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if len_sq > 1e-12 && is_finite_f32(len_sq) {
         let inv = 1.0 / len_sq.sqrt();
         [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
     } else {
@@ -1094,14 +1195,14 @@ pub fn encode_ground_create_location_array(position: [f32; 3], quat: [f32; 4]) -
 
     // Next 96 bits: pos.x, pos.y, pos.z little-endian bytes emitted MSB-first.
     let [px, py, pz] = position.map(|coord| {
-        let safe = if coord.is_finite() { coord } else { 0.0 };
+        let safe = if is_finite_f32(coord) { coord } else { 0.0 };
         u32::from_be_bytes(safe.to_le_bytes())
     });
     packed |= (u128::from(px) << 95) | (u128::from(py) << 63) | (u128::from(pz) << 31);
 
     // Next 29 bits (0x1407ADF50): normalized smallest-three quaternion.
-    let len_sq: f32 = quat.iter().map(|c| c * c).sum();
-    let qn = if quat.iter().all(|c| c.is_finite()) && len_sq > 1e-12 && len_sq.is_finite() {
+    let len_sq = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+    let qn = if all_finite_f32(&quat) && len_sq > 1e-12 && is_finite_f32(len_sq) {
         let inv = 1.0 / len_sq.sqrt();
         [quat[0] * inv, quat[1] * inv, quat[2] * inv, quat[3] * inv]
     } else {
@@ -1352,20 +1453,95 @@ fn read_anim_transform_tail(
     Ok((position, quat))
 }
 
+#[inline]
+fn quantize_atan2_yaw_u8(y_rad: f32) -> u8 {
+    // `y_rad` is in `[-PI, PI]` from `atan2(sin_y, cos_y)`.
+    // Matches `yaw = y.rem_euclid(TAU); yaw_deg = (-yaw).to_degrees().rem_euclid(360); if > 180 -= 360`
+    // with zero `fmodf` calls: `-y_rad.to_degrees()` is already in `[-180, 180]`, and `-180` wraps to `+180`.
+    let mut yaw_deg = -y_rad.to_degrees();
+    if yaw_deg <= -180.0 {
+        yaw_deg = 180.0;
+    }
+    ((yaw_deg + 180.0) * (255.0 / 360.0))
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn pack_dayz_player_update_state_finite(position: [f32; 3], yaw_u8: u8) -> [u8; 18] {
+    let mut out = [0u8; PLAYER_UPDATE_STATE_BYTES];
+    // Bits 0..16: cmd_count(8b=0) + dirty_var_count(6b=0) + has_parent_bone(1b=0) + has_full_pos(1b=1)
+    out[1] = 0x01;
+    // Bits 16..112: byte-aligned LE f32 position
+    out[2..6].copy_from_slice(&position[0].to_le_bytes());
+    out[6..10].copy_from_slice(&position[1].to_le_bytes());
+    out[10..14].copy_from_slice(&position[2].to_le_bytes());
+    // Bits 112..138: has_rot(1) + is_yaw_only(1) + yaw_u8(8) + tail(2=0) + human_i8(8=0xFF) + human_flags(6=0)
+    out[14] = 0xC0 | (yaw_u8 >> 2);
+    out[15] = ((yaw_u8 & 0x03) << 6) | 0x0F;
+    out[16] = 0xF0;
+    out
+}
+
 /// Encode `Human::updateState` (`Man(3)`, bit 0 of `UpdateDayZPlayer(53)`) matching
 /// `DayZ_x64.exe!0x140AE3F00 -> 0x140B19B20 -> 0x14047E0F0(r8b=0, r9b=0, cmds=1, dirty_vars=1)`:
 /// `8b cmd_count(0) + 6b dirty_var_count(0) + AnimObject::ReadTransformFromNetBitStream(0x140B0D290)`
 /// `+ Human i8(0xFF) + 6b zero flags` (`138` bits = `18` bytes).
+#[inline]
 pub fn encode_dayz_player_update_state_array(position: [f32; 3], quat: [f32; 4]) -> [u8; 18] {
+    if position[0].is_finite() && position[1].is_finite() && position[2].is_finite() {
+        let qn = normalize_quat_or_identity(quat);
+        let siny_cosp = 2.0 * (qn[3] * qn[1] + qn[0] * qn[2]);
+        let cosy_cosp = 1.0 - 2.0 * (qn[1] * qn[1] + qn[2] * qn[2]);
+        let yaw_u8 = quantize_atan2_yaw_u8(siny_cosp.atan2(cosy_cosp));
+        return pack_dayz_player_update_state_finite(position, yaw_u8);
+    }
+    encode_dayz_player_update_state_array_cold(position, quat)
+}
+
+/// Fast-path `Human::updateState` encoder directly from a 3x3 basis-row orientation matrix.
+/// For pure Y-axis yaw matrices `[cos, 0, -sin, 0, 1, 0, sin, 0, cos]`, skips `quat_from_matrix3`
+/// and quaternion normalization (`3 sqrt` + divisions), falling back to `quat_from_matrix3` for
+/// general 3D pitched/rolled orientations.
+#[inline]
+pub(crate) fn encode_dayz_player_update_state_from_matrix3(
+    position: [f32; 3],
+    m: &[f32; 9],
+) -> [u8; 18] {
+    if position[0].is_finite() && position[1].is_finite() && position[2].is_finite() {
+        // Pure yaw basis produced by `spawn_player` / `update_player_state`:
+        // `[cos_y, 0.0, -sin_y, 0.0, 1.0, 0.0, sin_y, 0.0, cos_y]`.
+        if m[1] == 0.0
+            && m[3] == 0.0
+            && m[4] == 1.0
+            && m[5] == 0.0
+            && m[7] == 0.0
+            && m[0] == m[8]
+            && m[6] == -m[2]
+            && m[0].is_finite()
+            && m[6].is_finite()
+            && (m[0] != 0.0 || m[6] != 0.0)
+        {
+            let yaw_u8 = quantize_atan2_yaw_u8(m[6].atan2(m[0]));
+            return pack_dayz_player_update_state_finite(position, yaw_u8);
+        }
+        return encode_dayz_player_update_state_array(position, quat_from_matrix3(m));
+    }
+    encode_dayz_player_update_state_array_cold(position, quat_from_matrix3(m))
+}
+
+#[cold]
+fn encode_dayz_player_update_state_array_cold(position: [f32; 3], quat: [f32; 4]) -> [u8; 18] {
     let mut w = MsbBitWriter::with_capacity_bytes(PLAYER_UPDATE_STATE_BYTES);
-    w.write_bits_msb(0, 8); // cmd_count = 0
-    w.write_bits_msb(0, 6); // dirty_var_count = 0 (player_main.agr: 44 vars -> idx_bits = 6)
+    w.write_bits_msb(0, 8);
+    w.write_bits_msb(0, 6);
     write_anim_transform_tail(&mut w, Some(position), Some(yaw_from_quat(quat)));
-    w.write_bits_msb(0xFF, 8); // signed i8 = -1 (skip [human+0x578])
-    w.write_bits_msb(0, 6); // 6 trailing Human flag bits
+    w.write_bits_msb(0xFF, 8);
+    w.write_bits_msb(0, 6);
     let bytes = w.finish();
     let mut out = [0u8; PLAYER_UPDATE_STATE_BYTES];
-    out.copy_from_slice(&bytes[..PLAYER_UPDATE_STATE_BYTES]);
+    let n = bytes.len().min(PLAYER_UPDATE_STATE_BYTES);
+    out[..n].copy_from_slice(&bytes[..n]);
     out
 }
 
@@ -1551,29 +1727,28 @@ const BEAR_HERBIVORE_INITIAL_STATE_PREFIX: [u8; 46] = {
     p
 };
 
-/// Encode `DayZCreature::initialState` (`CreateDayZCreature(55)` unconditional field 18) matching
-/// `DayZ_x64.exe!0x140B708F0` -> `AnimSrcGraph::ReadInitialState` (`0x140B17610`).
-pub fn encode_creature_initial_state(
+/// Stack-allocated `DayZCreature::initialState` encoder returning `(bytes, len)` (`68` for Infected, `74` for animals).
+#[inline]
+pub fn encode_creature_initial_state_stack(
     agr_kind: CreatureAgrKind,
     position: [f32; 3],
     quat: [f32; 4],
-) -> Vec<u8> {
+) -> ([u8; ANIMAL_INITIAL_STATE_BYTES], usize) {
     let payload = pack_pos_quat_payload(position, quat);
+    let mut out = [0u8; ANIMAL_INITIAL_STATE_BYTES];
     match agr_kind {
         CreatureAgrKind::Infected => {
-            let mut out = [0u8; INFECTED_INITIAL_STATE_BYTES];
             // 317 zero prefix bits (byte 39 bit 5) -> shift 28-byte pos+quat payload right by 5 bits.
             for (i, &b) in payload.iter().enumerate() {
                 out[39 + i] |= b >> 5;
                 out[40 + i] |= b << 3;
             }
-            out.to_vec()
+            (out, INFECTED_INITIAL_STATE_BYTES)
         }
         CreatureAgrKind::Wolf
         | CreatureAgrKind::Bear
         | CreatureAgrKind::Herbivore
         | CreatureAgrKind::AmbientLife => {
-            let mut out = [0u8; ANIMAL_INITIAL_STATE_BYTES];
             match agr_kind {
                 CreatureAgrKind::Wolf => out[..46].copy_from_slice(&WOLF_INITIAL_STATE_PREFIX),
                 CreatureAgrKind::Bear | CreatureAgrKind::Herbivore => {
@@ -1586,9 +1761,20 @@ pub fn encode_creature_initial_state(
                 out[45 + i] |= b >> 4;
                 out[46 + i] |= b << 4;
             }
-            out.to_vec()
+            (out, ANIMAL_INITIAL_STATE_BYTES)
         }
     }
+}
+
+/// Encode `DayZCreature::initialState` (`CreateDayZCreature(55)` unconditional field 18) matching
+/// `DayZ_x64.exe!0x140B708F0` -> `AnimSrcGraph::ReadInitialState` (`0x140B17610`).
+pub fn encode_creature_initial_state(
+    agr_kind: CreatureAgrKind,
+    position: [f32; 3],
+    quat: [f32; 4],
+) -> Vec<u8> {
+    let (buf, len) = encode_creature_initial_state_stack(agr_kind, position, quat);
+    buf[..len].to_vec()
 }
 
 /// Decode `position` and `orientation_quat` from a `DayZCreature::initialState` bitstream.
@@ -1753,12 +1939,9 @@ fn read_creature_header_and_commands(
     Ok((lod_override, commands))
 }
 
+#[inline]
 fn finish_chunked_bitstream(w: MsbBitWriter) -> Vec<u8> {
-    let bitstream = w.finish();
-    let mut out = Vec::with_capacity(2 + bitstream.len());
-    out.extend_from_slice(&(bitstream.len() as u16).to_le_bytes());
-    out.extend_from_slice(&bitstream);
-    out
+    w.finish_chunked()
 }
 
 /// Encode `DayZCreature::updateState` (`UpdateDayZCreatureAIIncremental(58)`, bit 1) with optional
@@ -1780,7 +1963,7 @@ fn write_infected_update_state_header_and_vars(state: &InfectedUpdateState) -> M
         + usize::from(state.look.is_some())
         + usize::from(state.idle_state.is_some())
         + usize::from(state.turn_dir_deg.is_some());
-    let mut w = MsbBitWriter::with_capacity_bytes(
+    let mut w = MsbBitWriter::with_chunk_header_capacity(
         INFECTED_UPDATE_STATE_BITSTREAM_BYTES + cmd_count * 12 + 32,
     );
     write_creature_header_and_commands(&mut w, state.lod_override, &state.commands);
@@ -1890,7 +2073,7 @@ fn write_animal_update_state_header_and_vars(
         + usize::from(state.injury_level.is_some())
         + usize::from(state.behavior_slot_id.is_some())
         + usize::from(state.animal_type.is_some());
-    let mut w = MsbBitWriter::with_capacity_bytes(16 + cmd_count * 12 + var_count * 5);
+    let mut w = MsbBitWriter::with_chunk_header_capacity(16 + cmd_count * 12 + var_count * 5);
     write_creature_header_and_commands(&mut w, state.lod_override, &state.commands);
     // 11 vars -> `bit_width(11) = 4`.
     w.write_bits_msb(var_count as u32, 4);
@@ -2358,6 +2541,31 @@ fn quantize_var_quantity(quantity: f32, min: f32, max: f32) -> (u32, usize) {
     (delta, bit_width)
 }
 
+/// Zero-allocation stack encoder for `EntityAI::scriptSynchronization` updating `m_VarQuantity`.
+#[inline]
+pub fn encode_var_quantity_script_sync_for_layout_stack(
+    quantity: f32,
+    min: f32,
+    max: f32,
+    layout: ItemNetSyncLayout,
+) -> ([u8; 8], usize) {
+    let (total_vars, qty_bit) = layout.total_vars_and_qty_bit();
+    let (delta, bit_width) = quantize_var_quantity(quantity, min, max);
+    let total_bits = total_vars + bit_width;
+    let byte_len = total_bits.div_ceil(8);
+    // total_vars <= 22 and delta is u32 (bit_width <= 32), so total_bits <= 54 <= 64.
+    let mut packed = 1u64 << (63 - qty_bit);
+    if bit_width > 0 {
+        let mask = if bit_width >= 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << bit_width) - 1
+        };
+        packed |= (u64::from(delta) & mask) << (64 - total_bits);
+    }
+    (packed.to_be_bytes(), byte_len)
+}
+
 /// Encode `EntityAI::scriptSynchronization` (`AutoArray<u8>` bytes) updating `m_VarQuantity`
 /// (`precision = 1`, `scale = 10.0`) for an explicit [`ItemNetSyncLayout`].
 pub fn encode_var_quantity_script_sync_for_layout(
@@ -2366,17 +2574,8 @@ pub fn encode_var_quantity_script_sync_for_layout(
     max: f32,
     layout: ItemNetSyncLayout,
 ) -> Vec<u8> {
-    let (total_vars, qty_bit) = layout.total_vars_and_qty_bit();
-    let (delta, bit_width) = quantize_var_quantity(quantity, min, max);
-
-    let mut w = MsbBitWriter::with_capacity_bytes((total_vars + bit_width).div_ceil(8));
-    for bit_idx in 0..total_vars {
-        w.write_bits_msb(u32::from(bit_idx == qty_bit), 1);
-    }
-    if bit_width > 0 {
-        w.write_bits_msb(delta, bit_width);
-    }
-    w.finish()
+    let (buf, len) = encode_var_quantity_script_sync_for_layout_stack(quantity, min, max, layout);
+    buf[..len].to_vec()
 }
 
 /// Encode `EntityAI::scriptSynchronization` (`AutoArray<u8>` bytes) updating `m_VarQuantity`
@@ -2569,9 +2768,39 @@ pub fn decode_zombie_script_sync(
     Ok((is_crawling, mind_state, orientation_deg))
 }
 
+/// Stack-allocated counterpart to [`encode_car_script_sync`] packing the exact 20-bit MSB layout
+/// (`9b` dirty mask `0b0_1111_0111` + `4b` bools + `2b` horn + `3b` engine sound + `2b` car horn)
+/// in 3 bytes with zero loops or `MsbBitWriter` overhead.
+#[inline]
+pub fn encode_car_script_sync_array(
+    horn_mode: i32,
+    engine_sound_state: i32,
+    car_horn_state: i32,
+    brakes_pressed: bool,
+    crash_light: bool,
+    crash_heavy: bool,
+    engine_zone_hit: bool,
+) -> [u8; 3] {
+    let hm = horn_mode.clamp(0, 3) as u8;
+    let ess = engine_sound_state.clamp(0, 7) as u8;
+    let chs = car_horn_state.clamp(0, 2) as u8;
+    // Dirty mask bits 0..9 = [0, 1, 1, 1, 1, 0, 1, 1, 1] -> byte0 = 0b0111_1011 (0x7B), byte1 bit7 = 1.
+    let b0: u8 = 0x7B;
+    let b1: u8 = 0x80
+        | (u8::from(engine_zone_hit) << 6)
+        | (u8::from(brakes_pressed) << 5)
+        | (u8::from(crash_light) << 4)
+        | (u8::from(crash_heavy) << 3)
+        | (hm << 1)
+        | (ess >> 2);
+    let b2: u8 = ((ess & 0x03) << 6) | (chs << 4);
+    [b0, b1, b2]
+}
+
 /// Encode `CarScript::scriptSynchronization` (`[Bools | Ints | Floats]` per `0x1408CB4E0..0x1408CC040`):
 /// - Bools (`1..=4`): `m_EngineZoneReceivedHit`, `m_BrakesArePressed`, `m_PlayCrashSoundLight`, `m_PlayCrashSoundHeavy`.
 /// - Ints (`6..=8`): `m_HornComponent.m_Mode` (`0..=3`, 2b), `m_CarEngineSoundState` (`0..=7`, 3b), `m_CarHornState` (`0..=2`, 2b).
+#[inline]
 pub fn encode_car_script_sync(
     horn_mode: i32,
     engine_sound_state: i32,
@@ -2581,24 +2810,41 @@ pub fn encode_car_script_sync(
     crash_heavy: bool,
     engine_zone_hit: bool,
 ) -> Vec<u8> {
-    let mut w = MsbBitWriter::with_capacity_bytes(3);
-    for bit_idx in 0..CAR_SCRIPT_NET_SYNC_VAR_COUNT {
-        let dirty = (1..=4).contains(&bit_idx) || (6..=8).contains(&bit_idx);
-        w.write_bits_msb(u32::from(dirty), 1);
-    }
-    w.write_bits_msb(u32::from(engine_zone_hit), 1);
-    w.write_bits_msb(u32::from(brakes_pressed), 1);
-    w.write_bits_msb(u32::from(crash_light), 1);
-    w.write_bits_msb(u32::from(crash_heavy), 1);
-    w.write_bits_msb(horn_mode.clamp(0, 3) as u32, 2);
-    w.write_bits_msb(engine_sound_state.clamp(0, 7) as u32, 3);
-    w.write_bits_msb(car_horn_state.clamp(0, 2) as u32, 2);
-    w.finish()
+    encode_car_script_sync_array(
+        horn_mode,
+        engine_sound_state,
+        car_horn_state,
+        brakes_pressed,
+        crash_light,
+        crash_heavy,
+        engine_zone_hit,
+    )
+    .to_vec()
+}
+
+/// Stack-allocated counterpart to [`encode_boat_script_sync`] packing the exact 12-bit MSB layout
+/// (`7b` dirty mask `0b0111_110` + `5b` bools) in 2 bytes with zero loops or `MsbBitWriter` overhead.
+#[inline]
+pub fn encode_boat_script_sync_array(
+    stop_no_fuel: bool,
+    push_boat: bool,
+    impact_light: bool,
+    impact_heavy: bool,
+    engine_zone_hit: bool,
+) -> [u8; 2] {
+    // Dirty mask bits 0..7 = [0, 1, 1, 1, 1, 1, 0] -> byte0 bits 7..=1 = 0x7C.
+    let b0: u8 = 0x7C | u8::from(engine_zone_hit);
+    let b1: u8 = (u8::from(stop_no_fuel) << 7)
+        | (u8::from(push_boat) << 6)
+        | (u8::from(impact_light) << 5)
+        | (u8::from(impact_heavy) << 4);
+    [b0, b1]
 }
 
 /// Encode `BoatScript::scriptSynchronization` (`[Bools | Ints | Floats]` per `0x1408CB4E0..0x1408CC040`):
 /// - Bools (`1..=5`): `m_EngineZoneReceivedHit`, `m_PlaySoundEngineStopNoFuel`, `m_PlaySoundPushBoat`,
 ///   `m_PlaySoundImpactLight`, `m_PlaySoundImpactHeavy`.
+#[inline]
 pub fn encode_boat_script_sync(
     stop_no_fuel: bool,
     push_boat: bool,
@@ -2606,21 +2852,14 @@ pub fn encode_boat_script_sync(
     impact_heavy: bool,
     engine_zone_hit: bool,
 ) -> Vec<u8> {
-    let mut w = MsbBitWriter::with_capacity_bytes(2);
-    for bit_idx in 0..BOAT_SCRIPT_NET_SYNC_VAR_COUNT {
-        let dirty = (1..=5).contains(&bit_idx);
-        w.write_bits_msb(u32::from(dirty), 1);
-    }
-    for b in [
-        engine_zone_hit,
+    encode_boat_script_sync_array(
         stop_no_fuel,
         push_boat,
         impact_light,
         impact_heavy,
-    ] {
-        w.write_bits_msb(u32::from(b), 1);
-    }
-    w.finish()
+        engine_zone_hit,
+    )
+    .to_vec()
 }
 
 /// Encode `FireplaceBase::scriptSynchronization` updating the 6 fireplace bools (`bits 6..=11`)
@@ -2969,29 +3208,57 @@ pub fn encode_proxy_cargo_create_location(
     encode_proxy_cargo_create_location_array(parent_net_id, cargo_idx, row, col, flip).to_vec()
 }
 
-pub fn encode_create_location(loc: &CreateLocation) -> Vec<u8> {
+/// Zero-allocation stack encoder for any [`CreateLocation`] variant, returning `(bytes, len)`.
+#[inline]
+pub fn encode_create_location_stack(loc: &CreateLocation) -> ([u8; 16], usize) {
+    let mut out = [0u8; 16];
     match *loc {
-        CreateLocation::Ground { position, quat } => encode_ground_create_location(position, quat),
+        CreateLocation::Ground { position, quat } => {
+            out = encode_ground_create_location_array(position, quat);
+            (out, 16)
+        }
         CreateLocation::Attachment {
             parent_net_id,
             slot_id,
-        } => encode_attachment_create_location(parent_net_id, slot_id),
+        } => {
+            let a = encode_attachment_create_location_array(parent_net_id, slot_id);
+            out[..13].copy_from_slice(&a);
+            (out, 13)
+        }
         CreateLocation::Cargo {
             parent_net_id,
             cargo_idx,
             row,
             col,
             flip,
-        } => encode_cargo_create_location(parent_net_id, cargo_idx, row, col, flip),
-        CreateLocation::Hands { parent_net_id } => encode_hands_create_location(parent_net_id),
+        } => {
+            let a = encode_cargo_create_location_array(parent_net_id, cargo_idx, row, col, flip);
+            out[..11].copy_from_slice(&a);
+            (out, 11)
+        }
+        CreateLocation::Hands { parent_net_id } => {
+            let a = encode_hands_create_location_array(parent_net_id);
+            out[..9].copy_from_slice(&a);
+            (out, 9)
+        }
         CreateLocation::ProxyCargo {
             parent_net_id,
             cargo_idx,
             row,
             col,
             flip,
-        } => encode_proxy_cargo_create_location(parent_net_id, cargo_idx, row, col, flip),
+        } => {
+            let a =
+                encode_proxy_cargo_create_location_array(parent_net_id, cargo_idx, row, col, flip);
+            out[..12].copy_from_slice(&a);
+            (out, 12)
+        }
     }
+}
+
+pub fn encode_create_location(loc: &CreateLocation) -> Vec<u8> {
+    let (buf, len) = encode_create_location_stack(loc);
+    buf[..len].to_vec()
 }
 
 fn read_le_u64_msb(r: &mut MsbBitReader<'_>) -> Result<u64, WireError> {
@@ -4616,5 +4883,99 @@ mod tests {
         assert_eq!(mind, Some(ZOMBIE_MIND_STATE_CHASE));
         assert_eq!(ori, Some(180));
         assert!((spd.unwrap() - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn car_boat_script_sync_and_matrix3_stack_packers_match_reference_bit_for_bit() {
+        // Exhaustively verify all 1,536 valid + out-of-range clamped car script sync combinations.
+        for hm in [-1, 0, 1, 2, 3, 5] {
+            for ess in [-1, 0, 1, 3, 4, 7, 9] {
+                for chs in [-1, 0, 1, 2, 4] {
+                    for flags in 0..16u8 {
+                        let engine_zone_hit = (flags & 1) != 0;
+                        let brakes_pressed = (flags & 2) != 0;
+                        let crash_light = (flags & 4) != 0;
+                        let crash_heavy = (flags & 8) != 0;
+
+                        let mut w = MsbBitWriter::with_capacity_bytes(3);
+                        for bit_idx in 0..CAR_SCRIPT_NET_SYNC_VAR_COUNT {
+                            let dirty = (1..=4).contains(&bit_idx) || (6..=8).contains(&bit_idx);
+                            w.write_bits_msb(u32::from(dirty), 1);
+                        }
+                        w.write_bits_msb(u32::from(engine_zone_hit), 1);
+                        w.write_bits_msb(u32::from(brakes_pressed), 1);
+                        w.write_bits_msb(u32::from(crash_light), 1);
+                        w.write_bits_msb(u32::from(crash_heavy), 1);
+                        w.write_bits_msb(hm.clamp(0, 3) as u32, 2);
+                        w.write_bits_msb(ess.clamp(0, 7) as u32, 3);
+                        w.write_bits_msb(chs.clamp(0, 2) as u32, 2);
+                        let expected = w.finish();
+                        let actual = encode_car_script_sync(
+                            hm,
+                            ess,
+                            chs,
+                            brakes_pressed,
+                            crash_light,
+                            crash_heavy,
+                            engine_zone_hit,
+                        );
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+
+        // Exhaustively verify all 32 boat script sync combinations.
+        for flags in 0..32u8 {
+            let engine_zone_hit = (flags & 1) != 0;
+            let stop_no_fuel = (flags & 2) != 0;
+            let push_boat = (flags & 4) != 0;
+            let impact_light = (flags & 8) != 0;
+            let impact_heavy = (flags & 16) != 0;
+
+            let mut w = MsbBitWriter::with_capacity_bytes(2);
+            for bit_idx in 0..BOAT_SCRIPT_NET_SYNC_VAR_COUNT {
+                let dirty = (1..=5).contains(&bit_idx);
+                w.write_bits_msb(u32::from(dirty), 1);
+            }
+            for b in [
+                engine_zone_hit,
+                stop_no_fuel,
+                push_boat,
+                impact_light,
+                impact_heavy,
+            ] {
+                w.write_bits_msb(u32::from(b), 1);
+            }
+            let expected = w.finish();
+            let actual = encode_boat_script_sync(
+                stop_no_fuel,
+                push_boat,
+                impact_light,
+                impact_heavy,
+                engine_zone_hit,
+            );
+            assert_eq!(actual, expected);
+        }
+
+        // Verify pack_float_fmt4 and pack_matrix3_fmt12 match write_float / write_matrix3 exactly.
+        for v in [0.0f32, 0.05, 0.25, 0.5, 0.999, 1.0, -0.5, 2.5] {
+            let mut ref_buf = Vec::new();
+            write_float(&mut ref_buf, v, 4).unwrap();
+            assert_eq!(vec![pack_float_fmt4(v).unwrap()], ref_buf);
+        }
+        assert!(pack_float_fmt4(f32::NAN).is_err());
+        assert!(pack_float_fmt4(f32::INFINITY).is_err());
+
+        for deg in (-180..=180).step_by(15) {
+            let yaw = (deg as f32).to_radians();
+            let (s, c) = yaw.sin_cos();
+            let mat = [c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c];
+            let mut ref_buf = Vec::new();
+            write_matrix3(&mut ref_buf, mat, 12).unwrap();
+            assert_eq!(pack_matrix3_fmt12(&mat).unwrap().as_slice(), ref_buf.as_slice());
+        }
+        assert_eq!(pack_matrix3_fmt12(&[0.0; 9]).unwrap(), [0u8; 10]);
+        assert!(pack_matrix3_fmt12(&[f32::NAN; 9]).is_err());
     }
 }

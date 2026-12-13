@@ -49,7 +49,8 @@ use dayz_world::replication_wire::{BuildingDoorState, ReplicationMessage};
 use dayz_world::terrain::TerrainHeightfield;
 use dayz_world::{
     ClientOutboundBatch, DEFAULT_BUBBLE_RADIUS, EntityKind, MIN_SERVER_STATE_FOR_CREATE, NetId,
-    NetworkObjectSpec, PlayerSpawnRequest, WorldReplicationRuntime,
+    NetworkObjectSpec, PlayerSpawnRequest, ReplicationCapacityStats, ReplicationTickProfile,
+    ReplicationWorkerProfile, WorldReplicationRuntime,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -67,6 +68,7 @@ struct LatencyStats {
     p50_us: f64,
     p95_us: f64,
     p99_us: f64,
+    p99_9_us: f64,
     min_us: f64,
     max_us: f64,
 }
@@ -87,6 +89,7 @@ fn summarize_us(samples: &[f64]) -> LatencyStats {
         p50_us: pct(0.50),
         p95_us: pct(0.95),
         p99_us: pct(0.99),
+        p99_9_us: pct(0.999),
         min_us: sorted[0],
         max_us: sorted[n - 1],
     }
@@ -1095,12 +1098,375 @@ fn bench_async_world_object_store() -> AsyncWorldObjectStoreReport {
     }
 }
 
-#[derive(Default, Serialize)]
+const EXACT_30HZ_DEADLINE_US: f64 = 1_000_000.0 / 30.0;
+const MAX_MISSED_TICK_SAMPLES: usize = 256;
+const MAX_NORMAL_TICK_SAMPLES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplicationMode {
+    Parallel,
+    Sequential,
+}
+
+impl ReplicationMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parallel => "parallel",
+            Self::Sequential => "sequential",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SoakOptions {
+    replication_mode: ReplicationMode,
+    reuse_batches: bool,
+    workers_override: Option<usize>,
+    parallel_cutoff: Option<usize>,
+    profile_ticks: bool,
+    profile_replication: bool,
+}
+
+impl Default for SoakOptions {
+    fn default() -> Self {
+        Self {
+            replication_mode: ReplicationMode::Parallel,
+            reuse_batches: false,
+            workers_override: None,
+            parallel_cutoff: None,
+            profile_ticks: false,
+            profile_replication: false,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Serialize)]
 struct TickBreakdownUs {
     environment_and_churn: f64,
     players_and_survival: f64,
     ai_and_mission: f64,
     replication: f64,
+}
+
+#[derive(Serialize)]
+struct SerializableReplicationWorkerProfile {
+    worker_index: usize,
+    launch_delay_ns: u64,
+    wall_ns: u64,
+    thread_cpu_ns: u64,
+    sched_wait_ns: u64,
+    vol_csw: u64,
+    invol_csw: u64,
+    client_count: usize,
+    refreshes: usize,
+    entered_count: usize,
+    left_count: usize,
+    flushed_creates: usize,
+    reliable_packets: usize,
+    unreliable_packets: usize,
+    bytes_emitted: usize,
+}
+
+impl From<&ReplicationWorkerProfile> for SerializableReplicationWorkerProfile {
+    fn from(w: &ReplicationWorkerProfile) -> Self {
+        Self {
+            worker_index: w.worker_index,
+            launch_delay_ns: w.launch_delay_ns,
+            wall_ns: w.wall_ns,
+            thread_cpu_ns: w.thread_cpu_ns,
+            sched_wait_ns: w.sched_wait_ns,
+            vol_csw: w.vol_csw,
+            invol_csw: w.invol_csw,
+            client_count: w.client_count,
+            refreshes: w.refreshes,
+            entered_count: w.entered_count,
+            left_count: w.left_count,
+            flushed_creates: w.flushed_creates,
+            reliable_packets: w.reliable_packets,
+            unreliable_packets: w.unreliable_packets,
+            bytes_emitted: w.bytes_emitted,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SerializableReplicationTickProfile {
+    used_parallel: bool,
+    worker_count: usize,
+    client_count: usize,
+    dirty_entity_count: usize,
+    dirty_slice_count: usize,
+    wire_slab_bytes: usize,
+    pending_purge_before: usize,
+    pending_purge_after: usize,
+    prepare_dirty_slab_ns: u64,
+    worker_launch_ns: u64,
+    worker_join_ns: u64,
+    merge_ns: u64,
+    finish_tick_ns: u64,
+    total_wall_ns: u64,
+    main_thread_cpu_ns: u64,
+    proc_vol_csw: u64,
+    proc_invol_csw: u64,
+    slowest_chunk_wall_ns: u64,
+    slowest_chunk_cpu_ns: u64,
+    workers: Vec<SerializableReplicationWorkerProfile>,
+}
+
+impl From<&ReplicationTickProfile> for SerializableReplicationTickProfile {
+    fn from(p: &ReplicationTickProfile) -> Self {
+        Self {
+            used_parallel: p.used_parallel,
+            worker_count: p.worker_count,
+            client_count: p.client_count,
+            dirty_entity_count: p.dirty_entity_count,
+            dirty_slice_count: p.dirty_slice_count,
+            wire_slab_bytes: p.wire_slab_bytes,
+            pending_purge_before: p.pending_purge_before,
+            pending_purge_after: p.pending_purge_after,
+            prepare_dirty_slab_ns: p.prepare_dirty_slab_ns,
+            worker_launch_ns: p.worker_launch_ns,
+            worker_join_ns: p.worker_join_ns,
+            merge_ns: p.merge_ns,
+            finish_tick_ns: p.finish_tick_ns,
+            total_wall_ns: p.total_wall_ns,
+            main_thread_cpu_ns: p.main_thread_cpu_ns,
+            proc_vol_csw: p.proc_vol_csw,
+            proc_invol_csw: p.proc_invol_csw,
+            slowest_chunk_wall_ns: p.slowest_chunk_wall_ns,
+            slowest_chunk_cpu_ns: p.slowest_chunk_cpu_ns,
+            workers: p.workers.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SerializableReplicationCapacityStats {
+    dirty_wire_slab_cap: usize,
+    dirty_slices_cap: usize,
+    dirty_entities_cap: usize,
+    client_slots_cap: usize,
+    total_client_known_cap: usize,
+    total_client_dirty_seen_cap: usize,
+    total_client_deferred_cap: usize,
+    registry_slot_cap: usize,
+    spatial_grid_cells: usize,
+    pending_purge_cap: usize,
+}
+
+impl From<ReplicationCapacityStats> for SerializableReplicationCapacityStats {
+    fn from(c: ReplicationCapacityStats) -> Self {
+        Self {
+            dirty_wire_slab_cap: c.dirty_wire_slab_cap,
+            dirty_slices_cap: c.dirty_slices_cap,
+            dirty_entities_cap: c.dirty_entities_cap,
+            client_slots_cap: c.client_slots_cap,
+            total_client_known_cap: c.total_client_known_cap,
+            total_client_dirty_seen_cap: c.total_client_dirty_seen_cap,
+            total_client_deferred_cap: c.total_client_deferred_cap,
+            registry_slot_cap: c.registry_slot_cap,
+            spatial_grid_cells: c.spatial_grid_cells,
+            pending_purge_cap: c.pending_purge_cap,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReplicationProfileAccumulator {
+    samples: usize,
+    parallel_ticks: usize,
+    sequential_ticks: usize,
+    prepare_dirty_slab_ns_sum: u128,
+    prepare_dirty_slab_ns_max: u64,
+    worker_launch_ns_sum: u128,
+    worker_launch_ns_max: u64,
+    worker_join_ns_sum: u128,
+    worker_join_ns_max: u64,
+    merge_ns_sum: u128,
+    merge_ns_max: u64,
+    finish_tick_ns_sum: u128,
+    finish_tick_ns_max: u64,
+    total_wall_ns_sum: u128,
+    total_wall_ns_max: u64,
+    main_thread_cpu_ns_sum: u128,
+    main_thread_cpu_ns_max: u64,
+    slowest_chunk_wall_ns_sum: u128,
+    slowest_chunk_wall_ns_max: u64,
+    slowest_chunk_cpu_ns_sum: u128,
+    slowest_chunk_cpu_ns_max: u64,
+    proc_vol_csw_sum: u64,
+    proc_invol_csw_sum: u64,
+    slowest_tick_index: usize,
+    slowest_tick_wall_ns: u64,
+}
+
+impl ReplicationProfileAccumulator {
+    fn record(
+        &mut self,
+        tick: usize,
+        p: &ReplicationTickProfile,
+        slowest_profile: &mut Option<ReplicationTickProfile>,
+    ) {
+        self.samples += 1;
+        if p.used_parallel {
+            self.parallel_ticks += 1;
+        } else {
+            self.sequential_ticks += 1;
+        }
+        self.prepare_dirty_slab_ns_sum += u128::from(p.prepare_dirty_slab_ns);
+        self.prepare_dirty_slab_ns_max = self.prepare_dirty_slab_ns_max.max(p.prepare_dirty_slab_ns);
+        self.worker_launch_ns_sum += u128::from(p.worker_launch_ns);
+        self.worker_launch_ns_max = self.worker_launch_ns_max.max(p.worker_launch_ns);
+        self.worker_join_ns_sum += u128::from(p.worker_join_ns);
+        self.worker_join_ns_max = self.worker_join_ns_max.max(p.worker_join_ns);
+        self.merge_ns_sum += u128::from(p.merge_ns);
+        self.merge_ns_max = self.merge_ns_max.max(p.merge_ns);
+        self.finish_tick_ns_sum += u128::from(p.finish_tick_ns);
+        self.finish_tick_ns_max = self.finish_tick_ns_max.max(p.finish_tick_ns);
+        self.total_wall_ns_sum += u128::from(p.total_wall_ns);
+        self.total_wall_ns_max = self.total_wall_ns_max.max(p.total_wall_ns);
+        self.main_thread_cpu_ns_sum += u128::from(p.main_thread_cpu_ns);
+        self.main_thread_cpu_ns_max = self.main_thread_cpu_ns_max.max(p.main_thread_cpu_ns);
+        self.slowest_chunk_wall_ns_sum += u128::from(p.slowest_chunk_wall_ns);
+        self.slowest_chunk_wall_ns_max = self.slowest_chunk_wall_ns_max.max(p.slowest_chunk_wall_ns);
+        self.slowest_chunk_cpu_ns_sum += u128::from(p.slowest_chunk_cpu_ns);
+        self.slowest_chunk_cpu_ns_max = self.slowest_chunk_cpu_ns_max.max(p.slowest_chunk_cpu_ns);
+        self.proc_vol_csw_sum = self.proc_vol_csw_sum.saturating_add(p.proc_vol_csw);
+        self.proc_invol_csw_sum = self.proc_invol_csw_sum.saturating_add(p.proc_invol_csw);
+        if slowest_profile.is_none() || p.total_wall_ns > self.slowest_tick_wall_ns {
+            self.slowest_tick_wall_ns = p.total_wall_ns;
+            self.slowest_tick_index = tick;
+            *slowest_profile = Some(p.clone());
+        }
+    }
+
+    fn finish(
+        &self,
+        slowest_profile: Option<&ReplicationTickProfile>,
+        pre_refresh_cap: ReplicationCapacityStats,
+        post_refresh_cap: ReplicationCapacityStats,
+    ) -> ReplicationProfileSummary {
+        let denom = self.samples.max(1) as f64;
+        let mean_us = |sum_ns: u128| (sum_ns as f64) / (1_000.0 * denom);
+        let max_us = |ns: u64| (ns as f64) / 1_000.0;
+        let fallback = ReplicationTickProfile::default();
+        let slowest = slowest_profile.unwrap_or(&fallback);
+        ReplicationProfileSummary {
+            samples: self.samples,
+            parallel_ticks: self.parallel_ticks,
+            sequential_ticks: self.sequential_ticks,
+            mean_prepare_dirty_slab_us: mean_us(self.prepare_dirty_slab_ns_sum),
+            max_prepare_dirty_slab_us: max_us(self.prepare_dirty_slab_ns_max),
+            mean_worker_launch_us: mean_us(self.worker_launch_ns_sum),
+            max_worker_launch_us: max_us(self.worker_launch_ns_max),
+            mean_worker_join_us: mean_us(self.worker_join_ns_sum),
+            max_worker_join_us: max_us(self.worker_join_ns_max),
+            mean_merge_us: mean_us(self.merge_ns_sum),
+            max_merge_us: max_us(self.merge_ns_max),
+            mean_finish_tick_us: mean_us(self.finish_tick_ns_sum),
+            max_finish_tick_us: max_us(self.finish_tick_ns_max),
+            mean_total_wall_us: mean_us(self.total_wall_ns_sum),
+            max_total_wall_us: max_us(self.total_wall_ns_max),
+            mean_main_thread_cpu_us: mean_us(self.main_thread_cpu_ns_sum),
+            max_main_thread_cpu_us: max_us(self.main_thread_cpu_ns_max),
+            mean_slowest_chunk_wall_us: mean_us(self.slowest_chunk_wall_ns_sum),
+            max_slowest_chunk_wall_us: max_us(self.slowest_chunk_wall_ns_max),
+            mean_slowest_chunk_cpu_us: mean_us(self.slowest_chunk_cpu_ns_sum),
+            max_slowest_chunk_cpu_us: max_us(self.slowest_chunk_cpu_ns_max),
+            total_proc_vol_csw: self.proc_vol_csw_sum,
+            total_proc_invol_csw: self.proc_invol_csw_sum,
+            slowest_replication_tick_index: self.slowest_tick_index,
+            slowest_replication_tick: slowest.into(),
+            retained_capacity_pre_refresh: pre_refresh_cap.into(),
+            retained_capacity_post_refresh: post_refresh_cap.into(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReplicationProfileSummary {
+    samples: usize,
+    parallel_ticks: usize,
+    sequential_ticks: usize,
+    mean_prepare_dirty_slab_us: f64,
+    max_prepare_dirty_slab_us: f64,
+    mean_worker_launch_us: f64,
+    max_worker_launch_us: f64,
+    mean_worker_join_us: f64,
+    max_worker_join_us: f64,
+    mean_merge_us: f64,
+    max_merge_us: f64,
+    mean_finish_tick_us: f64,
+    max_finish_tick_us: f64,
+    mean_total_wall_us: f64,
+    max_total_wall_us: f64,
+    mean_main_thread_cpu_us: f64,
+    max_main_thread_cpu_us: f64,
+    mean_slowest_chunk_wall_us: f64,
+    max_slowest_chunk_wall_us: f64,
+    mean_slowest_chunk_cpu_us: f64,
+    max_slowest_chunk_cpu_us: f64,
+    total_proc_vol_csw: u64,
+    total_proc_invol_csw: u64,
+    slowest_replication_tick_index: usize,
+    slowest_replication_tick: SerializableReplicationTickProfile,
+    retained_capacity_pre_refresh: SerializableReplicationCapacityStats,
+    retained_capacity_post_refresh: SerializableReplicationCapacityStats,
+}
+
+#[derive(Serialize)]
+struct SoakTickSample {
+    tick: usize,
+    total_us: f64,
+    stages_us: TickBreakdownUs,
+    is_client_churn_tick: bool,
+    client_count: usize,
+    registry_total_count: usize,
+    spatial_grid_len: usize,
+    changed_entities: usize,
+    reliable_packets: usize,
+    unreliable_packets: usize,
+    bytes_emitted: usize,
+    entered_count: usize,
+    left_count: usize,
+    pending_removals_before: usize,
+    pending_removals_after: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rusage_vol_csw_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rusage_invol_csw_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cgroup_throttled_usec_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cgroup_nr_throttled_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replication_profile: Option<SerializableReplicationTickProfile>,
+}
+
+#[derive(Serialize)]
+struct SoakHostMetrics {
+    replication_mode: &'static str,
+    reuse_batches: bool,
+    available_parallelism: usize,
+    workers_override: Option<usize>,
+    parallel_cutoff: usize,
+    profile_ticks: bool,
+    profile_replication: bool,
+    cpu_model: Option<String>,
+    rusage_user_us: Option<u64>,
+    rusage_sys_us: Option<u64>,
+    rusage_vol_csw: Option<u64>,
+    rusage_invol_csw: Option<u64>,
+    rusage_minflt: Option<u64>,
+    rusage_majflt: Option<u64>,
+    cgroup_path: Option<String>,
+    cgroup_cpu_max: Option<String>,
+    cgroup_usage_usec_delta: Option<u64>,
+    cgroup_user_usec_delta: Option<u64>,
+    cgroup_system_usec_delta: Option<u64>,
+    cgroup_nr_periods_delta: Option<u64>,
+    cgroup_nr_throttled_delta: Option<u64>,
+    cgroup_throttled_usec_delta: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1117,6 +1483,7 @@ struct SustainedSoakReport {
     simulated_seconds: f64,
     wall_seconds: f64,
     deadline_misses: usize,
+    longest_consecutive_misses: usize,
     tick_stats: LatencyStats,
     mean_stage_us: TickBreakdownUs,
     slowest_tick_index: usize,
@@ -1127,6 +1494,12 @@ struct SustainedSoakReport {
     late_window_stats: LatencyStats,
     overall_max_tick_us: f64,
     late_to_early_p99_ratio: f64,
+    pre_refresh_pending_purge_count: usize,
+    pre_refresh_registry_total_count: usize,
+    pre_refresh_registry_slot_capacity_len: usize,
+    pre_refresh_spatial_grid_len: usize,
+    pre_refresh_max_client_dirty_seen: usize,
+    post_refresh_flush_us: f64,
     final_registry_total_count: usize,
     final_registry_slot_capacity_len: usize,
     final_spatial_grid_len: usize,
@@ -1134,8 +1507,173 @@ struct SustainedSoakReport {
     final_pending_purge_count: usize,
     final_ai_agents: usize,
     flatness_passed: bool,
+    host_metrics: SoakHostMetrics,
+    missed_samples_omitted: usize,
+    missed_tick_samples: Vec<SoakTickSample>,
+    normal_tick_samples: Vec<SoakTickSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replication_profile_summary: Option<ReplicationProfileSummary>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct RusageSnapshot {
+    user_us: u64,
+    sys_us: u64,
+    vol_csw: u64,
+    invol_csw: u64,
+    minflt: u64,
+    majflt: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn capture_rusage() -> Option<RusageSnapshot> {
+    // SAFETY: `libc::rusage` is a plain C struct safe to zero-initialize before `getrusage`.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `RUSAGE_SELF` writes into the valid local `ru` buffer.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    if rc != 0 {
+        return None;
+    }
+    let tv_to_us = |tv: libc::timeval| -> u64 {
+        (tv.tv_sec.max(0) as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(tv.tv_usec.max(0) as u64)
+    };
+    Some(RusageSnapshot {
+        user_us: tv_to_us(ru.ru_utime),
+        sys_us: tv_to_us(ru.ru_stime),
+        vol_csw: ru.ru_nvcsw.max(0) as u64,
+        invol_csw: ru.ru_nivcsw.max(0) as u64,
+        minflt: ru.ru_minflt.max(0) as u64,
+        majflt: ru.ru_majflt.max(0) as u64,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_rusage() -> Option<RusageSnapshot> {
+    None
+}
+
+#[derive(Clone, Copy, Default)]
+struct CgroupCpuStat {
+    usage_usec: u64,
+    user_usec: u64,
+    system_usec: u64,
+    nr_periods: u64,
+    nr_throttled: u64,
+    throttled_usec: u64,
+}
+
+struct LinuxCgroupReader {
+    cgroup_path: Option<String>,
+    cpu_max: Option<String>,
+    #[cfg(target_os = "linux")]
+    stat_file: Option<fs::File>,
+    #[cfg(target_os = "linux")]
+    buf: [u8; 2048],
+}
+
+impl LinuxCgroupReader {
+    #[cfg(target_os = "linux")]
+    fn open() -> Self {
+        let mut cgroup_rel: Option<String> = None;
+        if let Ok(raw) = fs::read_to_string("/proc/self/cgroup") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("0::") {
+                    cgroup_rel = Some(rest.trim().to_owned());
+                    break;
+                }
+            }
+        }
+        let candidate_dir = match cgroup_rel.as_deref() {
+            Some(rel) => {
+                let trimmed = rel.trim_start_matches('/');
+                if trimmed.is_empty() {
+                    PathBuf::from("/sys/fs/cgroup")
+                } else {
+                    PathBuf::from("/sys/fs/cgroup").join(trimmed)
+                }
+            }
+            None => PathBuf::from("/sys/fs/cgroup"),
+        };
+        let dir = if candidate_dir.join("cpu.stat").is_file() {
+            candidate_dir
+        } else {
+            PathBuf::from("/sys/fs/cgroup")
+        };
+        let cpu_max = fs::read_to_string(dir.join("cpu.max"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let stat_file = fs::File::open(dir.join("cpu.stat")).ok();
+        Self {
+            cgroup_path: cgroup_rel,
+            cpu_max,
+            stat_file,
+            buf: [0u8; 2048],
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open() -> Self {
+        Self {
+            cgroup_path: None,
+            cpu_max: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_stat(&mut self) -> Option<CgroupCpuStat> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let file = self.stat_file.as_mut()?;
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let n = file.read(&mut self.buf).ok()?;
+        let text = std::str::from_utf8(&self.buf[..n]).ok()?;
+        let mut out = CgroupCpuStat::default();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(val) = v.parse::<u64>() else {
+                continue;
+            };
+            match k {
+                "usage_usec" => out.usage_usec = val,
+                "user_usec" => out.user_usec = val,
+                "system_usec" => out.system_usec = val,
+                "nr_periods" => out.nr_periods = val,
+                "nr_throttled" => out.nr_throttled = val,
+                "throttled_usec" => out.throttled_usec = val,
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_stat(&mut self) -> Option<CgroupCpuStat> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cpu_model() -> Option<String> {
+    fs::read_to_string("/proc/cpuinfo")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == "model name").then(|| v.trim().to_owned())
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_cpu_model() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn linux_memory_kib(field: &str) -> Option<u64> {
     std::fs::read_to_string("/proc/self/status")
         .ok()?
@@ -1147,7 +1685,46 @@ fn linux_memory_kib(field: &str) -> Option<u64> {
         .ok()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn linux_memory_kib(_field: &str) -> Option<u64> {
+    None
+}
+
+#[derive(Clone, Copy, Default)]
+struct BatchAggregate {
+    reliable_packets: usize,
+    unreliable_packets: usize,
+    bytes_emitted: usize,
+    entered_count: usize,
+    left_count: usize,
+}
+
+fn summarize_batches(batches: &[ClientOutboundBatch]) -> BatchAggregate {
+    let mut agg = BatchAggregate::default();
+    for b in batches {
+        agg.entered_count += b.entered.len();
+        agg.left_count += b.left.len();
+        agg.reliable_packets += b.reliable_packets.len();
+        agg.unreliable_packets += b.unreliable_packets.len();
+        for p in &b.reliable_packets {
+            agg.bytes_emitted += p.len();
+        }
+        for p in &b.unreliable_packets {
+            agg.bytes_emitted += p.len();
+        }
+    }
+    agg
+}
+
 fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoakReport {
+    bench_sustained_soak_with_options(num_players, total_ticks, SoakOptions::default())
+}
+
+fn bench_sustained_soak_with_options(
+    num_players: usize,
+    total_ticks: usize,
+    options: SoakOptions,
+) -> SustainedSoakReport {
     let initial_objects = 2_000 * num_players / 120;
     let ai_agent_count = 500 * num_players / 120;
     let ident_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
@@ -1162,6 +1739,15 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
     let mut world_rt =
         WorldReplicationRuntime::new(MIN_SERVER_STATE_FOR_CREATE, DEFAULT_BUBBLE_RADIUS)
             .expect("create soak WorldReplicationRuntime");
+    if let Some(workers) = options.workers_override {
+        world_rt.set_parallel_workers(Some(workers));
+    }
+    if let Some(cutoff) = options.parallel_cutoff {
+        world_rt.set_parallel_cutoff(cutoff);
+    }
+    let available_parallelism = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
     let survival = SurvivalEngine::default();
     let mut env = WorldEnvironment::chernarus_plus();
 
@@ -1263,6 +1849,19 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
 
     let mut tick_us = Vec::with_capacity(total_ticks);
     let mut ai_targets = Vec::with_capacity(num_players);
+    let mut reused_batches: Vec<ClientOutboundBatch> = if options.reuse_batches {
+        Vec::with_capacity(num_players)
+    } else {
+        Vec::new()
+    };
+    let mut missed_tick_samples: Vec<SoakTickSample> = Vec::with_capacity(MAX_MISSED_TICK_SAMPLES);
+    let mut normal_tick_samples: Vec<SoakTickSample> = Vec::with_capacity(MAX_NORMAL_TICK_SAMPLES);
+    let mut missed_samples_omitted = 0usize;
+    let normal_stride = (total_ticks / MAX_NORMAL_TICK_SAMPLES).max(1);
+    let mut rep_profile = ReplicationTickProfile::default();
+    let mut rep_acc = ReplicationProfileAccumulator::default();
+    let mut slowest_rep_profile: Option<ReplicationTickProfile> = None;
+
     let mut churn_players_cycled = 0usize;
     let mut churn_objects_cycled = 0usize;
     let dt_secs = 1.0f32 / 30.0;
@@ -1271,18 +1870,34 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
     let mut slowest_stages = stage_totals;
     let mut slowest_tick_index = 0;
     let mut slowest = Duration::ZERO;
+    let mut cur_miss_run = 0usize;
+    let mut longest_consecutive_misses = 0usize;
+
     let rss_kib_start = linux_memory_kib("VmRSS:");
+    let mut cgroup_reader = LinuxCgroupReader::open();
+    let start_rusage = capture_rusage();
+    let start_cgroup = cgroup_reader.read_stat();
     let started = Instant::now();
     for tick in 0..total_ticks {
         let now_ms = ((tick as u64) + 1) * 1000 / 30;
         let now_secs = (tick as f64) / 30.0;
         let ts = (tick as u32) + 1;
+        let is_client_churn_tick = tick > 0 && tick % 10 == 0;
+        let is_normal_sample =
+            tick % normal_stride == 0 && normal_tick_samples.len() < MAX_NORMAL_TICK_SAMPLES;
+
+        let (tick_ru_start, tick_cg_start) = if options.profile_ticks {
+            (capture_rusage(), cgroup_reader.read_stat())
+        } else {
+            (None, None)
+        };
+
         let t_tick = Instant::now();
 
         env.step(f64::from(dt_secs));
 
         // Periodic join/leave churn: every 10 ticks cycle 2 peers
-        if tick > 0 && tick % 10 == 0 {
+        if is_client_churn_tick {
             for slot in 0..2 {
                 let idx = (tick / 10 + slot) % peers.len();
                 let old_dpnid = peers[idx].dpnid;
@@ -1413,33 +2028,233 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
         let ai_out = ai_world.tick_ai_parallel(dt_secs, &ai_targets, None, None);
         black_box(ai_out);
         black_box(mission.on_update(dt_secs).unwrap());
+        let changed_entities = world_rt.pending_dirty_count();
+        let pending_removals_before = world_rt.pending_purge_count();
         let replication_start = Instant::now();
-        let batches = world_rt.tick_replication_parallel(now_secs, false).unwrap();
-        black_box(batches);
 
-        let end = Instant::now();
+        let (rep_dur, elapsed, batch_agg) = if options.reuse_batches {
+            match (options.replication_mode, options.profile_replication) {
+                (ReplicationMode::Parallel, false) => {
+                    world_rt
+                        .tick_replication_parallel_into(now_secs, false, &mut reused_batches)
+                        .unwrap();
+                }
+                (ReplicationMode::Sequential, false) => {
+                    world_rt
+                        .tick_replication_into(now_secs, false, &mut reused_batches)
+                        .unwrap();
+                }
+                (ReplicationMode::Parallel, true) => {
+                    world_rt
+                        .tick_replication_parallel_into_profiled(
+                            now_secs,
+                            false,
+                            &mut reused_batches,
+                            &mut rep_profile,
+                        )
+                        .unwrap();
+                }
+                (ReplicationMode::Sequential, true) => {
+                    world_rt
+                        .tick_replication_into_profiled(
+                            now_secs,
+                            false,
+                            &mut reused_batches,
+                            &mut rep_profile,
+                        )
+                        .unwrap();
+                }
+            }
+            black_box(&reused_batches);
+            let end = Instant::now();
+            let rep_dur = end - replication_start;
+            let elapsed = end - t_tick;
+            let is_missed = elapsed.as_secs_f64() * 1_000_000.0 >= EXACT_30HZ_DEADLINE_US;
+            let agg = if is_missed || is_normal_sample {
+                Some(summarize_batches(&reused_batches))
+            } else {
+                None
+            };
+            (rep_dur, elapsed, agg)
+        } else {
+            let batches = match (options.replication_mode, options.profile_replication) {
+                (ReplicationMode::Parallel, false) => {
+                    world_rt.tick_replication_parallel(now_secs, false).unwrap()
+                }
+                (ReplicationMode::Sequential, false) => {
+                    world_rt.tick_replication(now_secs, false).unwrap()
+                }
+                (ReplicationMode::Parallel, true) => {
+                    let mut fresh = Vec::with_capacity(world_rt.client_count());
+                    world_rt
+                        .tick_replication_parallel_into_profiled(
+                            now_secs,
+                            false,
+                            &mut fresh,
+                            &mut rep_profile,
+                        )
+                        .unwrap();
+                    fresh
+                }
+                (ReplicationMode::Sequential, true) => {
+                    let mut fresh = Vec::with_capacity(world_rt.client_count());
+                    world_rt
+                        .tick_replication_into_profiled(
+                            now_secs,
+                            false,
+                            &mut fresh,
+                            &mut rep_profile,
+                        )
+                        .unwrap();
+                    fresh
+                }
+            };
+            black_box(&batches);
+            let pre_drop = Instant::now();
+            // On normal unsampled ticks far below the 33.3ms budget, drop directly inside the timer
+            // (matching baseline allocating-wrapper semantics) with zero batch-inspection work.
+            if !is_normal_sample && (pre_drop - t_tick) < Duration::from_millis(15) {
+                drop(batches);
+                let end = Instant::now();
+                (end - replication_start, end - t_tick, None)
+            } else {
+                let agg = summarize_batches(&batches);
+                let drop_start = Instant::now();
+                drop(batches);
+                let drop_dur = drop_start.elapsed();
+                let rep_dur = (pre_drop - replication_start) + drop_dur;
+                let elapsed = (replication_start - t_tick) + rep_dur;
+                (rep_dur, elapsed, Some(agg))
+            }
+        };
+
         let stages = [
             players_start - t_tick,
             ai_start - players_start,
             replication_start - ai_start,
-            end - replication_start,
+            rep_dur,
         ];
-        for (sum, elapsed) in stage_totals.iter_mut().zip(stages) {
-            *sum += elapsed;
+        for (sum, stage_elapsed) in stage_totals.iter_mut().zip(stages) {
+            *sum += stage_elapsed;
         }
-        let elapsed = end - t_tick;
         if elapsed > slowest {
             slowest = elapsed;
             slowest_tick_index = tick;
             slowest_stages = stages;
         }
-        tick_us.push(elapsed.as_secs_f64() * 1_000_000.0);
+        let elapsed_us = elapsed.as_secs_f64() * 1_000_000.0;
+        tick_us.push(elapsed_us);
+
+        if options.profile_replication {
+            rep_acc.record(tick, &rep_profile, &mut slowest_rep_profile);
+        }
+
+        let is_missed = elapsed_us >= EXACT_30HZ_DEADLINE_US;
+        if is_missed {
+            cur_miss_run += 1;
+            if cur_miss_run > longest_consecutive_misses {
+                longest_consecutive_misses = cur_miss_run;
+            }
+        } else {
+            cur_miss_run = 0;
+        }
+
+        let want_missed = is_missed && missed_tick_samples.len() < MAX_MISSED_TICK_SAMPLES;
+        if is_missed && !want_missed {
+            missed_samples_omitted += 1;
+        }
+        let want_normal = !is_missed && is_normal_sample;
+        if want_missed || want_normal {
+            let (tick_ru_end, tick_cg_end) = if options.profile_ticks {
+                (capture_rusage(), cgroup_reader.read_stat())
+            } else {
+                (None, None)
+            };
+            let agg = batch_agg.unwrap_or_default();
+            let sample = SoakTickSample {
+                tick,
+                total_us: elapsed_us,
+                stages_us: TickBreakdownUs {
+                    environment_and_churn: stages[0].as_secs_f64() * 1_000_000.0,
+                    players_and_survival: stages[1].as_secs_f64() * 1_000_000.0,
+                    ai_and_mission: stages[2].as_secs_f64() * 1_000_000.0,
+                    replication: stages[3].as_secs_f64() * 1_000_000.0,
+                },
+                is_client_churn_tick,
+                client_count: world_rt.client_count(),
+                registry_total_count: world_rt.registry().total_count(),
+                spatial_grid_len: world_rt.spatial_grid().len(),
+                changed_entities,
+                reliable_packets: agg.reliable_packets,
+                unreliable_packets: agg.unreliable_packets,
+                bytes_emitted: agg.bytes_emitted,
+                entered_count: agg.entered_count,
+                left_count: agg.left_count,
+                pending_removals_before,
+                pending_removals_after: world_rt.pending_purge_count(),
+                rusage_vol_csw_delta: tick_ru_start
+                    .zip(tick_ru_end)
+                    .map(|(a, b)| b.vol_csw.saturating_sub(a.vol_csw)),
+                rusage_invol_csw_delta: tick_ru_start
+                    .zip(tick_ru_end)
+                    .map(|(a, b)| b.invol_csw.saturating_sub(a.invol_csw)),
+                cgroup_throttled_usec_delta: tick_cg_start
+                    .zip(tick_cg_end)
+                    .map(|(a, b)| b.throttled_usec.saturating_sub(a.throttled_usec)),
+                cgroup_nr_throttled_delta: tick_cg_start
+                    .zip(tick_cg_end)
+                    .map(|(a, b)| b.nr_throttled.saturating_sub(a.nr_throttled)),
+                replication_profile: options.profile_replication.then(|| (&rep_profile).into()),
+            };
+            if want_missed {
+                missed_tick_samples.push(sample);
+            } else {
+                normal_tick_samples.push(sample);
+            }
+        }
     }
 
+    // Stop timed simulation measurements BEFORE the post-churn forced refresh and statistics sort.
+    let wall_seconds = started.elapsed().as_secs_f64();
+    let end_rusage = capture_rusage();
+    let end_cgroup = cgroup_reader.read_stat();
+
+    let pre_refresh_pending_purge_count = world_rt.pending_purge_count();
+    let pre_refresh_registry_total_count = world_rt.registry().total_count();
+    let pre_refresh_registry_slot_capacity_len = world_rt.registry().slot_capacity_len();
+    let pre_refresh_spatial_grid_len = world_rt.spatial_grid().len();
+    let pre_refresh_max_client_dirty_seen = world_rt.max_client_dirty_seen_count();
+    let pre_refresh_capacity = options
+        .profile_replication
+        .then(|| world_rt.retained_capacity_stats());
+
     // One post-churn force_refresh tick flushes all pending_purge Deleted objects from bubbles.
-    let _ = world_rt
-        .tick_replication_parallel((total_ticks as f64) / 30.0 + 5.0, true)
-        .unwrap();
+    let flush_start = Instant::now();
+    let flush_secs = (total_ticks as f64) / 30.0 + 5.0;
+    match (options.replication_mode, options.reuse_batches) {
+        (ReplicationMode::Parallel, true) => {
+            world_rt
+                .tick_replication_parallel_into(flush_secs, true, &mut reused_batches)
+                .unwrap();
+        }
+        (ReplicationMode::Sequential, true) => {
+            world_rt
+                .tick_replication_into(flush_secs, true, &mut reused_batches)
+                .unwrap();
+        }
+        (ReplicationMode::Parallel, false) => {
+            let _ = world_rt.tick_replication_parallel(flush_secs, true).unwrap();
+        }
+        (ReplicationMode::Sequential, false) => {
+            let _ = world_rt.tick_replication(flush_secs, true).unwrap();
+        }
+    }
+    let post_refresh_flush_us = flush_start.elapsed().as_secs_f64() * 1_000_000.0;
+
+    let replication_profile_summary = pre_refresh_capacity.map(|pre_cap| {
+        let post_cap = world_rt.retained_capacity_stats();
+        rep_acc.finish(slowest_rep_profile.as_ref(), pre_cap, post_cap)
+    });
 
     let early_stats = summarize_us(&tick_us[50..250]);
     let late_stats = summarize_us(&tick_us[total_ticks - 250..]);
@@ -1471,6 +2286,55 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
         && late_stats.p99_us <= 15_000.0
         && overall_max_tick_us < 33_333.0;
 
+    let host_metrics = SoakHostMetrics {
+        replication_mode: options.replication_mode.as_str(),
+        reuse_batches: options.reuse_batches,
+        available_parallelism,
+        workers_override: world_rt.parallel_workers_override(),
+        parallel_cutoff: world_rt.parallel_cutoff(),
+        profile_ticks: options.profile_ticks,
+        profile_replication: options.profile_replication,
+        cpu_model: linux_cpu_model(),
+        rusage_user_us: start_rusage
+            .zip(end_rusage)
+            .map(|(a, b)| b.user_us.saturating_sub(a.user_us)),
+        rusage_sys_us: start_rusage
+            .zip(end_rusage)
+            .map(|(a, b)| b.sys_us.saturating_sub(a.sys_us)),
+        rusage_vol_csw: start_rusage
+            .zip(end_rusage)
+            .map(|(a, b)| b.vol_csw.saturating_sub(a.vol_csw)),
+        rusage_invol_csw: start_rusage
+            .zip(end_rusage)
+            .map(|(a, b)| b.invol_csw.saturating_sub(a.invol_csw)),
+        rusage_minflt: start_rusage
+            .zip(end_rusage)
+            .map(|(a, b)| b.minflt.saturating_sub(a.minflt)),
+        rusage_majflt: start_rusage
+            .zip(end_rusage)
+            .map(|(a, b)| b.majflt.saturating_sub(a.majflt)),
+        cgroup_path: cgroup_reader.cgroup_path,
+        cgroup_cpu_max: cgroup_reader.cpu_max,
+        cgroup_usage_usec_delta: start_cgroup
+            .zip(end_cgroup)
+            .map(|(a, b)| b.usage_usec.saturating_sub(a.usage_usec)),
+        cgroup_user_usec_delta: start_cgroup
+            .zip(end_cgroup)
+            .map(|(a, b)| b.user_usec.saturating_sub(a.user_usec)),
+        cgroup_system_usec_delta: start_cgroup
+            .zip(end_cgroup)
+            .map(|(a, b)| b.system_usec.saturating_sub(a.system_usec)),
+        cgroup_nr_periods_delta: start_cgroup
+            .zip(end_cgroup)
+            .map(|(a, b)| b.nr_periods.saturating_sub(a.nr_periods)),
+        cgroup_nr_throttled_delta: start_cgroup
+            .zip(end_cgroup)
+            .map(|(a, b)| b.nr_throttled.saturating_sub(a.nr_throttled)),
+        cgroup_throttled_usec_delta: start_cgroup
+            .zip(end_cgroup)
+            .map(|(a, b)| b.throttled_usec.saturating_sub(a.throttled_usec)),
+    };
+
     SustainedSoakReport {
         players: num_players,
         ticks: total_ticks,
@@ -1482,11 +2346,12 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
         early_window_stats: early_stats,
         late_window_ticks: format!("{}..{total_ticks}", total_ticks - 250),
         simulated_seconds: total_ticks as f64 / 30.0,
-        wall_seconds: started.elapsed().as_secs_f64(),
+        wall_seconds,
         deadline_misses: tick_us
             .iter()
-            .filter(|&&us| us >= 1_000_000.0 / 30.0)
+            .filter(|&&us| us >= EXACT_30HZ_DEADLINE_US)
             .count(),
+        longest_consecutive_misses,
         rss_kib_start,
         rss_kib_end: linux_memory_kib("VmRSS:"),
         peak_rss_kib: linux_memory_kib("VmHWM:"),
@@ -1497,6 +2362,12 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
         late_window_stats: late_stats,
         overall_max_tick_us,
         late_to_early_p99_ratio,
+        pre_refresh_pending_purge_count,
+        pre_refresh_registry_total_count,
+        pre_refresh_registry_slot_capacity_len,
+        pre_refresh_spatial_grid_len,
+        pre_refresh_max_client_dirty_seen,
+        post_refresh_flush_us,
         final_registry_total_count,
         final_registry_slot_capacity_len,
         final_spatial_grid_len,
@@ -1504,6 +2375,11 @@ fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoak
         final_pending_purge_count,
         final_ai_agents,
         flatness_passed,
+        host_metrics,
+        missed_samples_omitted,
+        missed_tick_samples,
+        normal_tick_samples,
+        replication_profile_summary,
     }
 }
 
@@ -2855,19 +3731,42 @@ struct ServerLoadBenchReport {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !args.is_empty() {
-        let usage = "usage: server_load_bench --simulate <players:2..120> <ticks:1000..2592000>";
-        let [mode, players, ticks] = args.as_slice() else {
-            panic!("{usage}")
-        };
-        let players = players.parse::<usize>().expect(usage);
-        let ticks = ticks.parse::<usize>().expect(usage);
+        let usage = "usage: server_load_bench --simulate <players:2..120> <ticks:1000..2592000> [--replication-mode=parallel|sequential] [--reuse-batches|--no-reuse-batches] [--workers=<N>] [--cutoff=<N>] [--profile-ticks] [--profile-replication]";
+        if args.len() < 3 || args[0] != "--simulate" {
+            panic!("{usage}");
+        }
+        let players = args[1].parse::<usize>().expect(usage);
+        let ticks = args[2].parse::<usize>().expect(usage);
         assert!(
-            mode == "--simulate"
-                && (2..=120).contains(&players)
-                && (1000..=2_592_000).contains(&ticks),
+            (2..=120).contains(&players) && (1000..=2_592_000).contains(&ticks),
             "{usage}"
         );
-        let report = bench_sustained_soak(players, ticks);
+        let mut options = SoakOptions::default();
+        for arg in &args[3..] {
+            if arg == "--replication-mode=parallel" {
+                options.replication_mode = ReplicationMode::Parallel;
+            } else if arg == "--replication-mode=sequential" {
+                options.replication_mode = ReplicationMode::Sequential;
+            } else if arg == "--reuse-batches" {
+                options.reuse_batches = true;
+            } else if arg == "--no-reuse-batches" {
+                options.reuse_batches = false;
+            } else if let Some(val) = arg.strip_prefix("--workers=") {
+                let n = val.parse::<usize>().expect(usage);
+                assert!(n >= 1, "{usage}");
+                options.workers_override = Some(n);
+            } else if let Some(val) = arg.strip_prefix("--cutoff=") {
+                let n = val.parse::<usize>().expect(usage);
+                options.parallel_cutoff = Some(n);
+            } else if arg == "--profile-ticks" {
+                options.profile_ticks = true;
+            } else if arg == "--profile-replication" {
+                options.profile_replication = true;
+            } else {
+                panic!("unrecognized flag '{arg}'\n{usage}");
+            }
+        }
+        let report = bench_sustained_soak_with_options(players, ticks, options);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         if !report.flatness_passed {
             std::process::exit(1);

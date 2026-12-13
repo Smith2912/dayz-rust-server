@@ -198,12 +198,7 @@ impl HandshakeOwner<OwnedPeerKey> {
             )));
         }
         let peer = HandshakePeer::from(request.source);
-        let row = self
-            .bindings
-            .pending
-            .iter()
-            .find(|row| row.peer.same_identity(peer))
-            .copied();
+        let row = self.bindings.find_pending(peer);
         if let Some(row) = row {
             if self.sessions.peer(row.id) != Some(request.source) {
                 return Err(PendingDispatchError::BindingUnavailable);

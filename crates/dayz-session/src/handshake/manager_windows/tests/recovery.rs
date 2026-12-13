@@ -108,7 +108,7 @@ fn fifo_positions_retry_and_retirement_are_generation_scoped() {
         );
         let ch = channel(m, id);
         assert_eq!(ch.unacked_count, 1);
-        let rec = ch.unacked_reliable.iter().flatten().next().unwrap();
+        let rec = ch.iter_unacked().next().unwrap();
         assert_eq!(rec.flags, 0x8001);
         assert_eq!(&rec.payload[..4], &QUEUE_UPDATE_MAGIC.to_le_bytes());
         assert_eq!(&rec.payload[4..], &pos.to_le_bytes());
@@ -423,9 +423,7 @@ fn explicit_ranges_override_overlap_and_sample_verified_bytes() {
     );
     assert_eq!(channel.peer_bandwidth_bps, u32::MAX);
     let remaining: Vec<_> = channel
-        .unacked_reliable
-        .iter()
-        .flatten()
+        .iter_unacked()
         .map(|r| (r.sequence, r.fast_retransmit_due))
         .collect();
     assert_eq!(

@@ -535,9 +535,35 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
     },
 ];
 
-fn matches_tokens(classname: &str, tokens: &[&str]) -> bool {
-    let low = classname.trim().to_ascii_lowercase();
-    if tokens.contains(&low.as_str()) {
+#[inline]
+fn with_lower_ascii_trim<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= 96 {
+        let mut buf = [0u8; 96];
+        let mut needs_lower = false;
+        for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+            if b.is_ascii_uppercase() {
+                needs_lower = true;
+                *dst = b + 32;
+            } else {
+                *dst = b;
+            }
+        }
+        if !needs_lower {
+            return f(trimmed);
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
+    }
+    let owned = trimmed.to_ascii_lowercase();
+    f(&owned)
+}
+
+#[inline]
+fn matches_tokens_lower(low: &str, tokens: &[&str]) -> bool {
+    if tokens.contains(&low) {
         return true;
     }
     tokens == CLOTHING_FOR_RAGS_TOKENS
@@ -551,6 +577,7 @@ pub fn lookup_recipe_by_id(recipe_id: i32) -> Option<&'static CraftingRecipe> {
 }
 
 impl CraftIngredientInput {
+    #[inline]
     fn sufficient(&self, cost: f32) -> bool {
         let qty = self.quantity.unwrap_or(1.);
         self.health_hp.is_finite()
@@ -567,24 +594,38 @@ pub fn execute_crafting(
     b: Option<&CraftIngredientInput>,
 ) -> Option<CraftExecutionOutcome> {
     let (a, b) = (a?, b?);
-    let mut candidates = CRAFTING_RECIPES
-        .iter()
-        .filter(|r| recipe_id.is_none_or(|id| id == r.id))
-        .filter_map(|r| {
-            [(a, b, false), (b, a, true)]
-                .into_iter()
-                .find_map(|(x, y, swapped)| {
-                    (matches_tokens(&x.classname, r.input_a_tokens)
-                        && matches_tokens(&y.classname, r.input_b_tokens)
-                        && x.sufficient(r.consume_a_qty)
-                        && y.sufficient(r.consume_b_qty))
-                    .then_some((r, swapped))
-                })
-        });
-    let (r, swapped) = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
+    let (r, swapped) = with_lower_ascii_trim(&a.classname, |low_a| {
+        with_lower_ascii_trim(&b.classname, |low_b| {
+            let mut matched: Option<(&'static CraftingRecipe, bool)> = None;
+            for r in CRAFTING_RECIPES {
+                if recipe_id.is_some_and(|id| id != r.id) {
+                    continue;
+                }
+                let found_swap = if matches_tokens_lower(low_a, r.input_a_tokens)
+                    && matches_tokens_lower(low_b, r.input_b_tokens)
+                    && a.sufficient(r.consume_a_qty)
+                    && b.sufficient(r.consume_b_qty)
+                {
+                    Some(false)
+                } else if matches_tokens_lower(low_b, r.input_a_tokens)
+                    && matches_tokens_lower(low_a, r.input_b_tokens)
+                    && b.sufficient(r.consume_a_qty)
+                    && a.sufficient(r.consume_b_qty)
+                {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(swapped) = found_swap {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some((r, swapped));
+                }
+            }
+            matched
+        })
+    })?;
     let (mut x, mut y) = (
         (r.consume_a_qty, r.damage_a_hp),
         (r.consume_b_qty, r.damage_b_hp),

@@ -6,10 +6,11 @@
 //! (cached on disk as `navmesh_index.bin`) resides in memory, and individual 50 m × 50 m
 //! tiles are seek-read on demand into a bounded LRU cache of immutable `Arc<NavTile>`s.
 
+use crate::fast_hash::{FxHashMap, fx_hash_map_with_capacity};
 use crate::terrain::TerrainHeightfield;
 use crate::wrp_loader::{WrpLoadError, locate_pbo_member_span};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -196,56 +197,109 @@ enum NavSource {
     Memory(Vec<u8>),
 }
 
+const LRU_NONE: u32 = u32::MAX;
+
+struct LruNode {
+    key: TileKey,
+    tile: Arc<NavTile>,
+    prev: u32,
+    next: u32,
+}
+
+/// O(1) arena-indexed intrusive doubly-linked LRU cache with zero post-warmup allocations.
 struct NavLruCache {
     capacity: usize,
-    order: VecDeque<TileKey>,
-    tiles: HashMap<TileKey, Arc<NavTile>>,
+    nodes: Vec<LruNode>,
+    index: FxHashMap<TileKey, u32>,
+    head: u32, // least recently used
+    tail: u32, // most recently used
 }
 
 impl NavLruCache {
     fn new(capacity: usize) -> Self {
+        let cap = capacity.max(8);
         Self {
-            capacity: capacity.max(8),
-            order: VecDeque::new(),
-            tiles: HashMap::new(),
+            capacity: cap,
+            nodes: Vec::with_capacity(cap.min(64)),
+            index: fx_hash_map_with_capacity(cap.min(64)),
+            head: LRU_NONE,
+            tail: LRU_NONE,
         }
     }
 
-    fn get(&mut self, key: TileKey) -> Option<Arc<NavTile>> {
-        let tile = self.tiles.get(&key)?.clone();
-        if self.order.back().copied() != Some(key) {
-            if let Some(pos) = self.order.iter().position(|&k| k == key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key);
+    #[inline]
+    fn move_to_tail(&mut self, slot: u32) {
+        if slot == self.tail {
+            return;
         }
-        Some(tile)
+        let s = slot as usize;
+        let prev = self.nodes[s].prev;
+        let next = self.nodes[s].next;
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        }
+        let old_tail = self.tail;
+        self.nodes[old_tail as usize].next = slot;
+        self.nodes[s].prev = old_tail;
+        self.nodes[s].next = LRU_NONE;
+        self.tail = slot;
+    }
+
+    #[inline]
+    fn get(&mut self, key: TileKey) -> Option<Arc<NavTile>> {
+        let slot = *self.index.get(&key)?;
+        self.move_to_tail(slot);
+        Some(self.nodes[slot as usize].tile.clone())
     }
 
     fn insert(&mut self, key: TileKey, tile: Arc<NavTile>) {
-        if self.tiles.contains_key(&key) {
-            self.tiles.insert(key, tile);
-            let _ = self.get(key);
+        if let Some(&slot) = self.index.get(&key) {
+            self.nodes[slot as usize].tile = tile;
+            self.move_to_tail(slot);
             return;
         }
-        while self.tiles.len() >= self.capacity {
-            if let Some(evict) = self.order.pop_front() {
-                self.tiles.remove(&evict);
+        if self.nodes.len() < self.capacity {
+            let slot = self.nodes.len() as u32;
+            let old_tail = self.tail;
+            self.nodes.push(LruNode {
+                key,
+                tile,
+                prev: old_tail,
+                next: LRU_NONE,
+            });
+            if old_tail != LRU_NONE {
+                self.nodes[old_tail as usize].next = slot;
             } else {
-                break;
+                self.head = slot;
             }
+            self.tail = slot;
+            self.index.insert(key, slot);
+        } else {
+            let evict_slot = self.head;
+            debug_assert!(evict_slot != LRU_NONE);
+            let old_key = self.nodes[evict_slot as usize].key;
+            self.index.remove(&old_key);
+            self.nodes[evict_slot as usize].key = key;
+            self.nodes[evict_slot as usize].tile = tile;
+            self.move_to_tail(evict_slot);
+            self.index.insert(key, evict_slot);
         }
-        self.order.push_back(key);
-        self.tiles.insert(key, tile);
     }
 }
 
 /// Demand-paged Recast/Detour `navmesh.nm` query handle (`Send + Sync`).
 pub struct DetourNavMesh {
     header: NavMeshSetHeader,
+    inv_tile_w: f32,
+    inv_tile_h: f32,
     source: NavSource,
-    slices_by_grid: HashMap<(i32, i32), Vec<TileSlice>>,
-    slices_by_key: HashMap<TileKey, TileSlice>,
+    slices_by_grid: FxHashMap<(i32, i32), Vec<TileSlice>>,
+    slices_by_key: FxHashMap<TileKey, TileSlice>,
     cache: Mutex<NavLruCache>,
 }
 
@@ -314,8 +368,8 @@ impl DetourNavMesh {
             offsets.push(u32::from_le_bytes(chunk.try_into().expect("4B")));
         }
 
-        let mut slices_by_grid: HashMap<(i32, i32), Vec<TileSlice>> = HashMap::new();
-        let mut slices_by_key: HashMap<TileKey, TileSlice> = HashMap::new();
+        let mut slices_by_grid: FxHashMap<(i32, i32), Vec<TileSlice>> = FxHashMap::default();
+        let mut slices_by_key: FxHashMap<TileKey, TileSlice> = FxHashMap::default();
         for &rel_off in &offsets {
             let start = tile_base + (rel_off as usize);
             if start + TILE_FILE_HEADER_BYTES + 20 > bytes.len() {
@@ -345,6 +399,8 @@ impl DetourNavMesh {
         }
 
         Ok(Self {
+            inv_tile_w: 1.0 / header.tile_w,
+            inv_tile_h: 1.0 / header.tile_h,
             header,
             source: NavSource::Memory(bytes),
             slices_by_grid,
@@ -383,10 +439,10 @@ impl DetourNavMesh {
                 try_load_index_cache(cache_path, source_file_len, nm_len, &header)
             && !cached.is_empty()
         {
-            let mut slices_by_grid: HashMap<(i32, i32), Vec<TileSlice>> =
-                HashMap::with_capacity(cached.len());
-            let mut slices_by_key: HashMap<TileKey, TileSlice> =
-                HashMap::with_capacity(cached.len());
+            let mut slices_by_grid: FxHashMap<(i32, i32), Vec<TileSlice>> =
+                fx_hash_map_with_capacity(cached.len());
+            let mut slices_by_key: FxHashMap<TileKey, TileSlice> =
+                fx_hash_map_with_capacity(cached.len());
             for slice in cached {
                 slices_by_grid
                     .entry((slice.key.tx, slice.key.ty))
@@ -395,6 +451,8 @@ impl DetourNavMesh {
                 slices_by_key.insert(slice.key, slice);
             }
             return Ok(Self {
+                inv_tile_w: 1.0 / header.tile_w,
+                inv_tile_h: 1.0 / header.tile_h,
                 header,
                 source: NavSource::File(Mutex::new(file)),
                 slices_by_grid,
@@ -450,9 +508,10 @@ impl DetourNavMesh {
             let _ = save_index_cache(cache_path, source_file_len, nm_len, &header, &slices);
         }
 
-        let mut slices_by_grid: HashMap<(i32, i32), Vec<TileSlice>> =
-            HashMap::with_capacity(slices.len());
-        let mut slices_by_key: HashMap<TileKey, TileSlice> = HashMap::with_capacity(slices.len());
+        let mut slices_by_grid: FxHashMap<(i32, i32), Vec<TileSlice>> =
+            fx_hash_map_with_capacity(slices.len());
+        let mut slices_by_key: FxHashMap<TileKey, TileSlice> =
+            fx_hash_map_with_capacity(slices.len());
         for slice in slices {
             slices_by_grid
                 .entry((slice.key.tx, slice.key.ty))
@@ -462,6 +521,8 @@ impl DetourNavMesh {
         }
 
         Ok(Self {
+            inv_tile_w: 1.0 / header.tile_w,
+            inv_tile_h: 1.0 / header.tile_h,
             header,
             source: NavSource::File(Mutex::new(file)),
             slices_by_grid,
@@ -481,8 +542,8 @@ impl DetourNavMesh {
     /// Map world `(x, z)` to `(tx, ty)` tile grid coordinates.
     #[inline]
     pub fn world_to_tile_xy(&self, x: f32, z: f32) -> (i32, i32) {
-        let tx = ((x - self.header.orig[0]) / self.header.tile_w).floor() as i32;
-        let ty = ((z - self.header.orig[2]) / self.header.tile_h).floor() as i32;
+        let tx = ((x - self.header.orig[0]) * self.inv_tile_w).floor() as i32;
+        let ty = ((z - self.header.orig[2]) * self.inv_tile_h).floor() as i32;
         (tx, ty)
     }
 
@@ -494,39 +555,39 @@ impl DetourNavMesh {
             return Some(cached);
         }
         let slice = *self.slices_by_key.get(&key)?;
-        let raw = match &self.source {
+        let parsed = match &self.source {
             NavSource::Memory(buf) => {
                 let start = slice.file_offset as usize;
                 let end = start.checked_add(slice.data_size as usize)?;
-                buf.get(start..end)?.to_vec()
+                Arc::new(parse_nav_tile(key, buf.get(start..end)?)?)
             }
             NavSource::File(file_mtx) => {
-                let mut guard = file_mtx.lock().ok()?;
-                guard.seek(SeekFrom::Start(slice.file_offset)).ok()?;
                 let mut tmp = vec![0u8; slice.data_size as usize];
-                guard.read_exact(&mut tmp).ok()?;
-                tmp
+                {
+                    let mut guard = file_mtx.lock().ok()?;
+                    guard.seek(SeekFrom::Start(slice.file_offset)).ok()?;
+                    guard.read_exact(&mut tmp).ok()?;
+                }
+                Arc::new(parse_nav_tile(key, &tmp)?)
             }
         };
-        let parsed = Arc::new(parse_nav_tile(key, &raw)?);
         if let Ok(mut guard) = self.cache.lock() {
             guard.insert(key, parsed.clone());
         }
         Some(parsed)
     }
 
-    /// Load all layered tiles matching grid cell `(tx, ty)`.
-    fn get_tiles_at_grid(&self, tx: i32, ty: i32) -> Vec<Arc<NavTile>> {
+    /// Invoke `f` for every layered tile matching grid cell `(tx, ty)` with zero heap allocation.
+    #[inline]
+    fn for_each_tile_at_grid(&self, tx: i32, ty: i32, mut f: impl FnMut(&NavTile)) {
         let Some(slices) = self.slices_by_grid.get(&(tx, ty)) else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::with_capacity(slices.len());
         for slice in slices {
             if let Some(tile) = self.get_tile(slice.key) {
-                out.push(tile);
+                f(&tile);
             }
         }
-        out
     }
 
     /// Sample walkable polygon surface `(y, area)` at `(pos.x, pos.z)` within `±4.5m` of `pos.y`,
@@ -539,7 +600,7 @@ impl DetourNavMesh {
     ) -> Option<(f32, u8)> {
         let (tx, ty) = self.world_to_tile_xy(pos[0], pos[2]);
         let mut best: Option<(f32, f32, u8)> = None;
-        for tile in self.get_tiles_at_grid(tx, ty) {
+        self.for_each_tile_at_grid(tx, ty, |tile| {
             for poly in &tile.polys {
                 if !is_poly_passable_with_doors(poly, None, closed_doors, open_doors)
                     || poly.vert_count < 3
@@ -562,7 +623,7 @@ impl DetourNavMesh {
                     best = Some((dy, y, poly.area));
                 }
             }
-        }
+        });
         best.map(|(_, y, area)| (y, area))
     }
 
@@ -591,13 +652,13 @@ impl DetourNavMesh {
         let mut best: Option<(f32, NavPolyRef, [f32; 3], u8)> = None;
         for ty in min_ty..=max_ty {
             for tx in min_tx..=max_tx {
-                for tile in self.get_tiles_at_grid(tx, ty) {
+                self.for_each_tile_at_grid(tx, ty, |tile| {
                     if pos[0] + extents[0] < tile.bmin[0]
                         || pos[0] - extents[0] > tile.bmax[0]
                         || pos[2] + extents[2] < tile.bmin[2]
                         || pos[2] - extents[2] > tile.bmax[2]
                     {
-                        continue;
+                        return;
                     }
                     for (poly_idx, poly) in tile.polys.iter().enumerate() {
                         if !is_poly_passable_with_doors(poly, None, closed_doors, open_doors)
@@ -633,7 +694,7 @@ impl DetourNavMesh {
                             best = Some((score, cand_ref, cand_pos, poly.area));
                         }
                     }
-                }
+                });
             }
         }
         best.map(|(_, r, p, area)| (r, p, area))
@@ -667,8 +728,8 @@ impl DetourNavMesh {
     ) -> Option<NavMoveResult> {
         let (start_ref, start_clamped, _) =
             self.find_nearest_poly_with_doors(from, [2.0, 6.0, 2.0], closed_doors, open_doors)?;
-        let mut visited: Vec<NavPolyRef> = Vec::with_capacity(8);
-        visited.push(start_ref);
+        let mut visited = [start_ref; 16];
+        let mut visited_len = 1usize;
         let mut cur_ref = start_ref;
         let mut cur_xz = [start_clamped[0], start_clamped[2]];
 
@@ -772,7 +833,7 @@ impl DetourNavMesh {
                     hit_wall: true,
                 });
             };
-            if visited.contains(&next_ref) {
+            if visited[..visited_len].contains(&next_ref) {
                 let (_, cl_xz, _) = closest_point_on_poly_xz(to[0], to[2], cur_poly, &cur_tile.verts);
                 let y = interpolate_poly_y(cl_xz[0], cl_xz[1], cur_poly, &cur_tile.verts);
                 return Some(NavMoveResult {
@@ -782,7 +843,10 @@ impl DetourNavMesh {
                     hit_wall: true,
                 });
             }
-            visited.push(next_ref);
+            if visited_len < visited.len() {
+                visited[visited_len] = next_ref;
+                visited_len += 1;
+            }
             cur_ref = next_ref;
             cur_xz = exit_xz;
         }
@@ -874,9 +938,10 @@ impl DetourNavMesh {
         }
 
         let budget = max_nodes.clamp(16, 1024);
-        let mut tile_cache: HashMap<TileKey, Arc<NavTile>> = HashMap::new();
-        let mut nodes: HashMap<NavPolyRef, AStarNode> = HashMap::new();
-        let mut open = BinaryHeap::new();
+        let mut tile_cache: FxHashMap<TileKey, Arc<NavTile>> = fx_hash_map_with_capacity(8);
+        let mut nodes: FxHashMap<NavPolyRef, AStarNode> =
+            fx_hash_map_with_capacity(budget.min(64));
+        let mut open = BinaryHeap::with_capacity(budget.min(64));
 
         let h0 = dist_3d(start_pos, goal_pos);
         nodes.insert(
@@ -900,16 +965,16 @@ impl DetourNavMesh {
 
         while let Some(top) = open.pop() {
             let cur = top.poly;
-            let (cur_g, cur_pos, already_closed) = match nodes.get(&cur) {
-                Some(n) => (n.g, n.pos, n.closed),
+            let (cur_g, cur_pos) = match nodes.get_mut(&cur) {
+                Some(n) => {
+                    if n.closed {
+                        continue;
+                    }
+                    n.closed = true;
+                    (n.g, n.pos)
+                }
                 None => continue,
             };
-            if already_closed {
-                continue;
-            }
-            if let Some(n) = nodes.get_mut(&cur) {
-                n.closed = true;
-            }
             visited += 1;
 
             if cur == goal_ref {
@@ -1086,9 +1151,9 @@ impl DetourNavMesh {
                 if is_portal_blocked_by_closed_door(cand, closed_doors) {
                     let dx = fallback[0] - cand[0];
                     let dz = fallback[2] - cand[2];
-                    let len = dx.hypot(dz);
-                    if len > 0.75 {
-                        let backoff = 0.65 / len;
+                    let len_sq = dx * dx + dz * dz;
+                    if len_sq > 0.75 * 0.75 {
+                        let backoff = 0.65 / len_sq.sqrt();
                         cand[0] += dx * backoff;
                         cand[2] += dz * backoff;
                     }

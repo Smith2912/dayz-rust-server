@@ -98,6 +98,14 @@ impl ReceiveHistory {
             self.low = seq;
         }
         self.low = self.low.max(seq.saturating_sub(HISTORY_BITS - 1));
+        if shift == 1 {
+            self.recent[3] = (self.recent[3] << 1) | (self.recent[2] >> 63);
+            self.recent[2] = (self.recent[2] << 1) | (self.recent[1] >> 63);
+            self.recent[1] = (self.recent[1] << 1) | (self.recent[0] >> 63);
+            self.recent[0] = (self.recent[0] << 1) | 1;
+            self.newest = seq;
+            return;
+        }
         let old = self.recent;
         for (index, dest) in self.recent.iter_mut().enumerate() {
             *dest = 0;

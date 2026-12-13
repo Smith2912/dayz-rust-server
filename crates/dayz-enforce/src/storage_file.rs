@@ -2,6 +2,7 @@
 //! implementing `PlayersDbBackend` with magic/version/IEEE CRC-32 integrity checks,
 //! temp-file + `sync_all` + atomic rename durability, and SQLite DDL/DML export helpers.
 
+use crate::fast_hash::{FxHashMap, fx_hash_map_with_capacity, fx_hash_set_with_capacity};
 use crate::players_db::{
     BatchApplyReport, DB_VERSION_ID, DB_VERSION_STRUCTURE, DbBatchCommand, LoadBlobOutcome,
     LookupOutcome, MAX_CHARACTER_BLOB_BYTES, MAX_UID_CHARS, PlayerDbRow, PlayersDbBackend,
@@ -9,7 +10,6 @@ use crate::players_db::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
     fmt,
     fs::{self, File},
     io::Write,
@@ -91,8 +91,8 @@ impl From<StorageFileError> for PlayersDbError {
     }
 }
 
-const fn make_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn make_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -102,21 +102,53 @@ const fn make_crc32_table() -> [u32; 256] {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC32_TABLE: [u32; 256] = make_crc32_table();
+const CRC32_TABLES: [[u32; 256]; 8] = make_crc32_tables();
 
-/// Computes standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial) using a 256-entry LUT.
+/// Computes standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial) using Slice-by-8
+/// with a direct 1-byte LUT fast path for tiny (`< 16B`) buffers.
 #[inline]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
+    if bytes.len() < 16 {
+        for &byte in bytes {
+            let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
+        }
+        return !crc;
+    }
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &byte in rem {
         let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
     }
     !crc
 }
@@ -149,8 +181,9 @@ pub struct FilePlayersDb {
     dirty: bool,
     max_backups: usize,
     next_id: i64,
-    rows: HashMap<i64, PlayerDbRow>,
-    uid_index: HashMap<String, i64>,
+    rows: FxHashMap<i64, PlayerDbRow>,
+    uid_index: FxHashMap<String, i64>,
+    sorted_ids: Vec<i64>,
     scratch_buf: Vec<u8>,
 }
 
@@ -205,8 +238,9 @@ impl FilePlayersDb {
             dirty: false,
             max_backups: DEFAULT_MAX_PERSISTENCE_BACKUPS,
             next_id: 1,
-            rows: HashMap::new(),
-            uid_index: HashMap::new(),
+            rows: FxHashMap::default(),
+            uid_index: FxHashMap::default(),
+            sorted_ids: Vec::new(),
             scratch_buf: Vec::new(),
         })
     }
@@ -291,10 +325,8 @@ impl FilePlayersDb {
         buf.extend_from_slice(&self.next_id.to_le_bytes());
         buf.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
 
-        let mut sorted_rows: Vec<&PlayerDbRow> = self.rows.values().collect();
-        sorted_rows.sort_unstable_by_key(|r| r.id);
-
-        for row in sorted_rows {
+        for &id in &self.sorted_ids {
+            let row = self.rows.get(&id).expect("sorted_ids key present in rows");
             let uid_bytes = row.uid.as_bytes();
             if uid_bytes.is_empty() || uid_bytes.len() > MAX_UID_CHARS {
                 return Err(StorageFileError::Db(PlayersDbError::InvalidUid {
@@ -382,8 +414,9 @@ impl FilePlayersDb {
 
         let mut pos = 32usize;
         let body = &bytes[..payload_end];
-        let mut rows = HashMap::with_capacity(row_count);
-        let mut uid_index = HashMap::with_capacity(row_count);
+        let mut rows = fx_hash_map_with_capacity(row_count);
+        let mut uid_index = fx_hash_map_with_capacity(row_count);
+        let mut sorted_ids = Vec::with_capacity(row_count);
 
         for _ in 0..row_count {
             let id = read_i64(body, &mut pos)?;
@@ -458,6 +491,7 @@ impl FilePlayersDb {
                 });
             }
             uid_index.insert(uid.clone(), id);
+            sorted_ids.push(id);
             rows.insert(
                 id,
                 PlayerDbRow {
@@ -475,6 +509,7 @@ impl FilePlayersDb {
                 reason: "trailing bytes before CRC-32 footer",
             });
         }
+        sorted_ids.sort_unstable();
 
         Ok(Self {
             path,
@@ -486,6 +521,7 @@ impl FilePlayersDb {
             next_id,
             rows,
             uid_index,
+            sorted_ids,
             scratch_buf: Vec::new(),
         })
     }
@@ -544,9 +580,10 @@ impl FilePlayersDb {
             });
         }
 
-        let mut rows = HashMap::with_capacity(parsed.players.len());
-        let mut uid_index = HashMap::with_capacity(parsed.players.len());
-        let mut seen_ids = HashSet::with_capacity(parsed.players.len());
+        let mut rows = fx_hash_map_with_capacity(parsed.players.len());
+        let mut uid_index = fx_hash_map_with_capacity(parsed.players.len());
+        let mut seen_ids = fx_hash_set_with_capacity(parsed.players.len());
+        let mut sorted_ids = Vec::with_capacity(parsed.players.len());
         let mut max_id = 0i64;
 
         for rec in parsed.players {
@@ -593,6 +630,7 @@ impl FilePlayersDb {
 
             max_id = max_id.max(rec.id);
             uid_index.insert(uid.clone(), rec.id);
+            sorted_ids.push(rec.id);
             rows.insert(
                 rec.id,
                 PlayerDbRow {
@@ -604,11 +642,13 @@ impl FilePlayersDb {
             );
         }
 
+        sorted_ids.sort_unstable();
         let count = rows.len();
         self.db_version = (parsed.db_version[0], parsed.db_version[1]);
         self.next_id = parsed.next_id.max(max_id.saturating_add(1));
         self.rows = rows;
         self.uid_index = uid_index;
+        self.sorted_ids = sorted_ids;
         self.is_fresh_db = false;
         self.maybe_flush()?;
         Ok(count)
@@ -625,7 +665,7 @@ impl FilePlayersDb {
     /// Exports exact `.423` `DB_Versions` and `Players` SQLite DDL statements.
     pub fn export_sqlite_ddl(&self) -> String {
         format!(
-            "{}\nINSERT OR REPLACE INTO DB_Versions (Id, Structure) VALUES ({}, {});\n{}",
+            "{}\nINSERT OR REPLACE INTO DB_Versions (ID, Structure) VALUES ({}, {});\n{}\n",
             sql::CREATE_DB_VERSIONS_TABLE,
             self.db_version.0,
             self.db_version.1,
@@ -635,10 +675,9 @@ impl FilePlayersDb {
 
     /// Exports deterministic SQLite DML (`INSERT OR REPLACE INTO Players ...`) for all rows.
     pub fn export_sqlite_dml(&self) -> String {
-        let mut sorted_rows: Vec<&PlayerDbRow> = self.rows.values().collect();
-        sorted_rows.sort_unstable_by_key(|r| r.id);
         let mut out = String::new();
-        for row in sorted_rows {
+        for &id in &self.sorted_ids {
+            let row = self.rows.get(&id).expect("sorted_ids key present in rows");
             let alive_num = i32::from(row.alive);
             let escaped_uid = row.uid.replace('\'', "''");
             let data_sql = match &row.data {
@@ -707,6 +746,11 @@ impl PlayersDbBackend for FilePlayersDb {
             },
         );
         self.uid_index.insert(norm, id);
+        if self.sorted_ids.last().is_none_or(|&last| id > last) {
+            self.sorted_ids.push(id);
+        } else if let Err(pos) = self.sorted_ids.binary_search(&id) {
+            self.sorted_ids.insert(pos, id);
+        }
         self.maybe_flush()?;
         Ok(LookupOutcome::CreatedNew { id })
     }
@@ -742,7 +786,12 @@ impl PlayersDbBackend for FilePlayersDb {
             .get_mut(&id)
             .ok_or(PlayersDbError::PlayerIdNotFound { id })?;
         row.alive = true;
-        row.data = Some(data.to_vec());
+        if let Some(existing) = &mut row.data {
+            existing.clear();
+            existing.extend_from_slice(data);
+        } else {
+            row.data = Some(data.to_vec());
+        }
         self.maybe_flush()
     }
 
@@ -798,7 +847,12 @@ impl PlayersDbBackend for FilePlayersDb {
                         .get_mut(&i64::from(*player_id))
                         .expect("validated row exists");
                     row.alive = true;
-                    row.data = Some(data.clone());
+                    if let Some(existing) = &mut row.data {
+                        existing.clear();
+                        existing.extend_from_slice(data);
+                    } else {
+                        row.data = Some(data.clone());
+                    }
                     report.saved_count += 1;
                 }
                 DbBatchCommand::Kill { player_id } => {

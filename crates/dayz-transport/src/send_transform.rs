@@ -71,23 +71,14 @@ pub fn transform_send<B: SendCryptoBackend>(
     let state_bytes = state.to_le_bytes();
     buffer[length..hash_end].copy_from_slice(&state_bytes);
     *count = expanded;
-    let mut counter = u32::from_be_bytes(parameters.counter);
-    let mut offset = 0;
-    while offset < length {
-        let mut block = [0_u8; 16];
-        block[..4].copy_from_slice(&parameters.prefix);
-        block[4..12].copy_from_slice(&state_bytes);
-        block[12..].copy_from_slice(&counter.to_be_bytes());
-        counter = counter.wrapping_add(1);
-        let result = backend.encrypt_block(&mut block);
-        if result.status < 0 || result.bytes != 16 {
-            return Ok(6);
-        }
-        let size = (length - offset).min(16);
-        for (byte, key) in buffer[offset..offset + size].iter_mut().zip(block) {
-            *byte ^= key;
-        }
-        offset += size;
+    let counter = u32::from_be_bytes(parameters.counter);
+    if !backend.xor_ctr_stream(
+        parameters.prefix,
+        state_bytes,
+        counter,
+        &mut buffer[..length],
+    ) {
+        return Ok(6);
     }
     let (message, tail) = buffer.split_at_mut(hash_end);
     let mac: &mut [u8; 32] = (&mut tail[..32])

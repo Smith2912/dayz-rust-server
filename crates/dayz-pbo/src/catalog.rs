@@ -6,6 +6,7 @@
 
 use crate::{
     bisign::{BikeyAllowlist, BisignError, BisignMetadata, MAX_BISIGN_FILE_BYTES},
+    fast_hash::{FxHashMap, FxHashSet},
     wire::{MAX_PBO_ENTRY_COUNT, PboChallengeEntry, PboChallengeMessage, PboPayloadError},
 };
 use sha1::{Digest, Sha1};
@@ -14,7 +15,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{self, File},
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -26,7 +27,7 @@ pub const DEFAULT_MAX_PBO_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_FULL_VERIFY_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_PARALLEL_SCAN_THRESHOLD: usize = 8;
 pub const DEFAULT_MAX_MOD_KEYS: usize = 512;
-const PBO_IO_SCRATCH_BYTES: usize = 64 * 1024;
+const PBO_IO_SCRATCH_BYTES: usize = 256 * 1024;
 const PBO_METHOD_CPRS: u32 = 0x4370_7273;
 const MAX_HASH3_MEMBER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONFIG_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
@@ -264,8 +265,32 @@ pub(crate) fn format_bank_prefix(prefix: &str) -> String {
     out
 }
 
+/// Normalizes a bank prefix into lowercase `[QFBank+0x38]` form (`/` -> `\`, trailing `\`)
+/// on a stack buffer (`<= 256` bytes) without heap allocation when possible.
 #[inline]
-fn is_ebo_filename(name: &str) -> bool {
+pub(crate) fn with_normalized_bank_prefix<R>(prefix: &str, f: impl FnOnce(&str) -> R) -> R {
+    let trimmed = prefix.trim_end_matches(['/', '\\']);
+    let out_len = trimmed.len() + 1;
+    if out_len <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
+            *dst = if src == b'/' {
+                b'\\'
+            } else {
+                src.to_ascii_lowercase()
+            };
+        }
+        buf[trimmed.len()] = b'\\';
+        if let Ok(s) = std::str::from_utf8(&buf[..out_len]) {
+            return f(s);
+        }
+    }
+    let owned = format_bank_prefix(prefix).to_ascii_lowercase();
+    f(&owned)
+}
+
+#[inline]
+pub(crate) fn is_ebo_filename(name: &str) -> bool {
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".ebo")
 }
 
@@ -392,11 +417,10 @@ fn verify_stream_sha1_with_scratch(
 ) -> Result<(), PboScanError> {
     file.seek(SeekFrom::Start(0))?;
     hasher.reset();
-    let mut reader = BufReader::with_capacity(scratch.len(), file);
     let mut remaining = file_len - PBO_TRAILER_LEN as u64;
     while remaining > 0 {
         let to_read = (remaining as usize).min(scratch.len());
-        reader.read_exact(&mut scratch[..to_read])?;
+        file.read_exact(&mut scratch[..to_read])?;
         hasher.update(&scratch[..to_read]);
         remaining -= to_read as u64;
     }
@@ -504,20 +528,38 @@ fn decompress_pbo_lzss(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Op
                 let b1 = *data.get(ip + 1)? as usize;
                 ip += 2;
                 let rpos = b0 | ((b1 & 0xF0) << 4);
-                let rlen = (b1 & 0x0F) + 3;
+                let rlen = ((b1 & 0x0F) + 3).min(expected_len - out.len());
                 if rpos == 0 {
                     return None;
                 }
-                for _ in 0..rlen {
-                    if out.len() >= expected_len {
-                        break;
-                    }
-                    let byte = if rpos <= out.len() {
-                        out[out.len() - rpos]
+                if rpos <= out.len() {
+                    let cur = out.len();
+                    if rpos >= rlen {
+                        let start = cur - rpos;
+                        out.extend_from_within(start..start + rlen);
+                    } else if rpos == 1 {
+                        let byte = out[cur - 1];
+                        out.resize(cur + rlen, byte);
                     } else {
-                        b' '
-                    };
-                    out.push(byte);
+                        let base = cur - rpos;
+                        let mut copied = 0usize;
+                        let mut avail = rpos;
+                        while copied < rlen {
+                            let chunk = (rlen - copied).min(avail);
+                            out.extend_from_within(base..base + chunk);
+                            copied += chunk;
+                            avail += chunk;
+                        }
+                    }
+                } else {
+                    for _ in 0..rlen {
+                        let byte = if rpos <= out.len() {
+                            out[out.len() - rpos]
+                        } else {
+                            b' '
+                        };
+                        out.push(byte);
+                    }
                 }
             }
         }
@@ -890,16 +932,30 @@ fn compute_pbo_prefix_and_hash3(
     pbo_name: &str,
     file: &mut File,
     file_size: u64,
+    verify_full_sha1: Option<&[u8; PBO_SHA1_LEN]>,
     hasher: &mut Sha1,
     io_scratch: &mut Vec<u8>,
-) -> PboContentScan {
+) -> Result<PboContentScan, PboScanError> {
     let Ok(archive) = crate::Archive::parse_header_from_reader(file) else {
-        return PboContentScan {
+        if let Some(expected_sha1) = verify_full_sha1 {
+            if io_scratch.len() < PBO_IO_SCRATCH_BYTES {
+                io_scratch.resize(PBO_IO_SCRATCH_BYTES, 0);
+            }
+            verify_stream_sha1_with_scratch(
+                pbo_name,
+                file,
+                file_size,
+                expected_sha1,
+                hasher,
+                io_scratch,
+            )?;
+        }
+        return Ok(PboContentScan {
             bank_prefix: extract_bank_prefix_from_reader(pbo_name, file),
             hash3: None,
             cfg_patches_addons: Vec::new(),
             wrp_paths: Vec::new(),
-        };
+        });
     };
     let bank_prefix = archive
         .properties
@@ -955,21 +1011,108 @@ fn compute_pbo_prefix_and_hash3(
     }
 
     if matched.is_empty() {
+        if let Some(expected_sha1) = verify_full_sha1 {
+            if io_scratch.len() < PBO_IO_SCRATCH_BYTES {
+                io_scratch.resize(PBO_IO_SCRATCH_BYTES, 0);
+            }
+            verify_stream_sha1_with_scratch(
+                pbo_name,
+                file,
+                file_size,
+                expected_sha1,
+                hasher,
+                io_scratch,
+            )?;
+        }
         hasher.reset();
         hasher.update(HASH3_NOTHING_BYTES);
         let digest: [u8; PBO_SHA1_LEN] = hasher.finalize_reset().into();
-        return PboContentScan {
+        return Ok(PboContentScan {
             bank_prefix,
             hash3: Some(digest),
             cfg_patches_addons,
             wrp_paths,
-        };
+        });
     }
     matched.sort_by_key(|&idx| (archive.entries[idx].file_offset, idx));
+
+    // Fast fused single-pass path: when verifying full-file SHA-1 and all hash3 members are
+    // uncompressed, bounded, and strictly ascending inside `0..file_size - 21`, read the file
+    // ONCE and feed both `full_hasher` and `hash3_hasher` from the same L2-resident scratch chunks.
+    if let Some(expected_sha1) = verify_full_sha1 {
+        let payload_limit = file_size - PBO_TRAILER_LEN as u64;
+        let mut prev_end = 0u64;
+        let can_fuse = matched.iter().all(|&idx| {
+            let entry = &archive.entries[idx];
+            let stored_len = entry.stored_size as usize;
+            let orig_len = entry.original_size as usize;
+            let start = entry.file_offset as u64;
+            let end = start.saturating_add(entry.stored_size as u64);
+            let ok = entry.method == 0
+                && stored_len <= MAX_HASH3_MEMBER_BYTES
+                && orig_len <= MAX_HASH3_MEMBER_BYTES
+                && start >= prev_end
+                && end <= payload_limit;
+            prev_end = end;
+            ok
+        });
+        if can_fuse {
+            if io_scratch.len() < PBO_IO_SCRATCH_BYTES {
+                io_scratch.resize(PBO_IO_SCRATCH_BYTES, 0);
+            }
+            file.seek(SeekFrom::Start(0))?;
+            hasher.reset();
+            let mut hash3_hasher = Sha1::new();
+            let mut file_pos = 0u64;
+            let mut m_idx = 0usize;
+            while file_pos < payload_limit {
+                let to_read = ((payload_limit - file_pos) as usize).min(io_scratch.len());
+                file.read_exact(&mut io_scratch[..to_read])?;
+                let chunk = &io_scratch[..to_read];
+                hasher.update(chunk);
+
+                let chunk_start = file_pos;
+                let chunk_end = file_pos + to_read as u64;
+                while m_idx < matched.len() {
+                    let entry = &archive.entries[matched[m_idx]];
+                    let e_start = entry.file_offset as u64;
+                    if e_start >= chunk_end {
+                        break;
+                    }
+                    let e_end = e_start + u64::from(entry.stored_size);
+                    if e_end > chunk_start {
+                        let ov_start = (e_start.max(chunk_start) - chunk_start) as usize;
+                        let ov_end = (e_end.min(chunk_end) - chunk_start) as usize;
+                        hash3_hasher.update(&chunk[ov_start..ov_end]);
+                    }
+                    if e_end <= chunk_end {
+                        m_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                file_pos = chunk_end;
+            }
+            let actual: [u8; PBO_SHA1_LEN] = hasher.finalize_reset().into();
+            if &actual != expected_sha1 {
+                return Err(PboScanError::FooterChecksumMismatch {
+                    name: pbo_name.to_owned(),
+                });
+            }
+            let hash3_digest: [u8; PBO_SHA1_LEN] = hash3_hasher.finalize().into();
+            return Ok(PboContentScan {
+                bank_prefix,
+                hash3: Some(hash3_digest),
+                cfg_patches_addons,
+                wrp_paths,
+            });
+        }
+    }
 
     hasher.reset();
     let mut comp_buf = Vec::new();
     let mut decomp_buf = Vec::new();
+    let mut hash3_ok = true;
     for idx in matched {
         let entry = &archive.entries[idx];
         let stored_len = entry.stored_size as usize;
@@ -979,20 +1122,12 @@ fn compute_pbo_prefix_and_hash3(
             || orig_len > MAX_HASH3_MEMBER_BYTES
             || end > file_size
         {
-            return PboContentScan {
-                bank_prefix,
-                hash3: None,
-                cfg_patches_addons,
-                wrp_paths,
-            };
+            hash3_ok = false;
+            break;
         }
         if file.seek(SeekFrom::Start(entry.file_offset as u64)).is_err() {
-            return PboContentScan {
-                bank_prefix,
-                hash3: None,
-                cfg_patches_addons,
-                wrp_paths,
-            };
+            hash3_ok = false;
+            break;
         }
         match entry.method {
             0 => {
@@ -1003,54 +1138,59 @@ fn compute_pbo_prefix_and_hash3(
                 while remaining > 0 {
                     let chunk = remaining.min(io_scratch.len());
                     if file.read_exact(&mut io_scratch[..chunk]).is_err() {
-                        return PboContentScan {
-                            bank_prefix,
-                            hash3: None,
-                            cfg_patches_addons,
-                            wrp_paths,
-                        };
+                        hash3_ok = false;
+                        break;
                     }
                     hasher.update(&io_scratch[..chunk]);
                     remaining -= chunk;
+                }
+                if !hash3_ok {
+                    break;
                 }
             }
             PBO_METHOD_CPRS => {
                 comp_buf.resize(stored_len, 0);
                 if file.read_exact(&mut comp_buf).is_err() {
-                    return PboContentScan {
-                        bank_prefix,
-                        hash3: None,
-                        cfg_patches_addons,
-                        wrp_paths,
-                    };
+                    hash3_ok = false;
+                    break;
                 }
                 if decompress_pbo_lzss(&comp_buf, orig_len, &mut decomp_buf).is_none() {
-                    return PboContentScan {
-                        bank_prefix,
-                        hash3: None,
-                        cfg_patches_addons,
-                        wrp_paths,
-                    };
+                    hash3_ok = false;
+                    break;
                 }
                 hasher.update(&decomp_buf);
             }
             _ => {
-                return PboContentScan {
-                    bank_prefix,
-                    hash3: None,
-                    cfg_patches_addons,
-                    wrp_paths,
-                };
+                hash3_ok = false;
+                break;
             }
         }
     }
-    let digest: [u8; PBO_SHA1_LEN] = hasher.finalize_reset().into();
-    PboContentScan {
+    let hash3 = if hash3_ok {
+        Some(hasher.finalize_reset().into())
+    } else {
+        hasher.reset();
+        None
+    };
+    if let Some(expected_sha1) = verify_full_sha1 {
+        if io_scratch.len() < PBO_IO_SCRATCH_BYTES {
+            io_scratch.resize(PBO_IO_SCRATCH_BYTES, 0);
+        }
+        verify_stream_sha1_with_scratch(
+            pbo_name,
+            file,
+            file_size,
+            expected_sha1,
+            hasher,
+            io_scratch,
+        )?;
+    }
+    Ok(PboContentScan {
         bank_prefix,
-        hash3: Some(digest),
+        hash3,
         cfg_patches_addons,
         wrp_paths,
-    }
+    })
 }
 
 struct ScannedPboMeta {
@@ -1106,9 +1246,7 @@ fn read_pbo_footer_and_optionally_verify(
         });
     }
     let footer_sha1 = extract_pbo_footer_sha1_from_reader(pbo_name, &mut file, file_size)?;
-    let content = compute_pbo_prefix_and_hash3(pbo_name, &mut file, file_size, hasher, io_scratch);
-    let mut full_sha1_verified = false;
-    if config.verify_full_sha1 {
+    let verify_full = if config.verify_full_sha1 {
         if file_size > config.max_full_verify_bytes {
             return Err(PboScanError::PboTooLarge {
                 name: pbo_name.to_owned(),
@@ -1116,20 +1254,22 @@ fn read_pbo_footer_and_optionally_verify(
                 actual: file_size,
             });
         }
-        verify_stream_sha1_with_scratch(
-            pbo_name,
-            &mut file,
-            file_size,
-            &footer_sha1,
-            hasher,
-            io_scratch,
-        )?;
-        full_sha1_verified = true;
-    }
+        Some(&footer_sha1)
+    } else {
+        None
+    };
+    let content = compute_pbo_prefix_and_hash3(
+        pbo_name,
+        &mut file,
+        file_size,
+        verify_full,
+        hasher,
+        io_scratch,
+    )?;
     Ok(ScannedPboMeta {
         file_size,
         footer_sha1,
-        full_sha1_verified,
+        full_sha1_verified: verify_full.is_some(),
         bank_prefix: content.bank_prefix,
         hash3: content.hash3,
         cfg_patches_addons: content.cfg_patches_addons,
@@ -1287,12 +1427,12 @@ pub struct ServerRootWithModsScan {
 #[derive(Debug, Clone, Default)]
 pub struct PboCatalog {
     entries: Vec<PboCatalogEntry>,
-    by_name: HashMap<String, usize>,
-    by_relative_path: HashMap<String, usize>,
-    by_bank_prefix: HashMap<String, Vec<usize>>,
-    source_paths: HashMap<String, PathBuf>,
-    server_only_pbos: HashSet<String>,
-    server_only_relative_paths: HashSet<String>,
+    by_name: FxHashMap<String, usize>,
+    by_relative_path: FxHashMap<String, usize>,
+    by_bank_prefix: FxHashMap<String, Vec<usize>>,
+    source_paths: FxHashMap<String, PathBuf>,
+    server_only_pbos: FxHashSet<String>,
+    server_only_relative_paths: FxHashSet<String>,
     mods_loaded: Vec<LoadedModSummary>,
     follow_symlinks: bool,
 }
@@ -1720,32 +1860,104 @@ impl PboCatalog {
         self.by_name.get(canonical).map(|&idx| &self.entries[idx])
     }
 
-    pub fn get_by_name(&self, query: &str) -> Option<&PboCatalogEntry> {
-        if !is_safe_relative_pbo_path(query) {
-            return None;
-        }
-        with_normalized_pbo_name(query, |norm| {
+    #[inline]
+    fn lookup_normalized_path(
+        &self,
+        norm: &str,
+        has_sep: bool,
+        last_sep: usize,
+    ) -> Option<&PboCatalogEntry> {
+        if has_sep {
+            // `by_name` keys are bare filenames (never contain '/'), so probe `by_relative_path`
+            // directly first and fall back to the basename in `by_name`.
+            if let Some(&idx) = self.by_relative_path.get(norm) {
+                return Some(&self.entries[idx]);
+            }
+            let base = &norm[last_sep + 1..];
+            if let Some(&idx) = self.by_name.get(base) {
+                return Some(&self.entries[idx]);
+            }
+            None
+        } else {
             if let Some(&idx) = self.by_name.get(norm) {
                 return Some(&self.entries[idx]);
             }
             if let Some(&idx) = self.by_relative_path.get(norm) {
                 return Some(&self.entries[idx]);
             }
-            if let Some(base) = norm.rsplit('/').next()
-                && let Some(&idx) = self.by_name.get(base)
-            {
-                return Some(&self.entries[idx]);
-            }
             None
-        })
+        }
+    }
+
+    pub fn get_by_name(&self, query: &str) -> Option<&PboCatalogEntry> {
+        let bytes = query.as_bytes();
+        if bytes.is_empty() || bytes[0] == b'/' || bytes[0] == b'\\' {
+            return None;
+        }
+        // Single-pass safety check + ASCII normalization onto stack without heap allocation.
+        if bytes.len() <= 256 {
+            let mut buf = [0u8; 256];
+            let mut has_sep = false;
+            let mut last_sep = 0usize;
+            let mut seg_len = 0usize;
+            let mut seg_all_dots = true;
+            let mut needs_norm = false;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == 0 {
+                    return None;
+                }
+                if b == b'/' || b == b'\\' {
+                    if seg_len == 0 || (seg_all_dots && seg_len <= 2) {
+                        return None;
+                    }
+                    if b == b'\\' {
+                        needs_norm = true;
+                    }
+                    buf[i] = b'/';
+                    has_sep = true;
+                    last_sep = i;
+                    seg_len = 0;
+                    seg_all_dots = true;
+                } else {
+                    let norm_b = if b.is_ascii_uppercase() {
+                        needs_norm = true;
+                        b + 32
+                    } else {
+                        b
+                    };
+                    buf[i] = norm_b;
+                    seg_len += 1;
+                    if b != b'.' {
+                        seg_all_dots = false;
+                    }
+                }
+            }
+            if seg_len == 0 || (seg_all_dots && seg_len <= 2) {
+                return None;
+            }
+            let norm = if !needs_norm {
+                query
+            } else {
+                std::str::from_utf8(&buf[..bytes.len()]).ok()?
+            };
+            return self.lookup_normalized_path(norm, has_sep, last_sep);
+        }
+        if !is_safe_relative_pbo_path(query) {
+            return None;
+        }
+        let owned = normalize_pbo_name(query);
+        let last_sep = owned.rfind('/');
+        self.lookup_normalized_path(&owned, last_sep.is_some(), last_sep.unwrap_or(0))
     }
 
     /// Case-insensitive `_stricmp` lookup by `[QFBank+0x38]` `bank_prefix` (`0x140B1E860`).
     ///
     /// Prefers non-server-only entries when multiple archives share a prefix.
     pub fn get_by_bank_prefix(&self, bank_prefix: &str) -> Option<&PboCatalogEntry> {
-        let key = format_bank_prefix(bank_prefix).to_ascii_lowercase();
-        let indices = self.by_bank_prefix.get(&key)?;
+        let indices = self.get_all_indices_by_bank_prefix(bank_prefix);
+        if indices.is_empty() {
+            return None;
+        }
         indices
             .iter()
             .map(|&idx| &self.entries[idx])
@@ -1753,13 +1965,23 @@ impl PboCatalog {
             .or_else(|| indices.first().map(|&idx| &self.entries[idx]))
     }
 
+    /// Zero-allocation slice lookup of entry indices sharing `bank_prefix`.
+    #[inline]
+    pub(crate) fn get_all_indices_by_bank_prefix(&self, bank_prefix: &str) -> &[usize] {
+        with_normalized_bank_prefix(bank_prefix, |key| {
+            self.by_bank_prefix
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        })
+    }
+
     /// Returns all catalog entries sharing `bank_prefix` (case-insensitive `_stricmp` lookup).
     pub fn get_all_by_bank_prefix(&self, bank_prefix: &str) -> Vec<&PboCatalogEntry> {
-        let key = format_bank_prefix(bank_prefix).to_ascii_lowercase();
-        self.by_bank_prefix
-            .get(&key)
-            .map(|indices| indices.iter().map(|&idx| &self.entries[idx]).collect())
-            .unwrap_or_default()
+        self.get_all_indices_by_bank_prefix(bank_prefix)
+            .iter()
+            .map(|&idx| &self.entries[idx])
+            .collect()
     }
 
     /// Returns metadata describing `-mod=` and `-serverMod=` directories loaded into this catalog.
@@ -1770,10 +1992,13 @@ impl PboCatalog {
     /// Returns `true` when `entry` belongs to `-serverMod=` (server-only).
     #[inline]
     pub fn is_entry_server_only(&self, entry: &PboCatalogEntry) -> bool {
-        let rel_key = normalize_pbo_name(&entry.relative_path);
-        self.server_only_relative_paths.contains(&rel_key)
-            || (self.server_only_relative_paths.is_empty()
-                && self.server_only_pbos.contains(&entry.canonical_name))
+        if self.server_only_relative_paths.is_empty() {
+            return !self.server_only_pbos.is_empty()
+                && self.server_only_pbos.contains(&entry.canonical_name);
+        }
+        with_normalized_pbo_name(&entry.relative_path, |rel_key| {
+            self.server_only_relative_paths.contains(rel_key)
+        })
     }
 
     /// Returns `true` when `canonical_name` belongs exclusively to `-serverMod=` (server-only).
@@ -1785,11 +2010,12 @@ impl PboCatalog {
     /// Returns the filesystem path recorded for `pbo_name`, if scanned from disk.
     pub fn source_path(&self, pbo_name: &str) -> Option<&Path> {
         let entry = self.get_by_name(pbo_name)?;
-        let rel_key = normalize_pbo_name(&entry.relative_path);
-        self.source_paths
-            .get(&rel_key)
-            .or_else(|| self.source_paths.get(&entry.canonical_name))
-            .map(PathBuf::as_path)
+        with_normalized_pbo_name(&entry.relative_path, |rel_key| {
+            self.source_paths
+                .get(rel_key)
+                .or_else(|| self.source_paths.get(&entry.canonical_name))
+                .map(PathBuf::as_path)
+        })
     }
 
     /// Reads an uncompressed member (`config.bin`, `mission.c`, `$PBOPREFIX$`, etc.)

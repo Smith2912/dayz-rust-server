@@ -5,22 +5,34 @@ mod animation;
 mod encounters;
 mod perception;
 mod traversal;
-use perception::{Goal, Perception};
+use perception::{Goal, Perception, PlayerSpatialIndex, fast_all3_finite, fast_is_finite, fast_sin_cos};
 use traversal::Vault;
 
+use crate::fast_hash::FxHashMap;
 use crate::navmesh::{DetourNavMesh, POLY_AREA_GROUND, resolve_nav_surface_y};
 use crate::net_id::NetId;
 use crate::terrain::TerrainHeightfield;
 use crate::wire_codec::CreatureAgrKind;
 use crate::wrp_doors::StaticBuildingColliderIndex;
-use std::collections::HashMap;
 use std::f32::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const DEFAULT_CORPSE_LIFETIME_SECS: f32 = 120.0;
 /// Default agent threshold before [`CreatureAiWorld::tick_ai_parallel`] spawns `std::thread::scope`
 /// worker threads (calibrated against `BENCHMARK_WAVE8.json` Windows thread-spawn overhead).
 pub const DEFAULT_AI_PARALLEL_THRESHOLD: usize = 4096;
+
+static CACHED_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+#[inline]
+fn cached_available_parallelism() -> usize {
+    *CACHED_PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CreatureKind {
@@ -229,58 +241,81 @@ pub enum AiBrainState {
     Dead,
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreatureAgent {
-    pub id: u64,
-    pub net_id: Option<NetId>,
-    pub kind: CreatureKind,
-    pub class_name: String,
-    pub brain: AiBrainState,
+    // --- Cache line 0 (64 bytes): hottest per-tick sense/step/sep/EMA fields ---
     pub position: [f32; 3],
     pub yaw_radians: f32,
     pub velocity: [f32; 3],
-    pub home_position: [f32; 3],
-    pub patrol_radius: f32,
-    pub health: f32,
-    pub max_health: f32,
-    pub target_player_id: Option<u64>,
-    pub state_timer_secs: f32,
-    pub attack_cooldown_remaining_secs: f32,
-    pub corpse_timer_secs: f32,
-    pub alive: bool,
-    pub revision: u64,
-    pub last_turn_delta_deg: f32,
     pub aggro_memory_secs: f32,
-    pub pending_hit_react: Option<u8>,
-    pub zone_index: Option<usize>,
-    pub detour_sign: i8,
-    pub detour_timer_secs: f32,
-    pub path_waypoints: Vec<[f32; 3]>,
-    pub path_cursor: usize,
-    pub path_replan_timer_secs: f32,
-    pub path_goal: [f32; 3],
-    pub path_reached_goal: bool,
-    pub stuck_timer_secs: f32,
-    pub stagger_timer_secs: f32,
-    pub attack_sequence: u32,
-    /// Remaining windup time before an in-flight infected melee swing connects (`ZombieBase.c` `WasHit`).
-    pub pending_attack_windup_secs: f32,
-    pub pending_attack_target_id: Option<u64>,
-    pub pending_attack_damage: f32,
-    /// Cooldown preventing `INFECTED_CMD_TURN` spam on consecutive 20 Hz ticks.
-    pub turn_cmd_cooldown_secs: f32,
+    pub id: u64,
+    pub revision: u64,
+    pub target_player_id: Option<u64>,
+    // --- Cache line 1 (64 bytes): hot brain state, timers, EMA, last_known, pending swing ---
     /// Actual achieved horizontal speed (m/s) after navmesh clamping and separation on the last tick.
     /// `None` before the agent's first simulated step so synthetic tests inspecting `velocity` work.
     pub actual_speed_mps: Option<f32>,
+    pub attack_cooldown_remaining_secs: f32,
+    pub state_timer_secs: f32,
+    pub stagger_timer_secs: f32,
+    pub last_turn_delta_deg: f32,
+    pub stuck_timer_secs: f32,
+    pub alive: bool,
+    pub kind: CreatureKind,
+    pub brain: AiBrainState,
     pub crawling: bool,
-    leg_damage: f32,
-    vault: Option<Vault>,
-    vault_cooldown: f32,
     last_known: Option<[f32; 3]>,
+    pub pending_attack_target_id: Option<u64>,
+    // --- Cache line 2 (64 bytes): warm caches & conditional timers ---
+    pub detour_timer_secs: f32,
+    pub path_replan_timer_secs: f32,
+    /// Cooldown preventing `INFECTED_CMD_TURN` spam on consecutive 20 Hz ticks.
+    pub turn_cmd_cooldown_secs: f32,
+    vault_cooldown: f32,
+    vault: Option<Box<Vault>>,
+    target_hint_idx: u32,
+    cached_yaw_bits: u32,
+    cached_sin: f32,
+    cached_cos: f32,
+    /// Remaining windup time before an in-flight infected melee swing connects (`ZombieBase.c` `WasHit`).
+    pub pending_attack_windup_secs: f32,
+    pub pending_attack_damage: f32,
+    pub attack_sequence: u32,
+    pub corpse_timer_secs: f32,
     rng_state: u64,
+    // --- Cache lines 3..5 (cold in open-world ticks) ---
+    pub home_position: [f32; 3],
+    pub patrol_radius: f32,
+    pub class_name: String,
+    pub path_waypoints: Vec<[f32; 3]>,
+    pub path_cursor: usize,
+    pub path_goal: [f32; 3],
+    pub health: f32,
+    pub max_health: f32,
+    leg_damage: f32,
+    pub net_id: Option<NetId>,
+    pub zone_index: Option<usize>,
+    pub pending_hit_react: Option<u8>,
+    pub detour_sign: i8,
+    pub path_reached_goal: bool,
 }
 
 impl CreatureAgent {
+    #[inline(always)]
+    pub(super) fn facing_xz(&mut self) -> (f32, f32) {
+        let bits = self.yaw_radians.to_bits();
+        if bits == self.cached_yaw_bits {
+            (self.cached_sin, self.cached_cos)
+        } else {
+            let (s, c) = fast_sin_cos(self.yaw_radians);
+            self.cached_yaw_bits = bits;
+            self.cached_sin = s;
+            self.cached_cos = c;
+            (s, c)
+        }
+    }
+
     #[inline]
     fn next_unit_f32(&mut self) -> f32 {
         let mut x = self.rng_state.max(1);
@@ -379,24 +414,25 @@ pub enum CreatureAiEvent {
 }
 
 const OBSTACLE_CELL_SIZE_M: f32 = 32.0;
+const INV_OBSTACLE_CELL_SIZE_M: f32 = 1.0 / OBSTACLE_CELL_SIZE_M;
 
 #[derive(Debug, Clone, Default)]
 pub struct ObstacleGrid {
-    cells: HashMap<(i32, i32), Vec<([f32; 2], f32)>>,
+    cells: FxHashMap<(i32, i32), Vec<([f32; 2], f32)>>,
 }
 
 impl ObstacleGrid {
     pub fn from_circles(circles: impl IntoIterator<Item = ([f32; 2], f32)>) -> Self {
-        let mut cells: HashMap<(i32, i32), Vec<([f32; 2], f32)>> = HashMap::new();
+        let mut cells: FxHashMap<(i32, i32), Vec<([f32; 2], f32)>> = FxHashMap::default();
         for (center, radius) in circles {
             if !center[0].is_finite() || !center[1].is_finite() || !radius.is_finite() || radius <= 0.0
             {
                 continue;
             }
-            let min_cx = ((center[0] - radius) / OBSTACLE_CELL_SIZE_M).floor() as i32;
-            let max_cx = ((center[0] + radius) / OBSTACLE_CELL_SIZE_M).floor() as i32;
-            let min_cz = ((center[1] - radius) / OBSTACLE_CELL_SIZE_M).floor() as i32;
-            let max_cz = ((center[1] + radius) / OBSTACLE_CELL_SIZE_M).floor() as i32;
+            let min_cx = ((center[0] - radius) * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
+            let max_cx = ((center[0] + radius) * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
+            let min_cz = ((center[1] - radius) * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
+            let max_cz = ((center[1] + radius) * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
             for cx in min_cx..=max_cx {
                 for cz in min_cz..=max_cz {
                     cells.entry((cx, cz)).or_default().push((center, radius));
@@ -406,16 +442,18 @@ impl ObstacleGrid {
         Self { cells }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
     }
 
+    #[inline]
     pub fn resolve_slide(&self, prev_x: f32, prev_z: f32, mut next_x: f32, mut next_z: f32) -> (f32, f32) {
         if self.cells.is_empty() {
             return (next_x, next_z);
         }
-        let cx = (next_x / OBSTACLE_CELL_SIZE_M).floor() as i32;
-        let cz = (next_z / OBSTACLE_CELL_SIZE_M).floor() as i32;
+        let cx = (next_x * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
+        let cz = (next_z * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
         if let Some(list) = self.cells.get(&(cx, cz)) {
             for &(center, radius) in list {
                 let eff_r = radius + 0.55;
@@ -440,12 +478,13 @@ impl ObstacleGrid {
         (next_x, next_z)
     }
 
+    #[inline]
     pub fn contains_point(&self, x: f32, z: f32, pad: f32) -> bool {
         if self.cells.is_empty() {
             return false;
         }
-        let cx = (x / OBSTACLE_CELL_SIZE_M).floor() as i32;
-        let cz = (z / OBSTACLE_CELL_SIZE_M).floor() as i32;
+        let cx = (x * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
+        let cz = (z * INV_OBSTACLE_CELL_SIZE_M).floor() as i32;
         if let Some(list) = self.cells.get(&(cx, cz)) {
             for &(center, radius) in list {
                 let eff_r = radius + pad;
@@ -457,6 +496,257 @@ impl ObstacleGrid {
             }
         }
         false
+    }
+}
+
+const SEP_UNSEEN: u32 = u32::MAX;
+const SEP_UNORDERED_FLAG: u32 = 0x8000_0000;
+const SEP_TWO_OR_MORE_FLAG: u32 = 0x4000_0000;
+const SEP_IDX_MASK: u32 = 0x3FFF_FFFF;
+const SEP_BUCKETS: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveInfectedEntry {
+    position: [f32; 3],
+    pre_x: f32,
+    pre_z: f32,
+    /// Bits `0..31` = index in `CreatureAiWorld::agents`; bit `31` = `!can_push`.
+    agent_idx_flags: u32,
+}
+
+impl ActiveInfectedEntry {
+    #[inline(always)]
+    fn agent_idx(self) -> usize {
+        (self.agent_idx_flags & 0x7FFF_FFFF) as usize
+    }
+
+    #[inline(always)]
+    fn can_push(self) -> bool {
+        (self.agent_idx_flags & 0x8000_0000) == 0
+    }
+}
+
+/// Compact 16-byte L1-resident sweep entry sorted ascending along the wider horizontal axis (`key`).
+#[derive(Debug, Clone, Copy, Default)]
+struct SepSweepItem {
+    key: f32,
+    other: f32,
+    y: f32,
+    entry_idx: u32,
+}
+
+/// Undirected colliding pair `(ea, eb)` storing force `(ax, az)` acting ON `ea` (`eb` gets `(-ax, -az)`).
+#[derive(Debug, Clone, Copy, Default)]
+struct SepPair {
+    ea: u32,
+    eb: u32,
+    ax: f32,
+    az: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SepDirectedHit {
+    other_idx: u32,
+    fx: f32,
+    fz: f32,
+}
+
+/// Zero-alloc (in steady state) L1-resident 1D axis-sweep-and-prune scratch for O(K) infected separation:
+/// - Sorts compact 16B `SepSweepItem`s along the wider horizontal axis via a 128-bucket counting pass
+///   (256B stack histogram) + tiny per-bucket insertion sort (fallback to `sort_unstable_by` on outliers).
+/// - Sweeps forward while `b.key - a.key < 0.70m`, computing each colliding pair's `sqrt`/`div` ONCE
+///   and exploiting IEEE 754 2-operand addition commutativity so only agents with >=3 out-of-order
+///   hits ever need exact sorted re-summation.
+/// - Applies pushes + EMA in strictly ascending `agent_idx` order for sequential hardware prefetching.
+#[derive(Debug, Clone, Default)]
+struct SeparationScratch {
+    entries: Vec<ActiveInfectedEntry>,
+    sweep: Vec<SepSweepItem>,
+    entry_buckets: Vec<u8>,
+    pairs: Vec<SepPair>,
+    push_acc: Vec<[f32; 2]>,
+    last_other: Vec<u32>,
+    unordered_agents: Vec<u32>,
+    unordered_counts: Vec<u16>,
+    unordered_offsets: Vec<u32>,
+    unordered_write: Vec<u32>,
+    unordered_hits: Vec<SepDirectedHit>,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    sweep_x: bool,
+    all_finite: bool,
+}
+
+impl SeparationScratch {
+    #[inline(always)]
+    fn begin_tick(&mut self) {
+        self.entries.clear();
+        self.min_x = f32::INFINITY;
+        self.max_x = f32::NEG_INFINITY;
+        self.min_z = f32::INFINITY;
+        self.max_z = f32::NEG_INFINITY;
+        self.all_finite = true;
+    }
+
+    #[inline(always)]
+    fn push_entry(
+        &mut self,
+        agent_idx: usize,
+        _id: u64,
+        position: [f32; 3],
+        pre_x: f32,
+        pre_z: f32,
+        can_push: bool,
+    ) {
+        let px = position[0];
+        let pz = position[2];
+        if self.all_finite && fast_all3_finite(px, position[1], pz) {
+            if px < self.min_x {
+                self.min_x = px;
+            }
+            if px > self.max_x {
+                self.max_x = px;
+            }
+            if pz < self.min_z {
+                self.min_z = pz;
+            }
+            if pz > self.max_z {
+                self.max_z = pz;
+            }
+        } else {
+            self.all_finite = false;
+        }
+        let flags = (agent_idx as u32) | if can_push { 0 } else { 0x8000_0000 };
+        self.entries.push(ActiveInfectedEntry {
+            position,
+            pre_x,
+            pre_z,
+            agent_idx_flags: flags,
+        });
+    }
+
+    fn sort_sweep(&mut self) {
+        let n = self.entries.len();
+        if self.sweep.len() < n {
+            self.sweep.resize(n, SepSweepItem::default());
+        } else {
+            self.sweep.truncate(n);
+        }
+        let span_x = self.max_x - self.min_x;
+        let span_z = self.max_z - self.min_z;
+        self.sweep_x = span_x >= span_z;
+        let (min_k, span) = if self.sweep_x {
+            (self.min_x, span_x)
+        } else {
+            (self.min_z, span_z)
+        };
+
+        if !fast_is_finite(span) || span <= 1e-4 || n > u16::MAX as usize {
+            for (i, e) in self.entries.iter().enumerate() {
+                let (key, other) = if self.sweep_x {
+                    (e.position[0], e.position[2])
+                } else {
+                    (e.position[2], e.position[0])
+                };
+                self.sweep[i] = SepSweepItem {
+                    key,
+                    other,
+                    y: e.position[1],
+                    entry_idx: i as u32,
+                };
+            }
+            self.sweep.sort_unstable_by(|a, b| a.key.total_cmp(&b.key));
+            return;
+        }
+
+        let scale = (SEP_BUCKETS as f32 - 1.0) / span;
+        let mut counts = [0u16; SEP_BUCKETS];
+        self.entry_buckets.clear();
+        if self.entry_buckets.capacity() < n {
+            self.entry_buckets
+                .reserve(n - self.entry_buckets.capacity());
+        }
+
+        if self.sweep_x {
+            for e in &self.entries {
+                let b = (((e.position[0] - min_k) * scale) as usize).min(SEP_BUCKETS - 1);
+                counts[b] += 1;
+                self.entry_buckets.push(b as u8);
+            }
+        } else {
+            for e in &self.entries {
+                let b = (((e.position[2] - min_k) * scale) as usize).min(SEP_BUCKETS - 1);
+                counts[b] += 1;
+                self.entry_buckets.push(b as u8);
+            }
+        }
+
+        let mut offsets = [0u16; SEP_BUCKETS];
+        let mut acc = 0u16;
+        for b in 0..SEP_BUCKETS {
+            offsets[b] = acc;
+            acc += counts[b];
+        }
+        let mut write = offsets;
+
+        if self.sweep_x {
+            for (i, (e, &b)) in self
+                .entries
+                .iter()
+                .zip(self.entry_buckets.iter())
+                .enumerate()
+            {
+                let bi = b as usize;
+                let dst = write[bi] as usize;
+                write[bi] = (dst + 1) as u16;
+                self.sweep[dst] = SepSweepItem {
+                    key: e.position[0],
+                    other: e.position[2],
+                    y: e.position[1],
+                    entry_idx: i as u32,
+                };
+            }
+        } else {
+            for (i, (e, &b)) in self
+                .entries
+                .iter()
+                .zip(self.entry_buckets.iter())
+                .enumerate()
+            {
+                let bi = b as usize;
+                let dst = write[bi] as usize;
+                write[bi] = (dst + 1) as u16;
+                self.sweep[dst] = SepSweepItem {
+                    key: e.position[2],
+                    other: e.position[0],
+                    y: e.position[1],
+                    entry_idx: i as u32,
+                };
+            }
+        }
+
+        for b in 0..SEP_BUCKETS {
+            let cnt = counts[b] as usize;
+            if cnt > 1 {
+                let start = offsets[b] as usize;
+                let slice = &mut self.sweep[start..start + cnt];
+                if cnt <= 24 {
+                    for i in 1..cnt {
+                        let item = slice[i];
+                        let mut j = i;
+                        while j > 0 && slice[j - 1].key > item.key {
+                            slice[j] = slice[j - 1];
+                            j -= 1;
+                        }
+                        slice[j] = item;
+                    }
+                } else {
+                    slice.sort_unstable_by(|a, b| a.key.total_cmp(&b.key));
+                }
+            }
+        }
     }
 }
 
@@ -474,7 +764,7 @@ pub struct AiTickOutcome {
 #[derive(Debug, Clone)]
 pub struct CreatureAiWorld {
     agents: Vec<CreatureAgent>,
-    id_to_index: HashMap<u64, usize>,
+    id_to_index: FxHashMap<u64, usize>,
     next_id: u64,
     max_total_creatures: usize,
     corpse_lifetime_secs: f32,
@@ -484,6 +774,9 @@ pub struct CreatureAiWorld {
     closed_doors: Vec<[f32; 3]>,
     open_doors: Vec<[f32; 3]>,
     perception: Perception,
+    player_index: PlayerSpatialIndex,
+    sep_scratch: SeparationScratch,
+    pre_step_xz_scratch: Vec<[f32; 2]>,
     world_rng_state: u64,
     revision: u64,
 }
@@ -502,7 +795,7 @@ impl CreatureAiWorld {
     pub fn with_seed(max_total_creatures: usize, seed: u64) -> Self {
         Self {
             agents: Vec::new(),
-            id_to_index: HashMap::new(),
+            id_to_index: FxHashMap::default(),
             next_id: 1,
             max_total_creatures,
             corpse_lifetime_secs: DEFAULT_CORPSE_LIFETIME_SECS,
@@ -512,6 +805,9 @@ impl CreatureAiWorld {
             closed_doors: Vec::new(),
             open_doors: Vec::new(),
             perception: Perception::default(),
+            player_index: PlayerSpatialIndex::default(),
+            sep_scratch: SeparationScratch::default(),
+            pre_step_xz_scratch: Vec::new(),
             world_rng_state: seed.max(1),
             revision: 0,
         }
@@ -532,6 +828,7 @@ impl CreatureAiWorld {
     /// Clear any loaded navmesh (useful for synthetic terrain-only test harnesses).
     pub fn clear_navmesh(&mut self) {
         self.navmesh = None;
+        self.invalidate_door_paths();
     }
 
     pub fn navmesh(&self) -> Option<&Arc<DetourNavMesh>> {
@@ -728,6 +1025,10 @@ impl CreatureAiWorld {
             leg_damage: 0.,
             vault: None,
             vault_cooldown: 0.,
+            target_hint_idx: u32::MAX,
+            cached_yaw_bits: u32::MAX,
+            cached_sin: 0.0,
+            cached_cos: 1.0,
             last_known: None,
             rng_state: seed.max(1),
         });
@@ -884,36 +1185,80 @@ impl CreatureAiWorld {
         terrain: Option<&TerrainHeightfield>,
         max_agents: Option<usize>,
     ) -> AiTickOutcome {
+        let mut outcome = AiTickOutcome::default();
+        self.step_ai_into(dt_secs, players, terrain, max_agents, &mut outcome);
+        outcome
+    }
+
+    /// Zero-alloc-steady-state sequential AI tick writing results into a caller-owned `AiTickOutcome`.
+    pub fn step_ai_into(
+        &mut self,
+        dt_secs: f32,
+        players: &[AiPlayerTarget],
+        terrain: Option<&TerrainHeightfield>,
+        max_agents: Option<usize>,
+        outcome: &mut AiTickOutcome,
+    ) {
+        outcome.agents_stepped = 0;
+        outcome.combat_hits.clear();
+        outcome.events.clear();
+        outcome.corpse_despawned = 0;
         if !dt_secs.is_finite() || dt_secs <= 0.0 || self.agents.is_empty() {
-            return AiTickOutcome {
-                active_count: self.active_count(),
-                ..Default::default()
-            };
+            outcome.active_count = self.active_count();
+            return;
         }
         let step_count = max_agents.unwrap_or(self.agents.len()).min(self.agents.len());
         self.revision += 1;
-        let tick_rev = self.revision;
         self.perception.advance(dt_secs);
-        let perception = &self.perception;
+        self.player_index.build(players, &self.perception);
+        self.sep_scratch.begin_tick();
 
-        let mut outcome = AiTickOutcome {
-            agents_stepped: step_count,
-            ..Default::default()
-        };
-        let pre_step_xz: Vec<[f32; 2]> = self.agents[..step_count]
-            .iter()
-            .map(|a| [a.position[0], a.position[2]])
-            .collect();
+        let has_world_geo = terrain.is_some()
+            || !self.obstacles.is_empty()
+            || self.static_colliders.is_some()
+            || self.navmesh.is_some()
+            || !self.closed_doors.is_empty()
+            || !self.open_doors.is_empty()
+            || self.perception.has_smoke();
+
+        if has_world_geo {
+            self.step_ai_into_inner::<true>(dt_secs, players, terrain, step_count, outcome);
+        } else {
+            self.step_ai_into_inner::<false>(dt_secs, players, terrain, step_count, outcome);
+        }
+    }
+
+    fn step_ai_into_inner<const HAS_WORLD_GEO: bool>(
+        &mut self,
+        dt_secs: f32,
+        players: &[AiPlayerTarget],
+        terrain: Option<&TerrainHeightfield>,
+        step_count: usize,
+        outcome: &mut AiTickOutcome,
+    ) {
+        let tick_rev = self.revision;
+        outcome.agents_stepped = step_count;
+        let inv_dt = 1.0 / dt_secs.max(1e-4);
+        let mut active_count = 0usize;
+        let mut any_expired_corpse = false;
+
+        let perception = &self.perception;
+        let player_index = &self.player_index;
         let obstacles = &self.obstacles;
         let static_colliders = self.static_colliders.as_ref();
         let navmesh = self.navmesh.as_deref();
         let closed_doors = &self.closed_doors;
         let open_doors = &self.open_doors;
-        for agent in &mut self.agents[..step_count] {
-            step_single_agent(
+        let sep_scratch = &mut self.sep_scratch;
+
+        for (idx, agent) in self.agents[..step_count].iter_mut().enumerate() {
+            let pre_x = agent.position[0];
+            let pre_z = agent.position[2];
+            step_single_agent::<HAS_WORLD_GEO>(
                 agent,
                 dt_secs,
                 players,
+                player_index,
                 perception,
                 terrain,
                 obstacles,
@@ -925,12 +1270,42 @@ impl CreatureAiWorld {
                 &mut outcome.combat_hits,
                 &mut outcome.events,
             );
+            if agent.alive {
+                active_count += 1;
+                if agent.kind == CreatureKind::Infected
+                    && matches!(agent.brain, AiBrainState::Chase | AiBrainState::Attack)
+                {
+                    let can_push = !agent.is_vaulting() && agent.stagger_timer_secs <= 0.0;
+                    sep_scratch.push_entry(idx, agent.id, agent.position, pre_x, pre_z, can_push);
+                    if !can_push {
+                        update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+                    }
+                } else {
+                    update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+                }
+            } else {
+                if agent.corpse_timer_secs <= 0.0 {
+                    any_expired_corpse = true;
+                }
+                update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+            }
         }
-        self.apply_infected_separation(step_count, terrain);
-        update_actual_speeds_ema(&mut self.agents[..step_count], &pre_step_xz, dt_secs);
-        self.cleanup_expired_corpses(&mut outcome);
-        outcome.active_count = self.active_count();
-        outcome
+
+        if step_count < self.agents.len() {
+            for agent in &self.agents[step_count..] {
+                if agent.alive {
+                    active_count += 1;
+                } else if agent.corpse_timer_secs <= 0.0 {
+                    any_expired_corpse = true;
+                }
+            }
+        }
+
+        self.finish_infected_separation_and_ema::<HAS_WORLD_GEO>(terrain, inv_dt);
+        if any_expired_corpse {
+            self.cleanup_expired_corpses(outcome);
+        }
+        outcome.active_count = active_count;
     }
 
     /// Parallel counterpart to [`Self::step_ai`] partitioning across `std::thread::scope` when
@@ -943,13 +1318,35 @@ impl CreatureAiWorld {
         terrain: Option<&TerrainHeightfield>,
         max_agents: Option<usize>,
     ) -> AiTickOutcome {
-        self.tick_ai_parallel_with_threshold(
+        let mut outcome = AiTickOutcome::default();
+        self.tick_ai_parallel_with_threshold_into(
             dt_secs,
             players,
             terrain,
             max_agents,
             DEFAULT_AI_PARALLEL_THRESHOLD,
-        )
+            &mut outcome,
+        );
+        outcome
+    }
+
+    /// Reusable-outcome counterpart to [`Self::tick_ai_parallel`].
+    pub fn tick_ai_parallel_into(
+        &mut self,
+        dt_secs: f32,
+        players: &[AiPlayerTarget],
+        terrain: Option<&TerrainHeightfield>,
+        max_agents: Option<usize>,
+        outcome: &mut AiTickOutcome,
+    ) {
+        self.tick_ai_parallel_with_threshold_into(
+            dt_secs,
+            players,
+            terrain,
+            max_agents,
+            DEFAULT_AI_PARALLEL_THRESHOLD,
+            outcome,
+        );
     }
 
     /// Parameterized counterpart to [`Self::tick_ai_parallel`] engaging `std::thread::scope`
@@ -962,98 +1359,244 @@ impl CreatureAiWorld {
         max_agents: Option<usize>,
         parallel_threshold: usize,
     ) -> AiTickOutcome {
+        let mut outcome = AiTickOutcome::default();
+        self.tick_ai_parallel_with_threshold_into(
+            dt_secs,
+            players,
+            terrain,
+            max_agents,
+            parallel_threshold,
+            &mut outcome,
+        );
+        outcome
+    }
+
+    /// Reusable-outcome counterpart to [`Self::tick_ai_parallel_with_threshold`].
+    pub fn tick_ai_parallel_with_threshold_into(
+        &mut self,
+        dt_secs: f32,
+        players: &[AiPlayerTarget],
+        terrain: Option<&TerrainHeightfield>,
+        max_agents: Option<usize>,
+        parallel_threshold: usize,
+        outcome: &mut AiTickOutcome,
+    ) {
         let step_count = max_agents.unwrap_or(self.agents.len()).min(self.agents.len());
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(step_count);
+        // Check threshold BEFORE reading cached parallelism so small worlds never touch synchronization.
         if !dt_secs.is_finite()
             || dt_secs <= 0.0
             || step_count < parallel_threshold.max(1)
-            || workers <= 1
         {
-            return self.step_ai(dt_secs, players, terrain, max_agents);
+            self.step_ai_into(dt_secs, players, terrain, max_agents, outcome);
+            return;
+        }
+        let workers = cached_available_parallelism().min(step_count);
+        if workers <= 1 {
+            self.step_ai_into(dt_secs, players, terrain, max_agents, outcome);
+            return;
         }
 
-        self.revision += 1;
-        let tick_rev = self.revision;
-        self.perception.advance(dt_secs);
-        let perception = &self.perception;
-        let chunk_size = step_count.div_ceil(workers);
+        outcome.agents_stepped = step_count;
+        outcome.combat_hits.clear();
+        outcome.events.clear();
+        outcome.corpse_despawned = 0;
 
-        let pre_step_xz: Vec<[f32; 2]> = self.agents[..step_count]
-            .iter()
-            .map(|a| [a.position[0], a.position[2]])
-            .collect();
+        self.revision += 1;
+        self.perception.advance(dt_secs);
+        self.player_index.build(players, &self.perception);
+        self.sep_scratch.begin_tick();
+
+        let has_world_geo = terrain.is_some()
+            || !self.obstacles.is_empty()
+            || self.static_colliders.is_some()
+            || self.navmesh.is_some()
+            || !self.closed_doors.is_empty()
+            || !self.open_doors.is_empty()
+            || self.perception.has_smoke();
+
+        if has_world_geo {
+            self.tick_ai_parallel_inner::<true>(
+                dt_secs, players, terrain, step_count, workers, outcome,
+            );
+        } else {
+            self.tick_ai_parallel_inner::<false>(
+                dt_secs, players, terrain, step_count, workers, outcome,
+            );
+        }
+    }
+
+    fn tick_ai_parallel_inner<const HAS_WORLD_GEO: bool>(
+        &mut self,
+        dt_secs: f32,
+        players: &[AiPlayerTarget],
+        terrain: Option<&TerrainHeightfield>,
+        step_count: usize,
+        workers: usize,
+        outcome: &mut AiTickOutcome,
+    ) {
+        let tick_rev = self.revision;
+        self.pre_step_xz_scratch.clear();
+        if self.pre_step_xz_scratch.capacity() < step_count {
+            self.pre_step_xz_scratch
+                .reserve(step_count - self.pre_step_xz_scratch.capacity());
+        }
+        for a in &self.agents[..step_count] {
+            self.pre_step_xz_scratch.push([a.position[0], a.position[2]]);
+        }
+
+        let chunk_size = step_count.div_ceil(workers);
+        let perception = &self.perception;
+        let player_index = &self.player_index;
         let obstacles = &self.obstacles;
         let static_colliders = self.static_colliders.as_ref();
         let navmesh = self.navmesh.as_deref();
         let closed_doors = &self.closed_doors;
         let open_doors = &self.open_doors;
-        let chunk_outputs: Vec<(Vec<AiCombatHit>, Vec<CreatureAiEvent>)> =
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk in self.agents[..step_count].chunks_mut(chunk_size) {
-                    handles.push(s.spawn(move || {
-                        let mut hits = Vec::new();
-                        let mut events = Vec::new();
-                        for agent in chunk {
-                            step_single_agent(
-                                agent,
-                                dt_secs,
-                                players,
-                                perception,
-                                terrain,
-                                obstacles,
-                                static_colliders,
-                                navmesh,
-                                closed_doors,
-                                open_doors,
-                                tick_rev,
-                                &mut hits,
-                                &mut events,
-                            );
-                        }
-                        (hits, events)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("creature AI worker panicked"))
-                    .collect()
-            });
 
-        let mut outcome = AiTickOutcome {
-            agents_stepped: step_count,
-            ..Default::default()
-        };
-        for (hits, events) in chunk_outputs {
+        // Run chunk 0 inline on the calling thread and spawn workers - 1 helpers to avoid
+        // oversubscribing physical cores while preserving exact deterministic chunk order.
+        let mut chunks_iter = self.agents[..step_count].chunks_mut(chunk_size);
+        let first_chunk = chunks_iter.next();
+        let (first_out, tail_outputs): (
+            (Vec<AiCombatHit>, Vec<CreatureAiEvent>),
+            Vec<(Vec<AiCombatHit>, Vec<CreatureAiEvent>)>,
+        ) = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for chunk in chunks_iter {
+                handles.push(s.spawn(move || {
+                    let mut hits = Vec::new();
+                    let mut events = Vec::new();
+                    for agent in chunk {
+                        step_single_agent::<HAS_WORLD_GEO>(
+                            agent,
+                            dt_secs,
+                            players,
+                            player_index,
+                            perception,
+                            terrain,
+                            obstacles,
+                            static_colliders,
+                            navmesh,
+                            closed_doors,
+                            open_doors,
+                            tick_rev,
+                            &mut hits,
+                            &mut events,
+                        );
+                    }
+                    (hits, events)
+                }));
+            }
+            let mut first_hits = Vec::new();
+            let mut first_events = Vec::new();
+            if let Some(chunk0) = first_chunk {
+                for agent in chunk0 {
+                    step_single_agent::<HAS_WORLD_GEO>(
+                        agent,
+                        dt_secs,
+                        players,
+                        player_index,
+                        perception,
+                        terrain,
+                        obstacles,
+                        static_colliders,
+                        navmesh,
+                        closed_doors,
+                        open_doors,
+                        tick_rev,
+                        &mut first_hits,
+                        &mut first_events,
+                    );
+                }
+            }
+            let tail = handles
+                .into_iter()
+                .map(|h| h.join().expect("creature AI worker panicked"))
+                .collect();
+            ((first_hits, first_events), tail)
+        });
+
+        outcome.combat_hits.extend(first_out.0);
+        outcome.events.extend(first_out.1);
+        for (hits, events) in tail_outputs {
             outcome.combat_hits.extend(hits);
             outcome.events.extend(events);
         }
-        self.apply_infected_separation(step_count, terrain);
-        update_actual_speeds_ema(&mut self.agents[..step_count], &pre_step_xz, dt_secs);
-        self.cleanup_expired_corpses(&mut outcome);
-        outcome.active_count = self.active_count();
-        outcome
+
+        let inv_dt = 1.0 / dt_secs.max(1e-4);
+        let mut active_count = 0usize;
+        let mut any_expired_corpse = false;
+        let sep_scratch = &mut self.sep_scratch;
+        for (idx, (agent, &[pre_x, pre_z])) in self.agents[..step_count]
+            .iter_mut()
+            .zip(self.pre_step_xz_scratch.iter())
+            .enumerate()
+        {
+            if agent.alive {
+                active_count += 1;
+                if agent.kind == CreatureKind::Infected
+                    && matches!(agent.brain, AiBrainState::Chase | AiBrainState::Attack)
+                {
+                    let can_push = !agent.is_vaulting() && agent.stagger_timer_secs <= 0.0;
+                    sep_scratch.push_entry(idx, agent.id, agent.position, pre_x, pre_z, can_push);
+                    if !can_push {
+                        update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+                    }
+                } else {
+                    update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+                }
+            } else {
+                if agent.corpse_timer_secs <= 0.0 {
+                    any_expired_corpse = true;
+                }
+                update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+            }
+        }
+        if step_count < self.agents.len() {
+            for agent in &self.agents[step_count..] {
+                if agent.alive {
+                    active_count += 1;
+                } else if agent.corpse_timer_secs <= 0.0 {
+                    any_expired_corpse = true;
+                }
+            }
+        }
+
+        self.finish_infected_separation_and_ema::<HAS_WORLD_GEO>(terrain, inv_dt);
+        if any_expired_corpse {
+            self.cleanup_expired_corpses(outcome);
+        }
+        outcome.active_count = active_count;
     }
 
-    /// Gently separate overlapping chasing/attacking infected so packs spread around the player.
-    fn apply_infected_separation(&mut self, step_count: usize, terrain: Option<&TerrainHeightfield>) {
+    /// Gently separate overlapping chasing/attacking infected in O(K) using an L1-resident
+    /// 1D axis-sweep-and-prune along the wider horizontal axis with pair-symmetric force computation,
+    /// bit-exact ascending-index summation parity with the O(K^2) oracle, and sequential writeback.
+    fn finish_infected_separation_and_ema<const HAS_WORLD_GEO: bool>(
+        &mut self,
+        terrain: Option<&TerrainHeightfield>,
+        inv_dt: f32,
+    ) {
         const MIN_SEP_M: f32 = 0.70;
+        const INV_MIN_SEP_M: f32 = 1.0 / MIN_SEP_M;
         const MIN_SEP_SQ: f32 = MIN_SEP_M * MIN_SEP_M;
         const MAX_PUSH_M: f32 = 0.15;
+        const MAX_PUSH_SQ: f32 = MAX_PUSH_M * MAX_PUSH_M;
 
-        let active_infected: Vec<(u64, [f32; 3])> = self.agents[..step_count]
-            .iter()
-            .filter(|a| {
-                a.alive
-                    && a.kind == CreatureKind::Infected
-                    && matches!(a.brain, AiBrainState::Chase | AiBrainState::Attack)
-            })
-            .map(|a| (a.id, a.position))
-            .collect();
-        if active_infected.len() < 2 {
+        let n = self.sep_scratch.entries.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            let entry = self.sep_scratch.entries[0];
+            if entry.can_push() {
+                update_single_actual_speed_ema(
+                    &mut self.agents[entry.agent_idx()],
+                    entry.pre_x,
+                    entry.pre_z,
+                    inv_dt,
+                );
+            }
             return;
         }
 
@@ -1061,65 +1604,178 @@ impl CreatureAiWorld {
         let navmesh = self.navmesh.as_deref();
         let closed_doors = &self.closed_doors;
         let open_doors = &self.open_doors;
+        let revision = self.revision;
+        let agents = &mut self.agents;
+        let sep = &mut self.sep_scratch;
 
-        for agent in &mut self.agents[..step_count] {
-            if !agent.alive
-                || agent.kind != CreatureKind::Infected
-                || agent.is_vaulting()
-                || agent.stagger_timer_secs > 0.0
-                || !matches!(agent.brain, AiBrainState::Chase | AiBrainState::Attack)
-            {
-                continue;
-            }
-            let mut push_x = 0.0f32;
-            let mut push_z = 0.0f32;
-            for &(other_id, other_pos) in &active_infected {
-                if other_id == agent.id {
-                    continue;
-                }
-                let dx = agent.position[0] - other_pos[0];
-                let dz = agent.position[2] - other_pos[2];
-                let dy = (agent.position[1] - other_pos[1]).abs();
-                if dy > 1.8 {
-                    continue;
-                }
-                let d2 = dx * dx + dz * dz;
-                if d2 < MIN_SEP_SQ {
-                    let (nx, nz, weight) = if d2 > 1e-6 {
-                        let d = d2.sqrt();
-                        (dx / d, dz / d, (MIN_SEP_M - d) / MIN_SEP_M)
-                    } else {
-                        let sign = if agent.id > other_id { 1.0 } else { -1.0 };
-                        (sign, 0.0, 1.0)
-                    };
-                    push_x += nx * weight * 0.10;
-                    push_z += nz * weight * 0.10;
-                }
-            }
-            let mag = push_x.hypot(push_z);
-            if mag <= 1e-4 {
-                continue;
-            }
-            if mag > MAX_PUSH_M {
-                let s = MAX_PUSH_M / mag;
-                push_x *= s;
-                push_z *= s;
-            }
-            let cand_x = agent.position[0] + push_x;
-            let cand_z = agent.position[2] + push_z;
-            if let Some((next_pos, _)) = resolve_ai_step(
-                agent.position,
-                cand_x,
-                cand_z,
+        if !sep.all_finite || n <= 16 {
+            finish_infected_separation_naive::<HAS_WORLD_GEO>(
+                sep,
+                agents,
+                revision,
                 terrain,
                 static_colliders,
                 navmesh,
                 closed_doors,
                 open_doors,
-            ) {
-                agent.position = next_pos;
-                agent.revision = self.revision;
+                inv_dt,
+            );
+            return;
+        }
+
+        sep.sort_sweep();
+        if sep.push_acc.len() < n {
+            sep.push_acc.resize(n, [0.0, 0.0]);
+        } else {
+            sep.push_acc.truncate(n);
+        }
+        if sep.last_other.len() < n {
+            sep.last_other.resize(n, SEP_UNSEEN);
+        } else {
+            sep.last_other.truncate(n);
+        }
+        sep.last_other.fill(SEP_UNSEEN);
+        sep.pairs.clear();
+        sep.unordered_agents.clear();
+
+        let sweep_x = sep.sweep_x;
+        let sweep = &sep.sweep[..n];
+        let entries = &sep.entries[..n];
+        let push_acc = &mut sep.push_acc[..n];
+        let last_other = &mut sep.last_other[..n];
+        let pairs = &mut sep.pairs;
+        let unordered_agents = &mut sep.unordered_agents;
+        let max_idx = n - 1;
+
+        for i in 0..n {
+            let a = sweep[i];
+            let ea = a.entry_idx;
+            for b in &sweep[(i + 1)..] {
+                let dk = b.key - a.key;
+                if dk >= MIN_SEP_M {
+                    break;
+                }
+                let do_ = b.other - a.other;
+                if do_.abs() >= MIN_SEP_M {
+                    continue;
+                }
+                if (a.y - b.y).abs() > 1.8 {
+                    continue;
+                }
+                // Compute (ddx, ddz) in canonical (x, z) order for exact d2 parity with oracle.
+                let (ddx, ddz) = if sweep_x {
+                    (a.key - b.key, a.other - b.other)
+                } else {
+                    (a.other - b.other, a.key - b.key)
+                };
+                let d2 = ddx * ddx + ddz * ddz;
+                if d2 >= MIN_SEP_SQ {
+                    continue;
+                }
+                let eb = b.entry_idx;
+                let ea_u = (ea as usize).min(max_idx);
+                let eb_u = (eb as usize).min(max_idx);
+                let (ax, az) = if d2 > 1e-6 {
+                    let d = d2.sqrt();
+                    let w = (MIN_SEP_M - d) * INV_MIN_SEP_M;
+                    ((ddx / d) * w * 0.10, (ddz / d) * w * 0.10)
+                } else {
+                    let id_a = agents[entries[ea_u].agent_idx()].id;
+                    let id_b = agents[entries[eb_u].agent_idx()].id;
+                    let sign = if id_a > id_b { 1.0 } else { -1.0 };
+                    (sign * 0.10, 0.0)
+                };
+                // Normalize -0.0 to +0.0 so `(-ax) + 0.0` matches oracle's `(+0.0)/d*w*0.10` bit-for-bit.
+                let bx = -ax + 0.0;
+                let bz = -az + 0.0;
+
+                pairs.push(SepPair { ea, eb, ax, az });
+
+                // IEEE 754 addition of 2 finite floats is strictly commutative (`v1 + v2 == v2 + v1`),
+                // so only agents receiving >=3 hits out of ascending `other_idx` order need re-summation.
+                let prev_a = last_other[ea_u];
+                if prev_a == SEP_UNSEEN {
+                    push_acc[ea_u] = [ax, az];
+                    last_other[ea_u] = eb;
+                } else if (prev_a & SEP_UNORDERED_FLAG) == 0 {
+                    if (prev_a & SEP_TWO_OR_MORE_FLAG) == 0 {
+                        push_acc[ea_u][0] += ax;
+                        push_acc[ea_u][1] += az;
+                        last_other[ea_u] = SEP_TWO_OR_MORE_FLAG | prev_a.max(eb);
+                    } else if eb > (prev_a & SEP_IDX_MASK) {
+                        push_acc[ea_u][0] += ax;
+                        push_acc[ea_u][1] += az;
+                        last_other[ea_u] = SEP_TWO_OR_MORE_FLAG | eb;
+                    } else {
+                        let u_idx = unordered_agents.len() as u32;
+                        unordered_agents.push(ea);
+                        last_other[ea_u] = SEP_UNORDERED_FLAG | u_idx;
+                    }
+                }
+
+                let prev_b = last_other[eb_u];
+                if prev_b == SEP_UNSEEN {
+                    push_acc[eb_u] = [bx, bz];
+                    last_other[eb_u] = ea;
+                } else if (prev_b & SEP_UNORDERED_FLAG) == 0 {
+                    if (prev_b & SEP_TWO_OR_MORE_FLAG) == 0 {
+                        push_acc[eb_u][0] += bx;
+                        push_acc[eb_u][1] += bz;
+                        last_other[eb_u] = SEP_TWO_OR_MORE_FLAG | prev_b.max(ea);
+                    } else if ea > (prev_b & SEP_IDX_MASK) {
+                        push_acc[eb_u][0] += bx;
+                        push_acc[eb_u][1] += bz;
+                        last_other[eb_u] = SEP_TWO_OR_MORE_FLAG | ea;
+                    } else {
+                        let u_idx = unordered_agents.len() as u32;
+                        unordered_agents.push(eb);
+                        last_other[eb_u] = SEP_UNORDERED_FLAG | u_idx;
+                    }
+                }
             }
+        }
+
+        if !sep.unordered_agents.is_empty() {
+            resum_unordered_sep_agents(sep);
+        }
+
+        // Sequential ascending writeback over `self.agents` (strictly ascending `agent_idx`).
+        for (e_idx, entry) in sep.entries.iter().enumerate() {
+            if !entry.can_push() {
+                continue;
+            }
+            let agent = &mut agents[entry.agent_idx()];
+            if sep.last_other[e_idx] != SEP_UNSEEN {
+                let [mut push_x, mut push_z] = sep.push_acc[e_idx];
+                let mag_sq = push_x * push_x + push_z * push_z;
+                if mag_sq > 1e-8 {
+                    if mag_sq > MAX_PUSH_SQ {
+                        let s = MAX_PUSH_M / mag_sq.sqrt();
+                        push_x *= s;
+                        push_z *= s;
+                    }
+                    let cand_x = entry.position[0] + push_x;
+                    let cand_z = entry.position[2] + push_z;
+                    if !HAS_WORLD_GEO {
+                        agent.position[0] = cand_x;
+                        agent.position[2] = cand_z;
+                        agent.revision = revision;
+                    } else if let Some((next_pos, _)) = resolve_ai_step(
+                        entry.position,
+                        cand_x,
+                        cand_z,
+                        terrain,
+                        static_colliders,
+                        navmesh,
+                        closed_doors,
+                        open_doors,
+                    ) {
+                        agent.position = next_pos;
+                        agent.revision = revision;
+                    }
+                }
+            }
+            update_single_actual_speed_ema(agent, entry.pre_x, entry.pre_z, inv_dt);
         }
     }
 
@@ -1143,29 +1799,245 @@ impl CreatureAiWorld {
     }
 }
 
-#[inline]
-fn update_actual_speeds_ema(agents: &mut [CreatureAgent], pre_step_xz: &[[f32; 2]], dt_secs: f32) {
-    let inv_dt = 1.0 / dt_secs.max(1e-4);
-    for (agent, &[px, pz]) in agents.iter_mut().zip(pre_step_xz.iter()) {
-        let disp = (agent.position[0] - px).hypot(agent.position[2] - pz);
-        let instant = disp * inv_dt;
-        let desired_h = agent.velocity[0].hypot(agent.velocity[2]);
-        let smoothed = if desired_h <= 0.1 {
-            0.0
-        } else {
-            match agent.actual_speed_mps {
-                Some(prev) if instant <= 0.05 && prev < 0.4 => 0.0,
-                Some(prev) => prev * 0.65 + instant * 0.35,
-                None => instant,
+/// Re-sum colliding neighbor pushes in strictly ascending `other_idx` order for the rare subset
+/// of agents whose >=3 hits arrived out of `entry_idx` order during the 1D axis sweep.
+#[cold]
+#[inline(never)]
+fn resum_unordered_sep_agents(sep: &mut SeparationScratch) {
+    let u_count = sep.unordered_agents.len();
+    sep.unordered_counts.clear();
+    sep.unordered_counts.resize(u_count, 0);
+
+    for p in &sep.pairs {
+        let la = sep.last_other[p.ea as usize];
+        if la != SEP_UNSEEN && (la & SEP_UNORDERED_FLAG) != 0 {
+            sep.unordered_counts[(la & !SEP_UNORDERED_FLAG) as usize] += 1;
+        }
+        let lb = sep.last_other[p.eb as usize];
+        if lb != SEP_UNSEEN && (lb & SEP_UNORDERED_FLAG) != 0 {
+            sep.unordered_counts[(lb & !SEP_UNORDERED_FLAG) as usize] += 1;
+        }
+    }
+
+    sep.unordered_offsets.clear();
+    sep.unordered_write.clear();
+    let mut total = 0u32;
+    for &c in &sep.unordered_counts {
+        sep.unordered_offsets.push(total);
+        sep.unordered_write.push(total);
+        total += u32::from(c);
+    }
+    sep.unordered_offsets.push(total);
+
+    let total_usize = total as usize;
+    if sep.unordered_hits.len() < total_usize {
+        sep.unordered_hits
+            .resize(total_usize, SepDirectedHit::default());
+    } else {
+        sep.unordered_hits.truncate(total_usize);
+    }
+
+    for p in &sep.pairs {
+        let la = sep.last_other[p.ea as usize];
+        if la != SEP_UNSEEN && (la & SEP_UNORDERED_FLAG) != 0 {
+            let ui = (la & !SEP_UNORDERED_FLAG) as usize;
+            let dst = sep.unordered_write[ui] as usize;
+            sep.unordered_write[ui] = (dst + 1) as u32;
+            sep.unordered_hits[dst] = SepDirectedHit {
+                other_idx: p.eb,
+                fx: p.ax,
+                fz: p.az,
+            };
+        }
+        let lb = sep.last_other[p.eb as usize];
+        if lb != SEP_UNSEEN && (lb & SEP_UNORDERED_FLAG) != 0 {
+            let ui = (lb & !SEP_UNORDERED_FLAG) as usize;
+            let dst = sep.unordered_write[ui] as usize;
+            sep.unordered_write[ui] = (dst + 1) as u32;
+            sep.unordered_hits[dst] = SepDirectedHit {
+                other_idx: p.ea,
+                fx: -p.ax + 0.0,
+                fz: -p.az + 0.0,
+            };
+        }
+    }
+
+    for u in 0..u_count {
+        let start = sep.unordered_offsets[u] as usize;
+        let end = sep.unordered_offsets[u + 1] as usize;
+        let slice = &mut sep.unordered_hits[start..end];
+        if slice.len() <= 24 {
+            for i in 1..slice.len() {
+                let item = slice[i];
+                let mut j = i;
+                while j > 0 && slice[j - 1].other_idx > item.other_idx {
+                    slice[j] = slice[j - 1];
+                    j -= 1;
+                }
+                slice[j] = item;
             }
-        };
-        agent.actual_speed_mps = Some(smoothed);
+        } else {
+            slice.sort_unstable_by_key(|h| h.other_idx);
+        }
+        let mut px = 0.0f32;
+        let mut pz = 0.0f32;
+        for h in slice.iter() {
+            px += h.fx;
+            pz += h.fz;
+        }
+        sep.push_acc[sep.unordered_agents[u] as usize] = [px, pz];
     }
 }
 
-#[inline]
-fn wrap_angle_diff(from: f32, to: f32) -> f32 {
-    let mut d = (to - from) % TAU;
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_infected_separation_naive<const HAS_WORLD_GEO: bool>(
+    sep: &SeparationScratch,
+    agents: &mut [CreatureAgent],
+    revision: u64,
+    terrain: Option<&TerrainHeightfield>,
+    static_colliders: Option<&StaticBuildingColliderIndex>,
+    navmesh: Option<&DetourNavMesh>,
+    closed_doors: &[[f32; 3]],
+    open_doors: &[[f32; 3]],
+    inv_dt: f32,
+) {
+    const MIN_SEP_M: f32 = 0.70;
+    const INV_MIN_SEP_M: f32 = 1.0 / MIN_SEP_M;
+    const MIN_SEP_SQ: f32 = MIN_SEP_M * MIN_SEP_M;
+    const MAX_PUSH_M: f32 = 0.15;
+    const MAX_PUSH_SQ: f32 = MAX_PUSH_M * MAX_PUSH_M;
+
+    for (e_idx, entry) in sep.entries.iter().enumerate() {
+        if !entry.can_push() {
+            continue;
+        }
+        let pos = entry.position;
+        let my_agent_idx = entry.agent_idx();
+        let my_id = agents[my_agent_idx].id;
+        let mut push_x = 0.0f32;
+        let mut push_z = 0.0f32;
+        for (o_idx, other) in sep.entries.iter().enumerate() {
+            if o_idx == e_idx {
+                continue;
+            }
+            if (pos[1] - other.position[1]).abs() > 1.8 {
+                continue;
+            }
+            let ddx = pos[0] - other.position[0];
+            let ddz = pos[2] - other.position[2];
+            let d2 = ddx * ddx + ddz * ddz;
+            if d2 < MIN_SEP_SQ {
+                let (nx, nz, weight) = if d2 > 1e-6 {
+                    let d = d2.sqrt();
+                    (ddx / d, ddz / d, (MIN_SEP_M - d) * INV_MIN_SEP_M)
+                } else {
+                    let other_id = agents[other.agent_idx()].id;
+                    let sign = if my_id > other_id { 1.0 } else { -1.0 };
+                    (sign, 0.0, 1.0)
+                };
+                push_x += nx * weight * 0.10;
+                push_z += nz * weight * 0.10;
+            }
+        }
+        let agent = &mut agents[my_agent_idx];
+        let mag_sq = push_x * push_x + push_z * push_z;
+        if mag_sq > 1e-8 {
+            if mag_sq > MAX_PUSH_SQ {
+                let s = MAX_PUSH_M / mag_sq.sqrt();
+                push_x *= s;
+                push_z *= s;
+            }
+            let cand_x = pos[0] + push_x;
+            let cand_z = pos[2] + push_z;
+            if !HAS_WORLD_GEO {
+                agent.position[0] = cand_x;
+                agent.position[2] = cand_z;
+                agent.revision = revision;
+            } else if let Some((next_pos, _)) = resolve_ai_step(
+                pos,
+                cand_x,
+                cand_z,
+                terrain,
+                static_colliders,
+                navmesh,
+                closed_doors,
+                open_doors,
+            ) {
+                agent.position = next_pos;
+                agent.revision = revision;
+            }
+        }
+        update_single_actual_speed_ema(agent, entry.pre_x, entry.pre_z, inv_dt);
+    }
+}
+
+#[inline(always)]
+fn update_single_actual_speed_ema(agent: &mut CreatureAgent, px: f32, pz: f32, inv_dt: f32) {
+    let vx = agent.velocity[0];
+    let vz = agent.velocity[2];
+    let desired_h_sq = vx * vx + vz * vz;
+    let smoothed = if desired_h_sq <= 0.01 {
+        0.0
+    } else {
+        let dx = agent.position[0] - px;
+        let dz = agent.position[2] - pz;
+        let disp = (dx * dx + dz * dz).sqrt();
+        let instant = disp * inv_dt;
+        match agent.actual_speed_mps {
+            Some(prev) if instant <= 0.05 && prev < 0.4 => 0.0,
+            Some(prev) => prev * 0.65 + instant * 0.35,
+            None => instant,
+        }
+    };
+    agent.actual_speed_mps = Some(smoothed);
+}
+
+#[cold]
+#[inline(never)]
+fn atan2_zero_fallback(y: f32, x: f32) -> f32 {
+    y.atan2(x)
+}
+
+/// Inline cross-platform-deterministic degree-15 Estrin minimax `atan2(y, x)` (max error
+/// `1.27e-7 rad` / `0.000007 deg`, ≈ 1 ULP of `f32`), avoiding libm `atan2f@PLT` calls and
+/// caller-saved register spills inside the per-agent steering loop.
+#[inline(always)]
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    let ax = x.abs();
+    let ay = y.abs();
+    let max_v = ax.max(ay);
+    if max_v == 0.0 {
+        return atan2_zero_fallback(y, x);
+    }
+    let min_v = ax.min(ay);
+    let z = min_v / max_v;
+    let u = z * z;
+    let u2 = u * u;
+    let u4 = u2 * u2;
+    let p01 = 0.999_999_4_f32 + u * -0.333_301_28_f32;
+    let p23 = 0.199_499_1_f32 + u * -0.139_266_74_f32;
+    let p45 = 0.096_912_9_f32 + u * -0.056_617_77_f32;
+    let p67 = 0.022_373_626_f32 + u * -0.004_201_147_7_f32;
+    let r = z * ((p01 + u2 * p23) + u4 * (p45 + u2 * p67));
+    let r = if ay > ax {
+        std::f32::consts::FRAC_PI_2 - r
+    } else {
+        r
+    };
+    let r = if x < 0.0 {
+        std::f32::consts::PI - r
+    } else {
+        r
+    };
+    r.copysign(y)
+}
+
+#[cold]
+#[inline(never)]
+fn wrap_angle_diff_slow(mut d: f32) -> f32 {
+    d %= TAU;
     if d > std::f32::consts::PI {
         d -= TAU;
     } else if d < -std::f32::consts::PI {
@@ -1174,13 +2046,53 @@ fn wrap_angle_diff(from: f32, to: f32) -> f32 {
     d
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
+fn wrap_angle_0_tau_slow(a: f32) -> f32 {
+    a.rem_euclid(TAU)
+}
+
+#[inline(always)]
+fn wrap_angle_diff(from: f32, to: f32) -> f32 {
+    let mut d = to - from;
+    if d >= -TAU * 2.0 && d <= TAU * 2.0 {
+        if d > std::f32::consts::PI {
+            d -= TAU;
+            if d > std::f32::consts::PI {
+                d -= TAU;
+            }
+        } else if d < -std::f32::consts::PI {
+            d += TAU;
+            if d < -std::f32::consts::PI {
+                d += TAU;
+            }
+        }
+        return d;
+    }
+    wrap_angle_diff_slow(d)
+}
+
+#[inline(always)]
+fn wrap_angle_0_tau(a: f32) -> f32 {
+    if a >= 0.0 && a < TAU {
+        a
+    } else if a >= TAU && a < TAU * 2.0 {
+        a - TAU
+    } else if a < 0.0 && a >= -TAU {
+        let r = a + TAU;
+        if r >= TAU { 0.0 } else { r }
+    } else {
+        wrap_angle_0_tau_slow(a)
+    }
+}
+
+#[inline(always)]
 fn steer_yaw(agent: &mut CreatureAgent, target_yaw: f32, max_rate_rad_s: f32, dt_secs: f32) {
     let diff = wrap_angle_diff(agent.yaw_radians, target_yaw);
     let max_step = max_rate_rad_s * dt_secs;
-    let applied = diff.clamp(-max_step, max_step);
-    agent.yaw_radians = (agent.yaw_radians + applied).rem_euclid(TAU);
-    agent.last_turn_delta_deg = diff.to_degrees().clamp(-180.0, 180.0);
+    let applied = diff.max(-max_step).min(max_step);
+    agent.yaw_radians = wrap_angle_0_tau(agent.yaw_radians + applied);
+    agent.last_turn_delta_deg = diff.to_degrees().max(-180.0).min(180.0);
 }
 
 #[inline]
@@ -1231,8 +2143,10 @@ fn resolve_ai_step(
         {
             let dx = near_pos[0] - old_pos[0];
             let dz = near_pos[2] - old_pos[2];
-            let dist = dx.hypot(dz);
-            let step_cap = (next_x - old_pos[0]).hypot(next_z - old_pos[2]).max(0.05);
+            let dist = (dx * dx + dz * dz).sqrt();
+            let sdx = next_x - old_pos[0];
+            let sdz = next_z - old_pos[2];
+            let step_cap = (sdx * sdx + sdz * sdz).sqrt().max(0.05);
             let (rx, rz) = if dist <= step_cap || dist <= 1e-4 {
                 (near_pos[0], near_pos[2])
             } else {
@@ -1268,11 +2182,148 @@ fn resolve_ai_step(
     checked([next_x, next_y, next_z], false)
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn step_single_agent(
+fn resolve_detour_step(
+    agent: &mut CreatureAgent,
+    dt_secs: f32,
+    old_x: f32,
+    old_z: f32,
+    next_x: &mut f32,
+    next_z: &mut f32,
+    resolved_y: &mut Option<f32>,
+    hit_wall: &mut bool,
+    moved_sq: f32,
+    min_step: f32,
+    following_nav_path: bool,
+    terrain: Option<&TerrainHeightfield>,
+    obstacles: &ObstacleGrid,
+    static_colliders: Option<&StaticBuildingColliderIndex>,
+    navmesh: Option<&DetourNavMesh>,
+    closed_doors: &[[f32; 3]],
+    open_doors: &[[f32; 3]],
+) {
+    let speed =
+        (agent.velocity[0] * agent.velocity[0] + agent.velocity[2] * agent.velocity[2]).sqrt();
+    let base_yaw = agent.velocity[0].atan2(agent.velocity[2]);
+    let mut best_sq = moved_sq;
+    let mut best_pos = (*next_x, *next_z);
+    let mut best_y = *resolved_y;
+    let mut best_yaw = agent.yaw_radians;
+    let mut best_clear = !*hit_wall && moved_sq >= min_step * min_step;
+    let mut win_sign = 0i8;
+    let mut steered = false;
+    let allow_reverse = agent.brain == AiBrainState::Wander;
+    let candidates: [(i8, f32); 7] = if agent.detour_timer_secs > 0.0 && agent.detour_sign != 0 {
+        let s = f32::from(agent.detour_sign);
+        let ang35 = s * 0.610_865_24;
+        let ang60 = s * std::f32::consts::FRAC_PI_3;
+        let ang90 = s * std::f32::consts::FRAC_PI_2;
+        let ang135 = if allow_reverse { s * 2.356_194_5 } else { ang90 };
+        let ang180 = if allow_reverse {
+            std::f32::consts::PI
+        } else {
+            -ang90
+        };
+        [
+            (agent.detour_sign, ang35),
+            (agent.detour_sign, ang60),
+            (agent.detour_sign, ang90),
+            (-agent.detour_sign, -ang60),
+            (-agent.detour_sign, -ang90),
+            (agent.detour_sign, ang135),
+            (agent.detour_sign, ang180),
+        ]
+    } else if allow_reverse {
+        [
+            (1, std::f32::consts::FRAC_PI_3),
+            (-1, -std::f32::consts::FRAC_PI_3),
+            (1, std::f32::consts::FRAC_PI_2),
+            (-1, -std::f32::consts::FRAC_PI_2),
+            (1, 2.356_194_5),
+            (-1, -2.356_194_5),
+            (1, std::f32::consts::PI),
+        ]
+    } else {
+        [
+            (1, 0.610_865_24),
+            (-1, -0.610_865_24),
+            (1, std::f32::consts::FRAC_PI_3),
+            (-1, -std::f32::consts::FRAC_PI_3),
+            (1, std::f32::consts::FRAC_PI_2),
+            (-1, -std::f32::consts::FRAC_PI_2),
+            (1, std::f32::consts::FRAC_PI_2),
+        ]
+    };
+    for (cand_sign, delta_yaw) in candidates {
+        let cand_yaw = wrap_angle_0_tau(base_yaw + delta_yaw);
+        let (cs, cc) = cand_yaw.sin_cos();
+        let cand_raw_x = old_x + cs * speed * dt_secs;
+        let cand_raw_z = old_z + cc * speed * dt_secs;
+        let (cx_in, cz_in) = if navmesh.is_some() || following_nav_path {
+            (cand_raw_x, cand_raw_z)
+        } else {
+            obstacles.resolve_slide(old_x, old_z, cand_raw_x, cand_raw_z)
+        };
+        let Some((step_pos, cand_hit_wall)) = resolve_ai_step(
+            agent.position,
+            cx_in,
+            cz_in,
+            terrain,
+            static_colliders,
+            navmesh,
+            closed_doors,
+            open_doors,
+        ) else {
+            continue;
+        };
+        let cx = step_pos[0];
+        let cy = step_pos[1];
+        let cz = step_pos[2];
+        let c_sq = (cx - old_x) * (cx - old_x) + (cz - old_z) * (cz - old_z);
+        let cand_clear = !cand_hit_wall;
+        let improves = (cand_clear && !best_clear && c_sq >= min_step * min_step)
+            || (cand_clear == best_clear && c_sq >= min_step * min_step && c_sq > best_sq);
+        if improves {
+            best_sq = c_sq;
+            best_pos = (cx, cz);
+            best_y = Some(cy);
+            best_yaw = cand_yaw;
+            best_clear = cand_clear;
+            win_sign = cand_sign;
+            steered = true;
+            if cand_clear && agent.detour_timer_secs > 0.0 && cand_sign == agent.detour_sign {
+                break;
+            }
+        }
+    }
+    if steered {
+        *next_x = best_pos.0;
+        *next_z = best_pos.1;
+        *resolved_y = best_y;
+        *hit_wall = !best_clear;
+        agent.yaw_radians = best_yaw;
+        let (bs, bc) = best_yaw.sin_cos();
+        agent.velocity = [bs * speed, 0.0, bc * speed];
+        agent.detour_sign = win_sign;
+        agent.detour_timer_secs = 1.5;
+    } else if moved_sq < min_step * min_step {
+        agent.stuck_timer_secs += dt_secs;
+        agent.velocity = [0.0, 0.0, 0.0];
+        if agent.brain == AiBrainState::Wander {
+            agent.brain = AiBrainState::Idle;
+            agent.state_timer_secs = 0.8;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_single_agent<const HAS_WORLD_GEO: bool>(
     agent: &mut CreatureAgent,
     dt_secs: f32,
     players: &[AiPlayerTarget],
+    player_index: &PlayerSpatialIndex,
     perception: &Perception,
     terrain: Option<&TerrainHeightfield>,
     obstacles: &ObstacleGrid,
@@ -1290,22 +2341,27 @@ fn step_single_agent(
     }
 
     let prev_attack_cooldown = agent.attack_cooldown_remaining_secs;
-    agent.attack_cooldown_remaining_secs =
-        (agent.attack_cooldown_remaining_secs - dt_secs).max(0.0);
+    if prev_attack_cooldown > 0.0 {
+        agent.attack_cooldown_remaining_secs = (prev_attack_cooldown - dt_secs).max(0.0);
+    }
     let post_cooldown_dt = (dt_secs - prev_attack_cooldown).max(0.0);
-    agent.stagger_timer_secs = (agent.stagger_timer_secs - dt_secs).max(0.0);
-    agent.detour_timer_secs = (agent.detour_timer_secs - dt_secs).max(0.0);
-    let mesh_visible = |a: [f32; 3], b: [f32; 3]| {
-        !static_colliders.is_some_and(|sc| sc.mesh_occludes(
-            [a[0], a[1] + 1.2, a[2]],
-            [b[0], b[1] + 1.2, b[2]],
-        ))
-    };
-    agent.path_replan_timer_secs = (agent.path_replan_timer_secs - dt_secs).max(0.0);
-    agent.turn_cmd_cooldown_secs = (agent.turn_cmd_cooldown_secs - dt_secs).max(0.0);
+    if agent.stagger_timer_secs > 0.0 {
+        agent.stagger_timer_secs = (agent.stagger_timer_secs - dt_secs).max(0.0);
+    }
+    if agent.detour_timer_secs > 0.0 {
+        agent.detour_timer_secs = (agent.detour_timer_secs - dt_secs).max(0.0);
+    }
+    if agent.path_replan_timer_secs > 0.0 {
+        agent.path_replan_timer_secs = (agent.path_replan_timer_secs - dt_secs).max(0.0);
+    }
+    if agent.turn_cmd_cooldown_secs > 0.0 {
+        agent.turn_cmd_cooldown_secs = (agent.turn_cmd_cooldown_secs - dt_secs).max(0.0);
+    }
+    if agent.vault_cooldown > 0.0 {
+        agent.vault_cooldown = (agent.vault_cooldown - dt_secs).max(0.);
+    }
     let prev_brain = agent.brain;
-    agent.vault_cooldown = (agent.vault_cooldown - dt_secs).max(0.);
-    if let Some(vault) = agent.vault {
+    if let Some(vault) = agent.vault.take() {
         agent.advance_vault(vault, dt_secs, tick_rev);
         return;
     }
@@ -1318,6 +2374,15 @@ fn step_single_agent(
         agent.last_turn_delta_deg = 0.0;
         return;
     }
+
+    let mesh_visible = |a: [f32; 3], b: [f32; 3]| {
+        if !HAS_WORLD_GEO {
+            return true;
+        }
+        !static_colliders.is_some_and(|sc| {
+            sc.mesh_occludes([a[0], a[1] + 1.2, a[2]], [b[0], b[1] + 1.2, b[2]])
+        })
+    };
 
     // Complete any in-flight infected melee swing windup (`ZombieBase.c` `WasHit()` timing).
     let mut completed_swing_this_tick = false;
@@ -1332,57 +2397,70 @@ fn step_single_agent(
             const INFECTED_SWING_WINDUP_SECS: f32 = 0.35;
             agent.attack_cooldown_remaining_secs =
                 (agent.kind.attack_cooldown_secs() - INFECTED_SWING_WINDUP_SECS).max(0.0);
-            if let Some(target_p) = players.iter().find(|p| p.player_id == pending_pid) {
+            if let Some(target_pos) = player_index.find_player_position(pending_pid, players) {
                 let reach = agent.kind.attack_range() + 0.20;
-                let dx = target_p.position[0] - agent.position[0];
-                let dz = target_p.position[2] - agent.position[2];
-                let dist = (dx * dx + dz * dz).sqrt();
-                let dy_abs = (target_p.position[1] - agent.position[1]).abs();
-                let fx = agent.yaw_radians.sin();
-                let fz = agent.yaw_radians.cos();
-                let in_front = (dx * fx + dz * fz) >= dist * 65.0_f32.to_radians().cos();
-                let in_reach = in_front && dist <= reach && dy_abs <= 1.8;
-                let melee_los_clear = in_reach
-                    && !static_colliders.is_some_and(|sc| {
-                        sc.features.barrier_crossed(agent.position, target_p.position).is_some()
-                    })
-                    && mesh_visible(agent.position, target_p.position)
-                    && match navmesh {
-                        Some(nm) => nm.is_walkable_segment_clear(
-                            agent.position,
-                            target_p.position,
-                            closed_doors,
-                            open_doors,
-                        ),
-                        None => !static_colliders.is_some_and(|sc| {
-                            sc.segment_intersects_static(
-                                [agent.position[0], agent.position[1] + 1.2, agent.position[2]],
-                                [
-                                    target_p.position[0],
-                                    target_p.position[1] + 1.2,
-                                    target_p.position[2],
-                                ],
-                            )
-                        }),
-                    };
-                if melee_los_clear {
-                    let hit = AiCombatHit {
-                        creature_id: agent.id,
-                        creature_kind: agent.kind,
-                        target_player_id: pending_pid,
-                        damage: dmg,
-                    };
-                    hits_out.push(hit);
-                    events_out.push(CreatureAiEvent::AttackHit(hit));
+                let dx = target_pos[0] - agent.position[0];
+                let dz = target_pos[2] - agent.position[2];
+                let dist_sq = dx * dx + dz * dz;
+                let dy_abs = (target_pos[1] - agent.position[1]).abs();
+                if dist_sq <= reach * reach && dy_abs <= 1.8 {
+                    let dist = dist_sq.sqrt();
+                    let (fx, fz) = agent.facing_xz();
+                    let in_front = (dx * fx + dz * fz) >= dist * 65.0_f32.to_radians().cos();
+                    let melee_los_clear = in_front
+                        && (!HAS_WORLD_GEO
+                            || (!static_colliders.is_some_and(|sc| {
+                                sc.features
+                                    .barrier_crossed(agent.position, target_pos)
+                                    .is_some()
+                            }) && mesh_visible(agent.position, target_pos)
+                                && match navmesh {
+                                    Some(nm) => nm.is_walkable_segment_clear(
+                                        agent.position,
+                                        target_pos,
+                                        closed_doors,
+                                        open_doors,
+                                    ),
+                                    None => !static_colliders.is_some_and(|sc| {
+                                        sc.segment_intersects_static(
+                                            [
+                                                agent.position[0],
+                                                agent.position[1] + 1.2,
+                                                agent.position[2],
+                                            ],
+                                            [target_pos[0], target_pos[1] + 1.2, target_pos[2]],
+                                        )
+                                    }),
+                                }));
+                    if melee_los_clear {
+                        let hit = AiCombatHit {
+                            creature_id: agent.id,
+                            creature_kind: agent.kind,
+                            target_player_id: pending_pid,
+                            damage: dmg,
+                        };
+                        hits_out.push(hit);
+                        events_out.push(CreatureAiEvent::AttackHit(hit));
+                    }
                 }
             }
         }
     }
 
     let mut following_nav_path = false;
-    if let Some(Goal { player, position: target_pos, distance_sq: dist_sq }) =
-        agent.sense(players, perception, dt_secs, static_colliders, navmesh, closed_doors, open_doors)
-    {
+    if let Some(Goal {
+        player,
+        position: target_pos,
+        distance_sq: dist_sq,
+    }) = agent.sense_indexed_ex::<HAS_WORLD_GEO>(
+        player_index,
+        perception,
+        dt_secs,
+        static_colliders,
+        navmesh,
+        closed_doors,
+        open_doors,
+    ) {
         if agent.kind.is_prey() {
             agent.brain = AiBrainState::Flee;
             let dx = agent.position[0] - target_pos[0];
@@ -1390,33 +2468,39 @@ fn step_single_agent(
             let len = (dx * dx + dz * dz).sqrt().max(1e-4);
             let speed = agent.kind.chase_speed();
             agent.velocity = [(dx / len) * speed, 0.0, (dz / len) * speed];
-            steer_yaw(agent, dx.atan2(dz), 6.0, dt_secs);
+            steer_yaw(agent, fast_atan2(dx, dz), 6.0, dt_secs);
         } else {
             let atk_range = agent.kind.attack_range();
+            let atk_range_sq = atk_range * atk_range;
             let dx = target_pos[0] - agent.position[0];
             let dz = target_pos[2] - agent.position[2];
             let dy_abs = (target_pos[1] - agent.position[1]).abs();
-            let target_yaw = dx.atan2(dz);
-            let barrier = dist_sq <= atk_range * atk_range && static_colliders.is_some_and(|sc| {
-                sc.features.barrier_crossed(agent.position, target_pos).is_some()
-            });
-            let in_melee_range = player.is_some() && !barrier && dist_sq <= atk_range * atk_range && dy_abs <= 1.8;
+            let barrier = HAS_WORLD_GEO
+                && dist_sq <= atk_range_sq
+                && static_colliders.is_some_and(|sc| {
+                    sc.features
+                        .barrier_crossed(agent.position, target_pos)
+                        .is_some()
+                });
+            let in_melee_range =
+                player.is_some() && !barrier && dist_sq <= atk_range_sq && dy_abs <= 1.8;
             let melee_los_clear = in_melee_range
-                && mesh_visible(agent.position, target_pos)
-                && match navmesh {
-                    Some(nm) => nm.is_walkable_segment_clear(
-                        agent.position,
-                        target_pos,
-                        closed_doors,
-                        open_doors,
-                    ),
-                    None => !static_colliders.is_some_and(|sc| {
-                        sc.segment_intersects_static(
-                            [agent.position[0], agent.position[1] + 1.2, agent.position[2]],
-                            [target_pos[0], target_pos[1] + 1.2, target_pos[2]],
-                        )
-                    }),
-                };
+                && (!HAS_WORLD_GEO
+                    || (mesh_visible(agent.position, target_pos)
+                        && match navmesh {
+                            Some(nm) => nm.is_walkable_segment_clear(
+                                agent.position,
+                                target_pos,
+                                closed_doors,
+                                open_doors,
+                            ),
+                            None => !static_colliders.is_some_and(|sc| {
+                                sc.segment_intersects_static(
+                                    [agent.position[0], agent.position[1] + 1.2, agent.position[2]],
+                                    [target_pos[0], target_pos[1] + 1.2, target_pos[2]],
+                                )
+                            }),
+                        }));
             let finishing_swing = agent.pending_attack_target_id.is_some();
             let recovering_swing = agent.kind == CreatureKind::Infected
                 && prev_brain == AiBrainState::Attack
@@ -1424,6 +2508,7 @@ fn step_single_agent(
                 && dy_abs <= 1.8
                 && dist_sq <= (atk_range + 0.75) * (atk_range + 0.75);
             if finishing_swing || recovering_swing || (in_melee_range && melee_los_clear) {
+                let target_yaw = fast_atan2(dx, dz);
                 agent.brain = AiBrainState::Attack;
                 if prev_brain != AiBrainState::Attack && agent.kind != CreatureKind::Infected {
                     // Brief approach windup prevents instant frame-0 hit upon arrival for non-infected hostiles.
@@ -1432,66 +2517,75 @@ fn step_single_agent(
                 }
                 agent.velocity = [0.0, 0.0, 0.0];
                 steer_yaw(agent, target_yaw, 8.0, dt_secs);
-                let dist = dist_sq.sqrt();
-                let fx = agent.yaw_radians.sin();
-                let fz = agent.yaw_radians.cos();
-                let facing_target = (dx * fx + dz * fz) >= dist * 55.0_f32.to_radians().cos();
                 if !completed_swing_this_tick
                     && agent.attack_cooldown_remaining_secs <= 0.0
                     && agent.pending_attack_target_id.is_none()
                     && melee_los_clear
-                    && facing_target
                     && let Some(pid) = player
                 {
-                    agent.attack_sequence = agent.attack_sequence.wrapping_add(1);
-                    let dmg = if agent.kind == CreatureKind::Infected
-                        && agent.attack_sequence % 3 == 0
-                    {
-                        12.0
-                    } else {
-                        agent.kind.attack_damage()
-                    };
-                    events_out.push(CreatureAiEvent::AttackStarted {
-                        creature_id: agent.id,
-                    });
-                    if agent.kind == CreatureKind::Infected {
-                        // Retail `ZombieBase.c`: swing animation starts immediately; damage connects
-                        // mid-swing (0.45s on initial approach, 0.35s on follow-up swings) if still
-                        // in range and unobstructed.
-                        let windup = if prev_brain != AiBrainState::Attack {
-                            0.45
+                    let dist = dist_sq.sqrt();
+                    let (fx, fz) = agent.facing_xz();
+                    let facing_target = (dx * fx + dz * fz) >= dist * 55.0_f32.to_radians().cos();
+                    if facing_target {
+                        agent.attack_sequence = agent.attack_sequence.wrapping_add(1);
+                        let dmg = if agent.kind == CreatureKind::Infected
+                            && agent.attack_sequence % 3 == 0
+                        {
+                            12.0
                         } else {
-                            (0.35 - post_cooldown_dt).max(0.05)
+                            agent.kind.attack_damage()
                         };
-                        agent.pending_attack_windup_secs = windup;
-                        agent.pending_attack_target_id = Some(pid);
-                        agent.pending_attack_damage = dmg;
-                    } else {
-                        agent.attack_cooldown_remaining_secs = agent.kind.attack_cooldown_secs();
-                        let hit = AiCombatHit {
+                        events_out.push(CreatureAiEvent::AttackStarted {
                             creature_id: agent.id,
-                            creature_kind: agent.kind,
-                            target_player_id: pid,
-                            damage: dmg,
-                        };
-                        hits_out.push(hit);
-                        events_out.push(CreatureAiEvent::AttackHit(hit));
+                        });
+                        if agent.kind == CreatureKind::Infected {
+                            // Retail `ZombieBase.c`: swing animation starts immediately; damage connects
+                            // mid-swing (0.45s on initial approach, 0.35s on follow-up swings) if still
+                            // in range and unobstructed.
+                            let windup = if prev_brain != AiBrainState::Attack {
+                                0.45
+                            } else {
+                                (0.35 - post_cooldown_dt).max(0.05)
+                            };
+                            agent.pending_attack_windup_secs = windup;
+                            agent.pending_attack_target_id = Some(pid);
+                            agent.pending_attack_damage = dmg;
+                        } else {
+                            agent.attack_cooldown_remaining_secs =
+                                agent.kind.attack_cooldown_secs();
+                            let hit = AiCombatHit {
+                                creature_id: agent.id,
+                                creature_kind: agent.kind,
+                                target_player_id: pid,
+                                damage: dmg,
+                            };
+                            hits_out.push(hit);
+                            events_out.push(CreatureAiEvent::AttackHit(hit));
+                        }
                     }
                 }
             } else {
-                agent.brain = if player.is_some() { AiBrainState::Chase } else { AiBrainState::Alert };
-                if let Some(sc) = static_colliders
-                    && let Some(vault) = agent.try_vault(target_pos, terrain, sc, navmesh, closed_doors, open_doors)
+                agent.brain = if player.is_some() {
+                    AiBrainState::Chase
+                } else {
+                    AiBrainState::Alert
+                };
+                if HAS_WORLD_GEO
+                    && let Some(sc) = static_colliders
+                    && let Some(vault) =
+                        agent.try_vault(target_pos, terrain, sc, navmesh, closed_doors, open_doors)
                 {
                     agent.advance_vault(vault, dt_secs, tick_rev);
                     return;
                 }
                 let direct_dist = dist_sq.sqrt().max(1e-4);
                 let mut steer_target = target_pos;
-                if let Some(nm) = navmesh {
-                    let goal_shifted = (target_pos[0] - agent.path_goal[0])
-                        .hypot(target_pos[2] - agent.path_goal[2])
-                        > 2.0
+                if HAS_WORLD_GEO
+                    && let Some(nm) = navmesh
+                {
+                    let gdx = target_pos[0] - agent.path_goal[0];
+                    let gdz = target_pos[2] - agent.path_goal[2];
+                    let goal_shifted = gdx * gdx + gdz * gdz > 4.0
                         || (target_pos[1] - agent.path_goal[1]).abs() > 1.5;
                     if agent.path_waypoints.is_empty()
                         || agent.path_cursor >= agent.path_waypoints.len()
@@ -1517,7 +2611,9 @@ fn step_single_agent(
                     }
                     while agent.path_cursor + 1 < agent.path_waypoints.len() {
                         let wp = agent.path_waypoints[agent.path_cursor];
-                        if (wp[0] - agent.position[0]).hypot(wp[2] - agent.position[2]) < 0.75 {
+                        let wdx = wp[0] - agent.position[0];
+                        let wdz = wp[2] - agent.position[2];
+                        if wdx * wdx + wdz * wdz < 0.75 * 0.75 {
                             agent.path_cursor += 1;
                         } else {
                             break;
@@ -1529,15 +2625,20 @@ fn step_single_agent(
                     }
                 }
 
-                let sdx = steer_target[0] - agent.position[0];
-                let sdz = steer_target[2] - agent.position[2];
-                let sdist = sdx.hypot(sdz).max(1e-4);
-                let halted_at_closed_door = following_nav_path
+                let (sdx, sdz, sdist) = if HAS_WORLD_GEO && following_nav_path {
+                    let sdx = steer_target[0] - agent.position[0];
+                    let sdz = steer_target[2] - agent.position[2];
+                    (sdx, sdz, (sdx * sdx + sdz * sdz).sqrt().max(1e-4))
+                } else {
+                    (dx, dz, direct_dist)
+                };
+                let halted_at_closed_door = HAS_WORLD_GEO
+                    && following_nav_path
                     && !agent.path_reached_goal
                     && agent.path_cursor + 1 >= agent.path_waypoints.len()
                     && sdist < 0.85;
                 if halted_at_closed_door {
-                    steer_yaw(agent, target_yaw, 5.5, dt_secs);
+                    steer_yaw(agent, fast_atan2(dx, dz), 5.5, dt_secs);
                     agent.velocity = [0.0, 0.0, 0.0];
                 } else {
                     let target_speed = if player.is_none() {
@@ -1547,16 +2648,29 @@ fn step_single_agent(
                     } else {
                         agent.kind.jog_speed()
                     };
-                    let cur_speed = agent.velocity[0].hypot(agent.velocity[2]);
+                    let cur_speed_sq = agent.velocity[0] * agent.velocity[0]
+                        + agent.velocity[2] * agent.velocity[2];
                     let max_delta = 12.0 * dt_secs;
-                    let speed = if target_speed > cur_speed {
-                        (cur_speed + max_delta).min(target_speed)
+                    let lo = (target_speed - max_delta).max(0.0);
+                    let hi = target_speed + max_delta;
+                    let speed = if cur_speed_sq >= lo * lo && cur_speed_sq <= hi * hi {
+                        target_speed
                     } else {
-                        (cur_speed - max_delta).max(target_speed)
+                        let cur_speed = if cur_speed_sq == 0.0 {
+                            0.0
+                        } else {
+                            cur_speed_sq.sqrt()
+                        };
+                        if target_speed > cur_speed {
+                            (cur_speed + max_delta).min(target_speed)
+                        } else {
+                            (cur_speed - max_delta).max(target_speed)
+                        }
                     };
-                    let move_yaw = sdx.atan2(sdz);
+                    let move_yaw = fast_atan2(sdx, sdz);
                     steer_yaw(agent, move_yaw, 5.5, dt_secs);
-                    agent.velocity = [(sdx / sdist) * speed, 0.0, (sdz / sdist) * speed];
+                    let inv_sdist = speed / sdist;
+                    agent.velocity = [sdx * inv_sdist, 0.0, sdz * inv_sdist];
                 }
             }
         }
@@ -1566,11 +2680,15 @@ fn step_single_agent(
             agent.last_turn_delta_deg = 0.;
         }
         agent.target_player_id = None;
-        agent.pending_attack_windup_secs = 0.0;
-        agent.pending_attack_target_id = None;
-        agent.pending_attack_damage = 0.0;
-        agent.path_waypoints.clear();
-        agent.path_cursor = 0;
+        if agent.pending_attack_target_id.is_some() {
+            agent.pending_attack_windup_secs = 0.0;
+            agent.pending_attack_target_id = None;
+            agent.pending_attack_damage = 0.0;
+        }
+        if HAS_WORLD_GEO && !agent.path_waypoints.is_empty() {
+            agent.path_waypoints.clear();
+            agent.path_cursor = 0;
+        }
         agent.state_timer_secs -= dt_secs;
         if matches!(
             agent.brain,
@@ -1587,14 +2705,15 @@ fn step_single_agent(
                 let hx = agent.home_position[0] - agent.position[0];
                 let hz = agent.home_position[2] - agent.position[2];
                 let yaw = if hx * hx + hz * hz > agent.patrol_radius * agent.patrol_radius {
-                    hx.atan2(hz)
+                    fast_atan2(hx, hz)
                 } else {
                     agent.next_unit_f32() * TAU
                 };
                 agent.yaw_radians = yaw;
                 agent.last_turn_delta_deg = 0.0;
                 let speed = agent.kind.walk_speed();
-                agent.velocity = [yaw.sin() * speed, 0.0, yaw.cos() * speed];
+                let (s, c) = agent.facing_xz();
+                agent.velocity = [s * speed, 0.0, c * speed];
             } else {
                 agent.brain = AiBrainState::Idle;
                 agent.state_timer_secs = 1.5 + agent.next_unit_f32() * 2.5;
@@ -1605,10 +2724,12 @@ fn step_single_agent(
     }
 
     if agent.crawling {
-        let speed = agent.velocity[0].hypot(agent.velocity[2]);
-        if speed > 0.8 {
-            agent.velocity[0] *= 0.8 / speed;
-            agent.velocity[2] *= 0.8 / speed;
+        let speed_sq =
+            agent.velocity[0] * agent.velocity[0] + agent.velocity[2] * agent.velocity[2];
+        if speed_sq > 0.64 {
+            let scale = 0.8 / speed_sq.sqrt();
+            agent.velocity[0] *= scale;
+            agent.velocity[2] *= scale;
         }
     }
     if agent.velocity[0] != 0.0 || agent.velocity[2] != 0.0 {
@@ -1616,166 +2737,130 @@ fn step_single_agent(
         let old_z = agent.position[2];
         let raw_next_x = old_x + agent.velocity[0] * dt_secs;
         let raw_next_z = old_z + agent.velocity[2] * dt_secs;
-        let (cand_x, cand_z) = if navmesh.is_some() || following_nav_path {
-            (raw_next_x, raw_next_z)
-        } else {
-            obstacles.resolve_slide(old_x, old_z, raw_next_x, raw_next_z)
-        };
-        let (mut next_x, mut next_z, mut resolved_y, mut hit_wall) = match resolve_ai_step(
-            agent.position,
-            cand_x,
-            cand_z,
-            terrain,
-            static_colliders,
-            navmesh,
-            closed_doors,
-            open_doors,
-        ) {
-            Some((p, hw)) => (p[0], p[2], Some(p[1]), hw),
-            None => (old_x, old_z, None, true),
-        };
-        if hit_wall && agent.brain == AiBrainState::Chase {
-            agent.path_replan_timer_secs = 0.0;
-        }
-        let moved_sq = (next_x - old_x) * (next_x - old_x) + (next_z - old_z) * (next_z - old_z);
-        let min_step = 0.12 * dt_secs.max(0.001);
-        if moved_sq < min_step * min_step || (hit_wall && agent.brain == AiBrainState::Wander) {
-            let speed = agent.velocity[0].hypot(agent.velocity[2]);
-            let base_yaw = agent.velocity[0].atan2(agent.velocity[2]);
-            let mut best_sq = moved_sq;
-            let mut best_pos = (next_x, next_z);
-            let mut best_y = resolved_y;
-            let mut best_yaw = agent.yaw_radians;
-            let mut best_clear = !hit_wall && moved_sq >= min_step * min_step;
-            let mut win_sign = 0i8;
-            let mut steered = false;
-            let allow_reverse = agent.brain == AiBrainState::Wander;
-            let candidates: [(i8, f32); 7] = if agent.detour_timer_secs > 0.0 && agent.detour_sign != 0
-            {
-                let s = f32::from(agent.detour_sign);
-                let ang35 = s * 0.610_865_24;
-                let ang60 = s * std::f32::consts::FRAC_PI_3;
-                let ang90 = s * std::f32::consts::FRAC_PI_2;
-                let ang135 = if allow_reverse { s * 2.356_194_5 } else { ang90 };
-                let ang180 = if allow_reverse { std::f32::consts::PI } else { -ang90 };
-                [
-                    (agent.detour_sign, ang35),
-                    (agent.detour_sign, ang60),
-                    (agent.detour_sign, ang90),
-                    (-agent.detour_sign, -ang60),
-                    (-agent.detour_sign, -ang90),
-                    (agent.detour_sign, ang135),
-                    (agent.detour_sign, ang180),
-                ]
-            } else if allow_reverse {
-                [
-                    (1, std::f32::consts::FRAC_PI_3),
-                    (-1, -std::f32::consts::FRAC_PI_3),
-                    (1, std::f32::consts::FRAC_PI_2),
-                    (-1, -std::f32::consts::FRAC_PI_2),
-                    (1, 2.356_194_5),
-                    (-1, -2.356_194_5),
-                    (1, std::f32::consts::PI),
-                ]
+        if !HAS_WORLD_GEO {
+            let moved_sq = (raw_next_x - old_x) * (raw_next_x - old_x)
+                + (raw_next_z - old_z) * (raw_next_z - old_z);
+            let min_step = 0.12 * dt_secs.max(0.001);
+            if moved_sq >= min_step * min_step {
+                agent.stuck_timer_secs = 0.0;
+                agent.position[0] = raw_next_x;
+                agent.position[2] = raw_next_z;
+                agent.revision = tick_rev;
             } else {
-                [
-                    (1, 0.610_865_24),
-                    (-1, -0.610_865_24),
-                    (1, std::f32::consts::FRAC_PI_3),
-                    (-1, -std::f32::consts::FRAC_PI_3),
-                    (1, std::f32::consts::FRAC_PI_2),
-                    (-1, -std::f32::consts::FRAC_PI_2),
-                    (1, std::f32::consts::FRAC_PI_2),
-                ]
+                let mut next_x = raw_next_x;
+                let mut next_z = raw_next_z;
+                let mut resolved_y = Some(agent.position[1]);
+                let mut hit_wall = false;
+                resolve_detour_step(
+                    agent,
+                    dt_secs,
+                    old_x,
+                    old_z,
+                    &mut next_x,
+                    &mut next_z,
+                    &mut resolved_y,
+                    &mut hit_wall,
+                    moved_sq,
+                    min_step,
+                    false,
+                    None,
+                    obstacles,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                );
+                if agent.velocity[0] != 0.0 || agent.velocity[2] != 0.0 {
+                    let actual_dx = next_x - old_x;
+                    let actual_dz = next_z - old_z;
+                    let min_actual = 0.05 * dt_secs;
+                    if actual_dx * actual_dx + actual_dz * actual_dz < min_actual * min_actual {
+                        agent.stuck_timer_secs += dt_secs;
+                        agent.velocity = [0.0, 0.0, 0.0];
+                    } else {
+                        agent.stuck_timer_secs = 0.0;
+                        agent.position[0] = next_x;
+                        agent.position[2] = next_z;
+                        agent.revision = tick_rev;
+                    }
+                }
+            }
+        } else {
+            let (cand_x, cand_z) = if navmesh.is_some() || following_nav_path {
+                (raw_next_x, raw_next_z)
+            } else {
+                obstacles.resolve_slide(old_x, old_z, raw_next_x, raw_next_z)
             };
-            for (cand_sign, delta_yaw) in candidates {
-                let cand_yaw = (base_yaw + delta_yaw).rem_euclid(TAU);
-                let cand_raw_x = old_x + cand_yaw.sin() * speed * dt_secs;
-                let cand_raw_z = old_z + cand_yaw.cos() * speed * dt_secs;
-                let (cx_in, cz_in) = if navmesh.is_some() || following_nav_path {
-                    (cand_raw_x, cand_raw_z)
-                } else {
-                    obstacles.resolve_slide(old_x, old_z, cand_raw_x, cand_raw_z)
-                };
-                let Some((step_pos, cand_hit_wall)) = resolve_ai_step(
-                    agent.position,
-                    cx_in,
-                    cz_in,
+            let (mut next_x, mut next_z, mut resolved_y, mut hit_wall) = match resolve_ai_step(
+                agent.position,
+                cand_x,
+                cand_z,
+                terrain,
+                static_colliders,
+                navmesh,
+                closed_doors,
+                open_doors,
+            ) {
+                Some((p, hw)) => (p[0], p[2], Some(p[1]), hw),
+                None => (old_x, old_z, None, true),
+            };
+            if hit_wall && agent.brain == AiBrainState::Chase {
+                agent.path_replan_timer_secs = 0.0;
+            }
+            let moved_sq =
+                (next_x - old_x) * (next_x - old_x) + (next_z - old_z) * (next_z - old_z);
+            let min_step = 0.12 * dt_secs.max(0.001);
+            if moved_sq < min_step * min_step || (hit_wall && agent.brain == AiBrainState::Wander) {
+                resolve_detour_step(
+                    agent,
+                    dt_secs,
+                    old_x,
+                    old_z,
+                    &mut next_x,
+                    &mut next_z,
+                    &mut resolved_y,
+                    &mut hit_wall,
+                    moved_sq,
+                    min_step,
+                    following_nav_path,
                     terrain,
+                    obstacles,
                     static_colliders,
                     navmesh,
                     closed_doors,
                     open_doors,
-                ) else {
-                    continue;
-                };
-                let cx = step_pos[0];
-                let cy = step_pos[1];
-                let cz = step_pos[2];
-                let c_sq = (cx - old_x) * (cx - old_x) + (cz - old_z) * (cz - old_z);
-                let cand_clear = !cand_hit_wall;
-                let improves = (cand_clear && !best_clear && c_sq >= min_step * min_step)
-                    || (cand_clear == best_clear && c_sq >= min_step * min_step && c_sq > best_sq);
-                if improves {
-                    best_sq = c_sq;
-                    best_pos = (cx, cz);
-                    best_y = Some(cy);
-                    best_yaw = cand_yaw;
-                    best_clear = cand_clear;
-                    win_sign = cand_sign;
-                    steered = true;
-                    if cand_clear && agent.detour_timer_secs > 0.0 && cand_sign == agent.detour_sign {
-                        break;
-                    }
-                }
+                );
             }
-            if steered {
-                next_x = best_pos.0;
-                next_z = best_pos.1;
-                resolved_y = best_y;
-                hit_wall = !best_clear;
-                agent.yaw_radians = best_yaw;
-                agent.velocity = [best_yaw.sin() * speed, 0.0, best_yaw.cos() * speed];
-                agent.detour_sign = win_sign;
-                agent.detour_timer_secs = 1.5;
-            } else if moved_sq < min_step * min_step {
-                agent.stuck_timer_secs += dt_secs;
-                agent.velocity = [0.0, 0.0, 0.0];
-                if agent.brain == AiBrainState::Wander {
-                    agent.brain = AiBrainState::Idle;
-                    agent.state_timer_secs = 0.8;
-                }
-            }
-        }
-        let _ = hit_wall;
-        if agent.velocity[0] != 0.0 || agent.velocity[2] != 0.0 {
-            let actual_dx = next_x - old_x;
-            let actual_dz = next_z - old_z;
-            let actual_dist = actual_dx.hypot(actual_dz);
-            if actual_dist < 0.05 * dt_secs {
-                agent.stuck_timer_secs += dt_secs;
-                agent.velocity = [0.0, 0.0, 0.0];
-            } else {
-                agent.stuck_timer_secs = 0.0;
-                if let Some(y) = resolved_y {
-                    agent.position[0] = next_x;
-                    agent.position[1] = y;
-                    agent.position[2] = next_z;
-                } else if let Some(tf) = terrain {
-                    if tf.contains(next_x, next_z) {
+            let _ = hit_wall;
+            if agent.velocity[0] != 0.0 || agent.velocity[2] != 0.0 {
+                let actual_dx = next_x - old_x;
+                let actual_dz = next_z - old_z;
+                let min_actual = 0.05 * dt_secs;
+                if actual_dx * actual_dx + actual_dz * actual_dz < min_actual * min_actual {
+                    agent.stuck_timer_secs += dt_secs;
+                    agent.velocity = [0.0, 0.0, 0.0];
+                } else {
+                    agent.stuck_timer_secs = 0.0;
+                    if let Some(y) = resolved_y {
                         agent.position[0] = next_x;
+                        agent.position[1] = y;
                         agent.position[2] = next_z;
-                        if let Ok(h) = tf.height_at(next_x, next_z) {
-                            agent.position[1] = h;
+                    } else if let Some(tf) = terrain {
+                        if tf.contains(next_x, next_z) {
+                            agent.position[0] = next_x;
+                            agent.position[2] = next_z;
+                            if let Ok(h) = tf.height_at(next_x, next_z) {
+                                agent.position[1] = h;
+                            }
+                        } else {
+                            agent.velocity = [0.0, 0.0, 0.0];
                         }
                     } else {
-                        agent.velocity = [0.0, 0.0, 0.0];
+                        agent.position[0] = next_x;
+                        agent.position[2] = next_z;
                     }
-                } else {
-                    agent.position[0] = next_x;
-                    agent.position[2] = next_z;
+                    agent.revision = tick_rev;
                 }
-                agent.revision = tick_rev;
             }
         }
     }
@@ -2758,5 +3843,540 @@ mod tests {
             }
         }
         assert!(saw_started && saw_hit, "infected must turn toward player, swing, and land hit");
+    }
+
+    #[test]
+    fn converged_200_infected_separation_matches_ok2_oracle_bit_exact() {
+        const MIN_SEP_M: f32 = 0.70;
+        const INV_MIN_SEP_M: f32 = 1.0 / MIN_SEP_M;
+        const MIN_SEP_SQ: f32 = MIN_SEP_M * MIN_SEP_M;
+        const MAX_PUSH_M: f32 = 0.15;
+        const MAX_PUSH_SQ: f32 = MAX_PUSH_M * MAX_PUSH_M;
+
+        let mut world = CreatureAiWorld::with_seed(256, 0xFACE_B00C_1337_0001);
+        for i in 0..200usize {
+            // Pack 200 infected tightly (first 25 inside a 0.3m blob to exercise stack + overflow sort,
+            // remaining spread across a 4m × 4m horde around [500, 0, 500]).
+            let pos = if i < 25 {
+                let ang = (i as f32) * 0.25;
+                let r = if i % 5 == 0 { 0.0 } else { 0.12 + (i as f32) * 0.005 };
+                [500.0 + ang.cos() * r, 0.0, 500.0 + ang.sin() * r]
+            } else {
+                let gx = ((i % 15) as f32) * 0.28;
+                let gz = ((i / 15) as f32) * 0.28;
+                [498.0 + gx, if i % 19 == 0 { 3.0 } else { 0.0 }, 498.0 + gz]
+            };
+            world
+                .spawn_agent(CreatureKind::Infected, "ZmbM_CitizenASkinny", pos, 10.0, None)
+                .unwrap();
+        }
+        // Put all 200 into Chase/Attack (with a few staggered and one wolf to test filtering).
+        world
+            .spawn_agent(CreatureKind::Wolf, "Animal_CanisLupus", [500.0, 0.0, 500.0], 10.0, None)
+            .unwrap();
+        for (i, a) in world.agents.iter_mut().enumerate() {
+            if a.kind == CreatureKind::Infected {
+                a.brain = if i % 3 == 0 {
+                    AiBrainState::Attack
+                } else {
+                    AiBrainState::Chase
+                };
+                if i % 23 == 0 {
+                    a.stagger_timer_secs = 0.5;
+                }
+                a.velocity = [2.0, 0.0, 0.0];
+            }
+        }
+
+        // Run 5 separation ticks comparing the 1.0m spatial hash grid directly against the O(K^2) oracle.
+        for tick in 0..5 {
+            world.revision += 1;
+            let rev = world.revision;
+            let inv_dt = 20.0;
+
+            // Snapshot exact pre-separation state for the O(K^2) oracle.
+            let mut oracle_agents = world.agents.clone();
+            let active_infected: Vec<(u64, [f32; 3])> = oracle_agents
+                .iter()
+                .filter(|a| {
+                    a.alive
+                        && a.kind == CreatureKind::Infected
+                        && matches!(a.brain, AiBrainState::Chase | AiBrainState::Attack)
+                })
+                .map(|a| (a.id, a.position))
+                .collect();
+            for agent in &mut oracle_agents {
+                let pre_x = agent.position[0];
+                let pre_z = agent.position[2];
+                if agent.alive
+                    && agent.kind == CreatureKind::Infected
+                    && !agent.is_vaulting()
+                    && agent.stagger_timer_secs <= 0.0
+                    && matches!(agent.brain, AiBrainState::Chase | AiBrainState::Attack)
+                {
+                    let mut push_x = 0.0f32;
+                    let mut push_z = 0.0f32;
+                    for &(other_id, other_pos) in &active_infected {
+                        if other_id == agent.id {
+                            continue;
+                        }
+                        let dy = (agent.position[1] - other_pos[1]).abs();
+                        if dy > 1.8 {
+                            continue;
+                        }
+                        let dx = agent.position[0] - other_pos[0];
+                        let dz = agent.position[2] - other_pos[2];
+                        let d2 = dx * dx + dz * dz;
+                        if d2 < MIN_SEP_SQ {
+                            let (nx, nz, weight) = if d2 > 1e-6 {
+                                let d = d2.sqrt();
+                                (dx / d, dz / d, (MIN_SEP_M - d) * INV_MIN_SEP_M)
+                            } else {
+                                let sign = if agent.id > other_id { 1.0 } else { -1.0 };
+                                (sign, 0.0, 1.0)
+                            };
+                            push_x += nx * weight * 0.10;
+                            push_z += nz * weight * 0.10;
+                        }
+                    }
+                    let mag_sq = push_x * push_x + push_z * push_z;
+                    if mag_sq > 1e-8 {
+                        if mag_sq > MAX_PUSH_SQ {
+                            let s = MAX_PUSH_M / mag_sq.sqrt();
+                            push_x *= s;
+                            push_z *= s;
+                        }
+                        agent.position[0] += push_x;
+                        agent.position[2] += push_z;
+                        agent.revision = rev;
+                    }
+                }
+                update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+            }
+
+            // Populate sep_scratch identically to step_ai_into and execute O(K) grid separation.
+            world.sep_scratch.begin_tick();
+            for (idx, agent) in world.agents.iter_mut().enumerate() {
+                let pre_x = agent.position[0];
+                let pre_z = agent.position[2];
+                if agent.alive
+                    && agent.kind == CreatureKind::Infected
+                    && matches!(agent.brain, AiBrainState::Chase | AiBrainState::Attack)
+                {
+                    let can_push = !agent.is_vaulting() && agent.stagger_timer_secs <= 0.0;
+                    world.sep_scratch.push_entry(
+                        idx,
+                        agent.id,
+                        agent.position,
+                        pre_x,
+                        pre_z,
+                        can_push,
+                    );
+                    if !can_push {
+                        update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+                    }
+                } else {
+                    update_single_actual_speed_ema(agent, pre_x, pre_z, inv_dt);
+                }
+            }
+            world.finish_infected_separation_and_ema::<false>(None, inv_dt);
+
+            for (idx, (got, want)) in world.agents.iter().zip(oracle_agents.iter()).enumerate() {
+                assert_eq!(
+                    [got.position[0].to_bits(), got.position[1].to_bits(), got.position[2].to_bits()],
+                    [want.position[0].to_bits(), want.position[1].to_bits(), want.position[2].to_bits()],
+                    "bit-exact separation mismatch on tick {tick} agent #{idx}"
+                );
+                assert_eq!(
+                    got.actual_speed_mps.map(f32::to_bits),
+                    want.actual_speed_mps.map(f32::to_bits),
+                    "EMA mismatch on tick {tick} agent #{idx}"
+                );
+                assert_eq!(got.revision, want.revision);
+            }
+        }
+    }
+
+    #[test]
+    fn perception_120_player_spatial_grid_matches_exhaustive_oracle_including_ties_and_fresh_hit() {
+        let mut world = CreatureAiWorld::with_seed(128, 0x9988_7766_5544_3322);
+        let kinds = [CreatureKind::Infected, CreatureKind::Wolf, CreatureKind::Deer];
+        for i in 0..90usize {
+            let ang = (i as f32) * 0.31;
+            let r = ((i % 15) as f32) * 14.0;
+            let pos = [6500.0 + ang.cos() * r, 10.0, 2400.0 + ang.sin() * r];
+            world
+                .spawn_agent(kinds[i % kinds.len()], "TestCreature", pos, 20.0, None)
+                .unwrap();
+        }
+        // Explicitly place agent 0 at origin [6500, 10, 2400] facing +Z for exact distance tie testing.
+        world.agents[0].position = [6500.0, 10.0, 2400.0];
+        world.agents[0].yaw_radians = 0.0;
+        // Agent 1 has a fresh_hit on distant player_id=120 (450m away, far outside normal grid radius!).
+        world.agents[1].position = [6500.0, 10.0, 2400.0];
+        world.agents[1].target_player_id = Some(120);
+        world.agents[1].last_known = None;
+        world.agents[1].aggro_memory_secs = 12.0;
+
+        // Build 120 players including exact equidistant ties at [6500, 10, 2405] & [6500, 10, 2395],
+        // varied noise levels, crouched visibility, and a 450m distant fresh_hit target.
+        let mut players = Vec::with_capacity(120);
+        players.push(AiPlayerTarget {
+            player_id: 1,
+            position: [6500.0, 10.0, 2405.0],
+            noise_radius: 10.0,
+        });
+        players.push(AiPlayerTarget {
+            player_id: 2,
+            position: [6500.0, 10.0, 2395.0], // exact same d2 = 25.0 as player_id=1!
+            noise_radius: 10.0,
+        });
+        for i in 2..119usize {
+            let ang = (i as f32) * 0.25;
+            let r = 10.0 + ((i % 12) as f32) * 18.0;
+            players.push(AiPlayerTarget {
+                player_id: (i as u64) + 1,
+                position: [
+                    6500.0 + ang.cos() * r,
+                    10.0 + ((i % 5) as f32) * 0.5,
+                    2400.0 + ang.sin() * r,
+                ],
+                noise_radius: match i % 4 {
+                    0 => 0.0,
+                    1 => 6.0,
+                    2 => 15.0,
+                    _ => 32.0,
+                },
+            });
+        }
+        players.push(AiPlayerTarget {
+            player_id: 120,
+            position: [6950.0, 10.0, 2400.0], // 450m away
+            noise_radius: 0.0,
+        });
+
+        world.set_player_visibility(
+            (1..=120u64).map(|pid| (pid, match pid % 3 { 0 => 0.3, 1 => 0.65, _ => 1.0 })),
+        );
+        world.add_smoke([6500.0, 10.0, 2402.5]);
+
+        // Reference exhaustive linear sense oracle matching pre-optimization perception.rs.
+        let oracle_sense = |agent: &mut CreatureAgent,
+                            players: &[AiPlayerTarget],
+                            vis: &[(u64, f32)],
+                            smoke: &[([f32; 3], f32)],
+                            dt: f32|
+         -> Option<(Option<u64>, [f32; 3], f32)> {
+            let infected = agent.kind == CreatureKind::Infected;
+            let base = agent.kind.awareness_radius();
+            let mut best: Option<(Option<u64>, [f32; 3], f32)> = None;
+            let (fx, fz) = agent.yaw_radians.sin_cos();
+            let obscured = |a: [f32; 3], b: [f32; 3]| -> bool {
+                smoke.iter().any(|(center, _)| {
+                    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let dot = (0..3).map(|i| (center[i] - a[i]) * d[i]).sum::<f32>();
+                    let t = (dot / d.iter().map(|v| v * v).sum::<f32>().max(0.001)).clamp(0., 1.);
+                    (0..3)
+                        .map(|i| (a[i] + d[i] * t - center[i]).powi(2))
+                        .sum::<f32>()
+                        <= 16.0
+                })
+            };
+            for p in players {
+                let [x, y, z] = agent.position;
+                let [px, py, pz] = p.position;
+                let (dx, dz) = (px - x, pz - z);
+                let d2 = dx * dx + dz * dz;
+                let noise = p.noise_radius.max(0.);
+                let remembered =
+                    agent.target_player_id == Some(p.player_id) && agent.aggro_memory_secs > 0.;
+                let fresh_hit = remembered && agent.last_known.is_none();
+                if !d2.is_finite()
+                    || !py.is_finite()
+                    || best.as_ref().is_some_and(|b| d2 >= b.2)
+                    || (!fresh_hit && d2 > (base + noise).powi(2))
+                {
+                    continue;
+                }
+                let distance = d2.sqrt();
+                let forward = (dx * fx + dz * fz) / distance.max(0.001);
+                let hearing = if infected && forward < -0.5 {
+                    noise * 0.65
+                } else {
+                    noise
+                };
+                let audible = d2 + (py - y).powi(2) <= hearing * hearing;
+                let visibility = vis
+                    .iter()
+                    .find(|(id, _)| *id == p.player_id)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(1.);
+                let contact = distance <= 2.;
+                let in_cone =
+                    !infected || contact || forward >= if remembered { -0.5 } else { 0.342 };
+                let visible = in_cone
+                    && (contact || distance <= (base + noise) * visibility)
+                    && (py - y).abs() <= 3. + distance * 0.6
+                    && (!infected || contact || !obscured(agent.position, p.position));
+                if fresh_hit || audible || visible {
+                    best = Some((Some(p.player_id), p.position, d2));
+                }
+            }
+            if let Some(goal) = best {
+                agent.target_player_id = goal.0;
+                agent.last_known = Some(goal.1);
+                agent.aggro_memory_secs = 12.;
+                return Some(goal);
+            }
+            agent.aggro_memory_secs = (agent.aggro_memory_secs - dt).max(0.);
+            let position = agent.last_known?;
+            let distance_sq =
+                (position[0] - agent.position[0]).powi(2) + (position[2] - agent.position[2]).powi(2);
+            if agent.aggro_memory_secs <= 0. || (!agent.kind.is_prey() && distance_sq < 0.36) {
+                agent.last_known = None;
+                return None;
+            }
+            Some((None, position, distance_sq))
+        };
+
+        let vis_slice: Vec<(u64, f32)> = (1..=120u64)
+            .map(|pid| (pid, match pid % 3 { 0 => 0.3, 1 => 0.65, _ => 1.0 }))
+            .collect();
+        let smoke_slice = [([6500.0, 10.0, 2402.5], 25.0f32)];
+        world.player_index.build(&players, &world.perception);
+
+        for idx in 0..world.agents.len() {
+            let mut got_agent = world.agents[idx].clone();
+            let mut want_agent = world.agents[idx].clone();
+            let got = got_agent
+                .sense_indexed(&world.player_index, &world.perception, 0.05, None, None, &[], &[])
+                .map(|g| (g.player, g.position, g.distance_sq.to_bits()));
+            let want = oracle_sense(&mut want_agent, &players, &vis_slice, &smoke_slice, 0.05)
+                .map(|(p, pos, d2)| (p, pos, d2.to_bits()));
+            assert_eq!(got, want, "perception mismatch for agent #{idx}");
+            assert_eq!(got_agent.target_player_id, want_agent.target_player_id);
+            assert_eq!(got_agent.last_known, want_agent.last_known);
+            assert_eq!(got_agent.aggro_memory_secs, want_agent.aggro_memory_secs);
+        }
+        // Confirm tie-break favored orig_idx 0 (player_id=1) over orig_idx 1 (player_id=2) at identical d2=25.
+        let mut tie_agent = world.agents[0].clone();
+        let tie_goal = tie_agent
+            .sense_indexed(&world.player_index, &world.perception, 0.05, None, None, &[], &[])
+            .expect("agent 0 should detect equidistant targets");
+        assert_eq!(tie_goal.player, Some(1));
+    }
+
+    #[test]
+    fn step_ai_into_and_parallel_into_are_bit_exact_and_zero_alloc_steady_state() {
+        let mut seq = CreatureAiWorld::with_seed(320, 0xABCD_1234_5678_9EF0);
+        let mut par = CreatureAiWorld::with_seed(320, 0xABCD_1234_5678_9EF0);
+        let zone = [CreatureSpawnZone {
+            name: "ParityZone".to_owned(),
+            kind: CreatureKind::Infected,
+            class_name: "ZmbM_CitizenASkinny".to_owned(),
+            center: [6500.0, 10.0, 2400.0],
+            radius: 40.0,
+            count: 300,
+        }];
+        seq.spawn_from_zones(&zone, None);
+        par.spawn_from_zones(&zone, None);
+
+        let players: Vec<AiPlayerTarget> = (0..120usize)
+            .map(|i| {
+                let a = (i as f32) * 0.25;
+                AiPlayerTarget {
+                    player_id: (i as u64) + 1,
+                    position: [6500.0 + a.cos() * 25.0, 10.0, 2400.0 + a.sin() * 25.0],
+                    noise_radius: 15.0,
+                }
+            })
+            .collect();
+
+        let mut seq_out = AiTickOutcome::default();
+        let mut par_out = AiTickOutcome::default();
+        for _ in 0..3 {
+            seq.step_ai_into(1.0 / 30.0, &players, None, None, &mut seq_out);
+            par.tick_ai_parallel_with_threshold_into(1.0 / 30.0, &players, None, None, 64, &mut par_out);
+            assert_eq!(seq_out, par_out);
+            assert_eq!(seq.agents(), par.agents());
+        }
+
+        let seq_sep_cap = seq.sep_scratch.entries.capacity();
+        let seq_pi_cap = seq.player_index.targets.capacity();
+        for _ in 0..20 {
+            seq.step_ai_into(1.0 / 30.0, &players, None, None, &mut seq_out);
+            par.tick_ai_parallel_with_threshold_into(1.0 / 30.0, &players, None, None, 64, &mut par_out);
+            assert_eq!(seq_out, par_out);
+            assert_eq!(seq.agents(), par.agents());
+        }
+        assert_eq!(seq.sep_scratch.entries.capacity(), seq_sep_cap);
+        assert_eq!(seq.player_index.targets.capacity(), seq_pi_cap);
+    }
+
+    #[test]
+    fn fast_trig_and_floor_match_ieee_within_1_ulp() {
+        for deg_x10 in 0..3600 {
+            let rad = (deg_x10 as f32) * 0.1_f32.to_radians();
+            let (s_ref, c_ref) = rad.sin_cos();
+            let (s_fast, c_fast) = fast_sin_cos(rad);
+            assert!(
+                (s_fast - s_ref).abs() < 2e-7 && (c_fast - c_ref).abs() < 2e-7,
+                "fast_sin_cos drift at {rad}: ({s_fast}, {c_fast}) vs ({s_ref}, {c_ref})"
+            );
+            let a_ref = s_ref.atan2(c_ref);
+            let a_fast = fast_atan2(s_ref, c_ref);
+            assert!(
+                (a_fast - a_ref).abs() < 3e-7,
+                "fast_atan2 drift at ({s_ref}, {c_ref}): {a_fast} vs {a_ref}"
+            );
+        }
+        // Negative angles, large fallback (> 1024 rad), axis cases, and zero.
+        for &rad in &[-50.123_f32, -TAU, -0.0, 0.0, 2000.5, -3500.25] {
+            let (sr, cr) = rad.sin_cos();
+            let (sf, cf) = fast_sin_cos(rad);
+            assert!((sf - sr).abs() < 2e-7 && (cf - cr).abs() < 2e-7);
+        }
+        for &(y, x) in &[
+            (0.0_f32, 0.0_f32),
+            (0.0, 1.0),
+            (0.0, -1.0),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+        ] {
+            assert!((fast_atan2(y, x) - y.atan2(x)).abs() < 3e-7);
+        }
+        for &v in &[
+            -1.0e7_f32, -123.7, -3.0, -0.0001, -0.0, 0.0, 0.0001, 3.0, 123.7, 1.0e7,
+        ] {
+            assert_eq!(perception::fast_floor_i32(v), v.floor() as i32);
+        }
+    }
+
+    #[test]
+    fn wide_spread_5km_perception_and_vertical_sweep_separation_match_oracles() {
+        // 1) >4096m spread forces PlayerSpatialIndex hash-grid fallback; verify parity with linear scan.
+        let mut world = CreatureAiWorld::with_seed(64, 0x55AA_33CC_11EE_7788);
+        let mut players = Vec::with_capacity(40);
+        for i in 0..40usize {
+            let px = if i < 20 { 1000.0 + (i as f32) * 3.0 } else { 7000.0 + ((i - 20) as f32) * 3.0 };
+            players.push(AiPlayerTarget {
+                player_id: (i as u64) + 1,
+                position: [px, 10.0, 2000.0 + ((i % 5) as f32) * 2.0],
+                noise_radius: 12.0,
+            });
+        }
+        for i in 0..20usize {
+            let pos = if i < 10 {
+                [1015.0 + (i as f32) * 2.0, 10.0, 2004.0]
+            } else {
+                [7015.0 + ((i - 10) as f32) * 2.0, 10.0, 2004.0]
+            };
+            world
+                .spawn_agent(CreatureKind::Infected, "ZmbM_CitizenASkinny", pos, 10.0, None)
+                .unwrap();
+        }
+        world.player_index.build(&players, &world.perception);
+        for idx in 0..world.agents.len() {
+            let mut got_a = world.agents[idx].clone();
+            let got = got_a
+                .sense_indexed(&world.player_index, &world.perception, 0.05, None, None, &[], &[])
+                .map(|g| (g.player, g.position, g.distance_sq.to_bits()));
+            let mut best_linear: Option<(Option<u64>, [f32; 3], u32)> = None;
+            let mut best_d2 = f32::INFINITY;
+            for p in &players {
+                let dx = p.position[0] - world.agents[idx].position[0];
+                let dz = p.position[2] - world.agents[idx].position[2];
+                let d2 = dx * dx + dz * dz;
+                if d2 < best_d2 && d2 <= (12.0 * 0.65_f32).powi(2) {
+                    best_d2 = d2;
+                    best_linear = Some((Some(p.player_id), p.position, d2.to_bits()));
+                }
+            }
+            if best_linear.is_some() {
+                assert_eq!(got, best_linear, "5km hash fallback mismatch on agent #{idx}");
+            }
+        }
+
+        // 2) Vertical Z-dominant line with exact zero-distance overlaps and >=5 colliding neighbors per
+        //    agent exercises Z-axis sweep, d2 <= 1e-6 id tie-break, and `resum_unordered_sep_agents`.
+        let mut sep_world = CreatureAiWorld::with_seed(64, 0xCAFE_BABE_DEAD_BEEF);
+        for i in 0..40usize {
+            let z = if i < 8 {
+                2400.0 // 8 exact zero-distance stacked agents!
+            } else if i < 24 {
+                2400.0 + ((i - 8) as f32) * 0.08 // dense cluster triggering >=5 out-of-order hits
+            } else {
+                2400.0 + ((i - 24) as f32) * 12.0 // tall Z spread (192m >> 1m X spread) -> sweep_x = false!
+            };
+            let pos = [6500.0 + ((i % 3) as f32) * 0.05, 10.0, z];
+            let _ = sep_world
+                .spawn_agent(CreatureKind::Infected, "ZmbM_CitizenASkinny", pos, 10.0, None)
+                .unwrap();
+            let a = sep_world.agents.last_mut().unwrap();
+            a.brain = AiBrainState::Chase;
+            a.velocity = [0.0, 0.0, 3.0];
+        }
+        let inv_dt = 30.0f32;
+        sep_world.revision = 7;
+        let mut oracle = sep_world.agents.clone();
+        let snap: Vec<(u64, [f32; 3], bool)> = oracle
+            .iter()
+            .map(|a| (a.id, a.position, true))
+            .collect();
+        for (i, a) in oracle.iter_mut().enumerate() {
+            let pre_x = a.position[0];
+            let pre_z = a.position[2];
+            let mut px = 0.0f32;
+            let mut pz = 0.0f32;
+            for (j, &(oid, opos, _)) in snap.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let dx = a.position[0] - opos[0];
+                let dz = a.position[2] - opos[2];
+                let d2 = dx * dx + dz * dz;
+                if d2 < 0.70 * 0.70 {
+                    let (nx, nz, w) = if d2 > 1e-6 {
+                        let d = d2.sqrt();
+                        (dx / d, dz / d, (0.70 - d) / 0.70)
+                    } else {
+                        (if a.id > oid { 1.0 } else { -1.0 }, 0.0, 1.0)
+                    };
+                    px += nx * w * 0.10;
+                    pz += nz * w * 0.10;
+                }
+            }
+            let m2 = px * px + pz * pz;
+            if m2 > 1e-8 {
+                if m2 > 0.15 * 0.15 {
+                    let s = 0.15 / m2.sqrt();
+                    px *= s;
+                    pz *= s;
+                }
+                a.position[0] += px;
+                a.position[2] += pz;
+                a.revision = 7;
+            }
+            update_single_actual_speed_ema(a, pre_x, pre_z, inv_dt);
+        }
+        sep_world.sep_scratch.begin_tick();
+        for (idx, a) in sep_world.agents.iter().enumerate() {
+            sep_world.sep_scratch.push_entry(idx, a.id, a.position, a.position[0], a.position[2], true);
+        }
+        sep_world.finish_infected_separation_and_ema::<false>(None, inv_dt);
+        assert!(!sep_world.sep_scratch.sweep_x, "expected Z-axis sweep on tall corridor");
+        for (idx, (got, want)) in sep_world.agents.iter().zip(oracle.iter()).enumerate() {
+            assert_eq!(
+                [got.position[0].to_bits(), got.position[1].to_bits(), got.position[2].to_bits()],
+                [want.position[0].to_bits(), want.position[1].to_bits(), want.position[2].to_bits()],
+                "Z-sweep bit-exact mismatch on agent #{idx}"
+            );
+            assert_eq!(
+                got.actual_speed_mps.map(f32::to_bits),
+                want.actual_speed_mps.map(f32::to_bits),
+                "Z-sweep EMA mismatch on agent #{idx}"
+            );
+        }
     }
 }

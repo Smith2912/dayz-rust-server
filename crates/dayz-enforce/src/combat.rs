@@ -32,6 +32,7 @@ pub enum HitZone {
 
 impl HitZone {
     /// Returns DayZ hit-zone damage multiplier (`Head` 2.5x, `Torso` 1.0x, limbs 0.6x).
+    #[inline]
     pub const fn multiplier(self) -> f32 {
         match self {
             Self::Head => 2.5,
@@ -41,6 +42,7 @@ impl HitZone {
     }
 
     /// Returns default bleeding weight factor for the hit zone.
+    #[inline]
     pub const fn bleed_factor(self) -> f32 {
         match self {
             Self::Head => 0.9,
@@ -217,114 +219,115 @@ impl MeleeWeaponSpec {
         let Some(name) = weapon.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self::unarmed_fists();
         };
-        let lower = name.to_ascii_ascii_lowercase_or_alloc();
-        if lower.contains("axe") || lower.contains("hatchet") {
-            Self {
-                is_sharp: true,
-                reach_m: 3.5,
-                light_profile: MeleeProfile {
-                    health_damage: 22.0,
-                    blood_damage: 55.0,
-                    shock_damage: 18.0,
-                    bleed_probability: 0.65,
-                },
-                heavy_profile: MeleeProfile {
-                    health_damage: 38.0,
-                    blood_damage: 95.0,
-                    shock_damage: 32.0,
-                    bleed_probability: 0.85,
-                },
-                finisher_profile: MeleeProfile {
-                    health_damage: 110.0,
-                    blood_damage: 140.0,
-                    shock_damage: 50.0,
-                    bleed_probability: 0.95,
-                },
-                light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
-                heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
+        with_lower_ascii(name, |lower| {
+            if lower.contains("axe") || lower.contains("hatchet") {
+                Self {
+                    is_sharp: true,
+                    reach_m: 3.5,
+                    light_profile: MeleeProfile {
+                        health_damage: 22.0,
+                        blood_damage: 55.0,
+                        shock_damage: 18.0,
+                        bleed_probability: 0.65,
+                    },
+                    heavy_profile: MeleeProfile {
+                        health_damage: 38.0,
+                        blood_damage: 95.0,
+                        shock_damage: 32.0,
+                        bleed_probability: 0.85,
+                    },
+                    finisher_profile: MeleeProfile {
+                        health_damage: 110.0,
+                        blood_damage: 140.0,
+                        shock_damage: 50.0,
+                        bleed_probability: 0.95,
+                    },
+                    light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
+                    heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
+                }
+            } else if lower.contains("knife")
+                || lower.contains("machete")
+                || lower.contains("sword")
+                || lower.contains("cleaver")
+                || lower.contains("kukri")
+                || lower.contains("bayonet")
+                || lower.contains("sickle")
+                || lower.contains("scythe")
+            {
+                Self {
+                    is_sharp: true,
+                    reach_m: 3.35,
+                    light_profile: MeleeProfile {
+                        health_damage: 16.0,
+                        blood_damage: 45.0,
+                        shock_damage: 12.0,
+                        bleed_probability: 0.55,
+                    },
+                    heavy_profile: MeleeProfile::knife_slash(),
+                    finisher_profile: MeleeProfile {
+                        health_damage: 100.0,
+                        blood_damage: 120.0,
+                        shock_damage: 40.0,
+                        bleed_probability: 0.95,
+                    },
+                    light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
+                    heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
+                }
+            } else if lower.contains("sledge")
+                || lower.contains("crowbar")
+                || lower.contains("pipe")
+                || lower.contains("bat")
+                || lower.contains("hammer")
+                || lower.contains("wrench")
+                || lower.contains("shovel")
+                || lower.contains("pickaxe")
+            {
+                Self {
+                    is_sharp: false,
+                    reach_m: 3.5,
+                    light_profile: MeleeProfile {
+                        health_damage: 18.0,
+                        blood_damage: 20.0,
+                        shock_damage: 26.0,
+                        bleed_probability: 0.15,
+                    },
+                    heavy_profile: MeleeProfile::blunt_heavy(),
+                    finisher_profile: MeleeProfile {
+                        health_damage: 100.0,
+                        blood_damage: 60.0,
+                        shock_damage: 75.0,
+                        bleed_probability: 0.50,
+                    },
+                    light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
+                    heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
+                }
+            } else {
+                Self {
+                    is_sharp: false,
+                    reach_m: DEFAULT_MELEE_HIT_REACH_M,
+                    light_profile: MeleeProfile {
+                        health_damage: 10.0,
+                        blood_damage: 12.0,
+                        shock_damage: 18.0,
+                        bleed_probability: 0.10,
+                    },
+                    heavy_profile: MeleeProfile {
+                        health_damage: 20.0,
+                        blood_damage: 25.0,
+                        shock_damage: 32.0,
+                        bleed_probability: 0.20,
+                    },
+                    finisher_profile: MeleeProfile {
+                        health_damage: 60.0,
+                        blood_damage: 45.0,
+                        shock_damage: 60.0,
+                        bleed_probability: 0.35,
+                    },
+                    light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
+                    heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
+                }
             }
-        } else if lower.contains("knife")
-            || lower.contains("machete")
-            || lower.contains("sword")
-            || lower.contains("cleaver")
-            || lower.contains("kukri")
-            || lower.contains("bayonet")
-            || lower.contains("sickle")
-            || lower.contains("scythe")
-        {
-            Self {
-                is_sharp: true,
-                reach_m: 3.35,
-                light_profile: MeleeProfile {
-                    health_damage: 16.0,
-                    blood_damage: 45.0,
-                    shock_damage: 12.0,
-                    bleed_probability: 0.55,
-                },
-                heavy_profile: MeleeProfile::knife_slash(),
-                finisher_profile: MeleeProfile {
-                    health_damage: 100.0,
-                    blood_damage: 120.0,
-                    shock_damage: 40.0,
-                    bleed_probability: 0.95,
-                },
-                light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
-                heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
-            }
-        } else if lower.contains("sledge")
-            || lower.contains("crowbar")
-            || lower.contains("pipe")
-            || lower.contains("bat")
-            || lower.contains("hammer")
-            || lower.contains("wrench")
-            || lower.contains("shovel")
-            || lower.contains("pickaxe")
-        {
-            Self {
-                is_sharp: false,
-                reach_m: 3.5,
-                light_profile: MeleeProfile {
-                    health_damage: 18.0,
-                    blood_damage: 20.0,
-                    shock_damage: 26.0,
-                    bleed_probability: 0.15,
-                },
-                heavy_profile: MeleeProfile::blunt_heavy(),
-                finisher_profile: MeleeProfile {
-                    health_damage: 100.0,
-                    blood_damage: 60.0,
-                    shock_damage: 75.0,
-                    bleed_probability: 0.50,
-                },
-                light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
-                heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
-            }
-        } else {
-            Self {
-                is_sharp: false,
-                reach_m: DEFAULT_MELEE_HIT_REACH_M,
-                light_profile: MeleeProfile {
-                    health_damage: 10.0,
-                    blood_damage: 12.0,
-                    shock_damage: 18.0,
-                    bleed_probability: 0.10,
-                },
-                heavy_profile: MeleeProfile {
-                    health_damage: 20.0,
-                    blood_damage: 25.0,
-                    shock_damage: 32.0,
-                    bleed_probability: 0.20,
-                },
-                finisher_profile: MeleeProfile {
-                    health_damage: 60.0,
-                    blood_damage: 45.0,
-                    shock_damage: 60.0,
-                    bleed_probability: 0.35,
-                },
-                light_stamina_cost: STAMINA_DRAIN_MELEE_LIGHT,
-                heavy_stamina_cost: STAMINA_DRAIN_MELEE_HEAVY,
-            }
-        }
+        })
     }
 
     pub const fn profile_for(self, kind: MeleeAttackKind) -> MeleeProfile {
@@ -344,13 +347,30 @@ impl MeleeWeaponSpec {
     }
 }
 
-trait AsciiLowerHelper {
-    fn to_ascii_ascii_lowercase_or_alloc(&self) -> String;
-}
-impl AsciiLowerHelper for str {
-    fn to_ascii_ascii_lowercase_or_alloc(&self) -> String {
-        self.to_ascii_lowercase()
+/// Zero-allocation stack-buffered ASCII lowercasing for weapon classnames (`<= 96` bytes).
+#[inline]
+fn with_lower_ascii<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 96 {
+        let mut buf = [0u8; 96];
+        let mut needs_lower = false;
+        for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+            if b.is_ascii_uppercase() {
+                needs_lower = true;
+                *dst = b + 32;
+            } else {
+                *dst = b;
+            }
+        }
+        if !needs_lower {
+            return f(s);
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
     }
+    let owned = s.to_ascii_lowercase();
+    f(&owned)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -399,38 +419,39 @@ impl ArmorProfile {
         }
     }
 
-    /// Returns effective `(health_mitigation, shock_mitigation)` for `zone`.
-    pub fn effective_mitigation(&self, zone: HitZone) -> (f32, f32) {
-        if !self.armor_durability01.is_finite() || self.armor_durability01 <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let dur = self.armor_durability01.clamp(0.0, 1.0);
-        let dur_scale = 0.4 + 0.6 * dur;
-        let base_zone = match zone {
+    #[inline]
+    fn zone_mitigation(&self, zone: HitZone) -> f32 {
+        match zone {
             HitZone::Head => self.head_mitigation,
             HitZone::Torso => self.torso_mitigation,
             HitZone::LeftArm | HitZone::RightArm | HitZone::LeftLeg | HitZone::RightLeg => {
                 self.limb_mitigation
             }
-        };
-        let health_mit = sanitize_unit_clamp(base_zone, 0.95) * dur_scale;
-        let shock_mit = sanitize_unit_clamp(self.shock_mitigation, 0.95) * dur_scale;
-        (health_mit.clamp(0.0, 0.95), shock_mit.clamp(0.0, 0.95))
+        }
     }
 
-    fn degrade(&mut self, zone: HitZone, raw_damage: f32) {
-        if self.armor_durability01 <= 0.0 || raw_damage <= 0.0 {
-            return;
+    #[inline(always)]
+    fn effective_mitigation_for_base(&self, base_zone: f32) -> (f32, f32) {
+        let dur_raw = self.armor_durability01;
+        if !is_pos_finite(dur_raw) {
+            return (0.0, 0.0);
         }
-        let protected = match zone {
-            HitZone::Head => self.head_mitigation > 0.0,
-            HitZone::Torso => self.torso_mitigation > 0.0,
-            HitZone::LeftArm | HitZone::RightArm | HitZone::LeftLeg | HitZone::RightLeg => {
-                self.limb_mitigation > 0.0
-            }
-        };
-        if protected {
-            let wear = (raw_damage / 400.0).clamp(0.01, 0.35);
+        let dur_scale = 0.4 + 0.6 * dur_raw.min(1.0);
+        let health_mit = sanitize_unit_clamp(base_zone, 0.95) * dur_scale;
+        let shock_mit = sanitize_unit_clamp(self.shock_mitigation, 0.95) * dur_scale;
+        (health_mit, shock_mit)
+    }
+
+    /// Returns effective `(health_mitigation, shock_mitigation)` for `zone`.
+    #[inline]
+    pub fn effective_mitigation(&self, zone: HitZone) -> (f32, f32) {
+        self.effective_mitigation_for_base(self.zone_mitigation(zone))
+    }
+
+    #[inline(always)]
+    fn degrade_with_base(&mut self, base_zone: f32, raw_damage: f32) {
+        if self.armor_durability01 > 0.0 && raw_damage > 0.0 && base_zone > 0.0 {
+            let wear = (raw_damage * 0.0025).clamp(0.01, 0.35);
             self.armor_durability01 = (self.armor_durability01 - wear).clamp(0.0, 1.0);
         }
     }
@@ -455,6 +476,7 @@ pub struct HitDamageRequest {
 }
 
 impl HitDamageRequest {
+    #[inline]
     pub const fn from_ballistic(
         attacker_net_id: Option<u32>,
         target_net_id: u32,
@@ -480,6 +502,7 @@ impl HitDamageRequest {
         }
     }
 
+    #[inline]
     pub const fn from_melee(
         attacker_net_id: Option<u32>,
         target_net_id: u32,
@@ -505,6 +528,7 @@ impl HitDamageRequest {
         }
     }
 
+    #[inline]
     pub const fn from_explosion(
         attacker_net_id: Option<u32>,
         target_net_id: u32,
@@ -551,120 +575,133 @@ pub struct HitDamageOutcome {
 /// Maps `(health, max_health)` to exact DayZ `UpdateVehicle(36)` `globalHealthLevel`
 /// (`0` = Pristine, `1` = Worn, `2` = Damaged, `3` = BadlyDamaged, `4` = Ruined)
 /// paired with `is_destroyed`.
+#[inline]
 pub fn health_level_0_to_4(health: f32, max_health: f32) -> (i32, bool) {
-    if !health.is_finite() || !max_health.is_finite() || max_health <= 0.0 || health <= 0.0 {
+    if !is_pos_finite(health) || !is_pos_finite(max_health) {
         return (HEALTH_LEVEL_RUINED, true);
     }
-    let ratio = (health / max_health).clamp(0.0, 1.0);
-    let level = if ratio >= 0.70 {
-        HEALTH_LEVEL_PRISTINE
-    } else if ratio >= 0.50 {
-        HEALTH_LEVEL_WORN
-    } else if ratio >= 0.30 {
-        HEALTH_LEVEL_DAMAGED
-    } else {
-        HEALTH_LEVEL_BADLY_DAMAGED
-    };
+    let ratio = (health / max_health).min(1.0);
+    let level = i32::from(ratio < 0.70) + i32::from(ratio < 0.50) + i32::from(ratio < 0.30);
     (level, false)
 }
 
+#[cold]
+#[inline(never)]
+fn dead_hit_outcome(hit_zone: HitZone, damage_type: DamageType) -> HitDamageOutcome {
+    HitDamageOutcome {
+        hit_zone,
+        damage_type,
+        distance_falloff: 0.0,
+        armor_mitigation: 0.0,
+        health_damage_applied: 0.0,
+        blood_damage_applied: 0.0,
+        shock_damage_applied: 0.0,
+        bleeding_added: 0,
+        remaining_health: 0.0,
+        global_health_level: HEALTH_LEVEL_RUINED,
+        is_destroyed: true,
+        unconscious: false,
+        killed: false,
+    }
+}
+
 /// Resolves an authoritative hit against a player (`PlayerVitals` + mutable `ArmorProfile`).
+#[inline(always)]
 pub fn resolve_hit_against_player(
     vitals: &mut PlayerVitals,
     armor: &mut ArmorProfile,
     req: &HitDamageRequest,
 ) -> HitDamageOutcome {
-    let was_alive = vitals.is_alive();
-    if !was_alive {
-        return HitDamageOutcome {
-            hit_zone: req.hit_zone,
-            damage_type: req.damage_type,
-            distance_falloff: 0.0,
-            armor_mitigation: 0.0,
-            health_damage_applied: 0.0,
-            blood_damage_applied: 0.0,
-            shock_damage_applied: 0.0,
-            bleeding_added: 0,
-            remaining_health: 0.0,
-            global_health_level: HEALTH_LEVEL_RUINED,
-            is_destroyed: true,
-            unconscious: false,
-            killed: false,
-        };
-    }
-
-    let falloff = match req.damage_type {
-        DamageType::Ballistic | DamageType::Explosion => compute_distance_falloff(
-            req.distance_m,
-            req.effective_range_m,
-            req.min_falloff_fraction,
-        ),
-        DamageType::Melee
-        | DamageType::InfectedAttack
-        | DamageType::Fall
-        | DamageType::Bleed
-        | DamageType::Fire
-        | DamageType::Chemical
-        | DamageType::Drowning => 1.0,
-    };
-
-    let (health_mit, shock_mit) = match req.damage_type {
-        DamageType::Fall
-        | DamageType::Bleed
-        | DamageType::Fire
-        | DamageType::Chemical
-        | DamageType::Drowning => (0.0, 0.0),
-        DamageType::Explosion => {
-            let (hm, sm) = armor.effective_mitigation(req.hit_zone);
-            (hm * 0.5, sm * 0.5)
-        }
-        DamageType::Ballistic => {
-            let (hm, sm) = armor.effective_mitigation(req.hit_zone);
-            let ap = sanitize_unit_clamp(req.armor_penetration, 0.95);
-            (hm * (1.0 - ap), sm * (1.0 - ap * 0.75))
-        }
-        DamageType::Melee | DamageType::InfectedAttack => armor.effective_mitigation(req.hit_zone),
-    };
-
-    let zone_mult = req.hit_zone.multiplier();
-    let raw_health = sanitize_non_negative(req.base_health_damage) * zone_mult * falloff;
-    let raw_blood = sanitize_non_negative(req.base_blood_damage) * req.hit_zone.bleed_factor() * falloff;
-    let raw_shock = sanitize_non_negative(req.base_shock_damage) * zone_mult * falloff;
-
-    let health_dmg = raw_health * (1.0 - health_mit);
-    let blood_dmg = raw_blood * (1.0 - health_mit * 0.8);
-    let shock_dmg = raw_shock * (1.0 - shock_mit);
-
-    if matches!(
-        req.damage_type,
-        DamageType::Ballistic | DamageType::Melee | DamageType::InfectedAttack | DamageType::Explosion
-    ) {
-        armor.degrade(req.hit_zone, raw_health);
+    if !vitals.is_alive() {
+        return dead_hit_outcome(req.hit_zone, req.damage_type);
     }
 
     let prev_health = vitals.health;
     let prev_blood = vitals.blood;
     let prev_shock = vitals.shock;
 
-    vitals.health = (vitals.health - health_dmg).clamp(0.0, 100.0);
-    vitals.blood = (vitals.blood - blood_dmg).clamp(0.0, 5000.0);
-    vitals.shock = (vitals.shock + shock_dmg).clamp(0.0, 100.0);
-
-    let effective_bleed_prob =
-        sanitize_unit_clamp(req.bleed_probability, 1.0) * (1.0 - health_mit * 0.75);
-    let bleed_roll = deterministic_unit_f32(req.deterministic_seed, req.target_net_id);
-    let bleeding_added = if vitals.is_alive() && effective_bleed_prob > 0.0 && bleed_roll < effective_bleed_prob {
-        vitals.bleeding_sources = vitals.bleeding_sources.saturating_add(1);
-        1
+    // Start the independent deterministic bleed RNG early so its integer multiplies
+    // overlap with the FP damage/falloff pipeline (zero extra critical-path latency).
+    let raw_bleed_prob = sanitize_unit_clamp(req.bleed_probability, 1.0);
+    let bleed_roll = if raw_bleed_prob > 0.0 {
+        deterministic_unit_f32(req.deterministic_seed, req.target_net_id)
     } else {
-        0
+        1.0
     };
 
-    let alive = vitals.is_alive();
-    let (global_health_level, is_destroyed) = if alive {
-        health_level_0_to_4(vitals.health, 100.0)
+    let (zone_mult, bleed_factor, base_zone) = match req.hit_zone {
+        HitZone::Head => (2.5f32, 0.9f32, armor.head_mitigation),
+        HitZone::Torso => (1.0f32, 1.0f32, armor.torso_mitigation),
+        HitZone::LeftArm | HitZone::RightArm | HitZone::LeftLeg | HitZone::RightLeg => {
+            (0.6f32, 0.7f32, armor.limb_mitigation)
+        }
+    };
+
+    let falloff = if matches!(req.damage_type, DamageType::Ballistic | DamageType::Explosion) {
+        compute_distance_falloff(
+            req.distance_m,
+            req.effective_range_m,
+            req.min_falloff_fraction,
+        )
     } else {
-        (HEALTH_LEVEL_RUINED, true)
+        1.0
+    };
+
+    let armor_applies = matches!(
+        req.damage_type,
+        DamageType::Ballistic
+            | DamageType::Melee
+            | DamageType::InfectedAttack
+            | DamageType::Explosion
+    );
+    let (health_mit, shock_mit) = if armor_applies {
+        let (hm, sm) = armor.effective_mitigation_for_base(base_zone);
+        match req.damage_type {
+            DamageType::Ballistic => {
+                let ap = sanitize_unit_clamp(req.armor_penetration, 0.95);
+                (hm * (1.0 - ap), sm * (1.0 - ap * 0.75))
+            }
+            DamageType::Explosion => (hm * 0.5, sm * 0.5),
+            _ => (hm, sm),
+        }
+    } else {
+        (0.0, 0.0)
+    };
+
+    let zf = zone_mult * falloff;
+    let raw_health = sanitize_non_negative(req.base_health_damage) * zf;
+    let raw_blood = sanitize_non_negative(req.base_blood_damage) * (bleed_factor * falloff);
+    let raw_shock = sanitize_non_negative(req.base_shock_damage) * zf;
+
+    let health_dmg = raw_health * (1.0 - health_mit);
+    let blood_dmg = raw_blood * (1.0 - health_mit * 0.8);
+    let shock_dmg = raw_shock * (1.0 - shock_mit);
+
+    if armor_applies {
+        armor.degrade_with_base(base_zone, raw_health);
+    }
+
+    let new_health = (prev_health - health_dmg).clamp(0.0, 100.0);
+    let new_blood = (prev_blood - blood_dmg).clamp(0.0, 5000.0);
+    let new_shock = (prev_shock + shock_dmg).clamp(0.0, 100.0);
+    vitals.health = new_health;
+    vitals.blood = new_blood;
+    vitals.shock = new_shock;
+
+    let alive = (new_health > 0.0) & (new_blood > 0.0);
+    let effective_bleed_prob = raw_bleed_prob * (1.0 - health_mit * 0.75);
+    // `bleed_roll >= 0.0` always (and `1.0` when `raw_bleed_prob == 0.0`), so
+    // `bleed_roll < effective_bleed_prob` implies `effective_bleed_prob > 0.0`.
+    let bleeding_added = u32::from(alive & (bleed_roll < effective_bleed_prob));
+    vitals.bleeding_sources = vitals.bleeding_sources.saturating_add(bleeding_added);
+
+    let live_level = i32::from(new_health < 70.0)
+        + i32::from(new_health < 50.0)
+        + i32::from(new_health < 30.0);
+    let global_health_level = if alive {
+        live_level
+    } else {
+        HEALTH_LEVEL_RUINED
     };
 
     HitDamageOutcome {
@@ -672,15 +709,15 @@ pub fn resolve_hit_against_player(
         damage_type: req.damage_type,
         distance_falloff: falloff,
         armor_mitigation: health_mit,
-        health_damage_applied: (prev_health - vitals.health).max(0.0),
-        blood_damage_applied: (prev_blood - vitals.blood).max(0.0),
-        shock_damage_applied: (vitals.shock - prev_shock).max(0.0),
+        health_damage_applied: (prev_health - new_health).max(0.0),
+        blood_damage_applied: (prev_blood - new_blood).max(0.0),
+        shock_damage_applied: (new_shock - prev_shock).max(0.0),
         bleeding_added,
-        remaining_health: vitals.health,
+        remaining_health: new_health,
         global_health_level,
-        is_destroyed,
-        unconscious: alive && vitals.shock >= UNCONSCIOUS_SHOCK_THRESHOLD,
-        killed: was_alive && !alive,
+        is_destroyed: !alive,
+        unconscious: alive && new_shock >= UNCONSCIOUS_SHOCK_THRESHOLD,
+        killed: !alive,
     }
 }
 
@@ -1061,34 +1098,41 @@ pub struct PvpHitOutcome {
     pub killed: bool,
 }
 
+#[inline(always)]
+fn is_pos_finite(v: f32) -> bool {
+    v.to_bits().wrapping_sub(1) < 0x7f7f_ffff
+}
+
+#[inline(always)]
 fn compute_distance_falloff(
     distance_m: f32,
     effective_range_m: f32,
     min_falloff_fraction: f32,
 ) -> f32 {
-    if !effective_range_m.is_finite() || effective_range_m <= 0.0 {
+    if !is_pos_finite(effective_range_m) {
         return 1.0;
     }
     let min_frac = sanitize_unit_clamp(min_falloff_fraction, 1.0);
-    let dist = if distance_m.is_finite() {
-        distance_m.max(0.0)
-    } else {
-        effective_range_m
-    };
-    let t = (dist / effective_range_m).clamp(0.0, 1.0);
-    (1.0 - t * (1.0 - min_frac)).clamp(min_frac, 1.0)
-}
-
-fn sanitize_non_negative(v: f32) -> f32 {
-    if v.is_finite() { v.max(0.0) } else { 0.0 }
-}
-
-fn sanitize_unit_clamp(v: f32, max: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, max)
-    } else {
-        0.0
+    // For NaN or +Inf, IEEE minNum(x, 1.0) yields 1.0 (matching full-range fallback).
+    // Only -Inf must explicitly map to min_frac (full-range fallback).
+    if distance_m == f32::NEG_INFINITY {
+        return min_frac;
     }
+    let t = (distance_m * effective_range_m.recip()).min(1.0).max(0.0);
+    (1.0 - t * (1.0 - min_frac)).max(min_frac)
+}
+
+#[inline(always)]
+fn sanitize_non_negative(v: f32) -> f32 {
+    let b = v.to_bits();
+    f32::from_bits(if b < 0x7f80_0000 { b } else { 0 })
+}
+
+#[inline(always)]
+fn sanitize_unit_clamp(v: f32, max: f32) -> f32 {
+    let b = v.to_bits();
+    let mb = max.to_bits();
+    f32::from_bits(if b < 0x7f80_0000 { b.min(mb) } else { 0 })
 }
 
 /// Firing mode supported by a firearm muzzle (`0 = Semi`, `1 = Burst`, `2 = FullAuto`).
@@ -1187,7 +1231,10 @@ pub struct FirearmSpec {
 impl FirearmSpec {
     /// Look up vanilla DayZ ballistic, cyclic rate, reliability, and magazine specs by classname.
     pub fn from_classname(classname: &str) -> Self {
-        let low = classname.trim().to_ascii_lowercase();
+        with_lower_ascii(classname.trim(), Self::from_lower_classname)
+    }
+
+    fn from_lower_classname(low: &str) -> Self {
         let auto_modes: &[FireMode] = &[FireMode::Semi, FireMode::FullAuto];
         let semi_only: &[FireMode] = &[FireMode::Semi];
         let burst_auto: &[FireMode] = &[FireMode::Semi, FireMode::Burst, FireMode::FullAuto];
@@ -1580,6 +1627,11 @@ impl WeaponRuntimeState {
     /// Recompute weapon jam probability from weapon durability level (`0..=4`).
     pub fn update_jam_chance(&mut self, mag_badly_damaged: bool) -> f32 {
         let spec = self.spec();
+        self.update_jam_chance_with_spec(&spec, mag_badly_damaged)
+    }
+
+    #[inline]
+    fn update_jam_chance_with_spec(&mut self, spec: &FirearmSpec, mag_badly_damaged: bool) -> f32 {
         let (lvl, ruined) = self.health_level();
         let mut p = if ruined {
             1.0
@@ -1598,7 +1650,7 @@ impl WeaponRuntimeState {
     }
 
     // A round can belong to only one counter, including after an empty start.
-    fn refill_chamber(&mut self, mag: Option<&mut u16>) {
+    fn refill_chamber_with_spec(&mut self, spec: &FirearmSpec, mag: Option<&mut u16>) {
         self.chamber_fired_out = false;
         self.chambered = if let Some(count) = mag.filter(|n| **n > 0) {
             *count -= 1;
@@ -1609,9 +1661,18 @@ impl WeaponRuntimeState {
         } else {
             false
         };
-        self.chamber_ammo = self
-            .chambered
-            .then(|| format!("Ammo_{}", self.spec().caliber_name));
+        if self.chambered {
+            if self.chamber_ammo.is_none() {
+                self.chamber_ammo = Some(format!("Ammo_{}", spec.caliber_name));
+            }
+        } else {
+            self.chamber_ammo = None;
+        }
+    }
+
+    fn refill_chamber(&mut self, mag: Option<&mut u16>) {
+        let spec = self.spec();
+        self.refill_chamber_with_spec(&spec, mag);
     }
 
     /// Process a live trigger pull (`FireWeapon(29)`): enforces fire-rate cooldown,
@@ -1649,7 +1710,7 @@ impl WeaponRuntimeState {
         }
 
         if !self.chambered {
-            self.refill_chamber(mag_ammo_count.as_deref_mut());
+            self.refill_chamber_with_spec(&spec, mag_ammo_count.as_deref_mut());
         }
         if !self.has_live_round() {
             return FirearmFireResult {
@@ -1664,7 +1725,7 @@ impl WeaponRuntimeState {
         }
 
         if spec.auto_cycles_action {
-            self.refill_chamber(mag_ammo_count);
+            self.refill_chamber_with_spec(&spec, mag_ammo_count);
         } else {
             self.chamber_fired_out = true;
             self.chamber_ammo = None;
@@ -1679,7 +1740,7 @@ impl WeaponRuntimeState {
         }
         self.recoil_accum = (self.recoil_accum * 0.6 + spec.recoil_per_shot).clamp(0.0, 12.0);
         self.durability_hp = (self.durability_hp - spec.wear_per_shot).clamp(0.0, 100.0);
-        let new_jam = self.update_jam_chance(false);
+        let new_jam = self.update_jam_chance_with_spec(&spec, false);
 
         let roll = deterministic_unit_f32(rng_seed ^ now_ms, self.shots_fired_burst);
         if roll < new_jam && self.durability_hp < 70.0 {
@@ -2067,12 +2128,13 @@ fn precheck_ballistic_hit(input: &BallisticHitValidationInput) -> Result<f32, Ba
     Ok(dist_m)
 }
 
+#[inline]
 fn deterministic_unit_f32(seed: u64, target_id: u32) -> f32 {
     let mut z = seed ^ u64::from(target_id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    ((z >> 40) as f32) / ((1u32 << 24) as f32)
+    ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
 }
 
 #[cfg(test)]
@@ -2554,5 +2616,53 @@ mod tests {
         let e_out = resolve_hit_against_player(&mut vitals, &mut armor, &exp_req);
         assert!(e_out.health_damage_applied > 0.0);
         assert!(armor.armor_durability01 < 1.0, "explosion degrades armor");
+    }
+
+    #[test]
+    fn branchless_combat_nan_inf_and_health_level_parity() {
+        // Exact health_level_0_to_4 boundaries and non-finite guards
+        assert_eq!(health_level_0_to_4(70.0, 100.0), (HEALTH_LEVEL_PRISTINE, false));
+        assert_eq!(health_level_0_to_4(69.999, 100.0), (HEALTH_LEVEL_WORN, false));
+        assert_eq!(health_level_0_to_4(50.0, 100.0), (HEALTH_LEVEL_WORN, false));
+        assert_eq!(health_level_0_to_4(49.999, 100.0), (HEALTH_LEVEL_DAMAGED, false));
+        assert_eq!(health_level_0_to_4(30.0, 100.0), (HEALTH_LEVEL_DAMAGED, false));
+        assert_eq!(health_level_0_to_4(29.999, 100.0), (HEALTH_LEVEL_BADLY_DAMAGED, false));
+        assert_eq!(health_level_0_to_4(0.0, 100.0), (HEALTH_LEVEL_RUINED, true));
+        assert_eq!(health_level_0_to_4(f32::NAN, 100.0), (HEALTH_LEVEL_RUINED, true));
+        assert_eq!(health_level_0_to_4(f32::INFINITY, 100.0), (HEALTH_LEVEL_RUINED, true));
+
+        // compute_distance_falloff parity for NaN, +Inf, -Inf, negative, and zero range
+        assert!((compute_distance_falloff(f32::NAN, 450.0, 0.25) - 0.25).abs() < 1e-6);
+        assert!((compute_distance_falloff(f32::INFINITY, 450.0, 0.25) - 0.25).abs() < 1e-6);
+        assert!((compute_distance_falloff(f32::NEG_INFINITY, 450.0, 0.25) - 0.25).abs() < 1e-6);
+        assert!((compute_distance_falloff(-5.0, 450.0, 0.25) - 1.0).abs() < 1e-6);
+        assert!((compute_distance_falloff(100.0, f32::NAN, 0.25) - 1.0).abs() < 1e-6);
+        assert!((compute_distance_falloff(100.0, 0.0, 0.25) - 1.0).abs() < 1e-6);
+
+        // sanitize_non_negative & sanitize_unit_clamp parity for NaN, +-Inf, -0.0
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.0, 0.0] {
+            assert_eq!(sanitize_non_negative(bad), 0.0);
+            assert_eq!(sanitize_unit_clamp(bad, 0.95), 0.0);
+        }
+        assert_eq!(sanitize_unit_clamp(2.5, 0.95), 0.95);
+        assert_eq!(sanitize_unit_clamp(0.5, 0.95), 0.5);
+
+        // Non-finite armor durability yields zero mitigation without NaN corruption
+        let mut vitals = PlayerVitals::default();
+        let mut armor = ArmorProfile {
+            armor_durability01: f32::NAN,
+            ..ArmorProfile::plate_carrier_and_helmet()
+        };
+        let req = HitDamageRequest::from_ballistic(
+            Some(1),
+            2,
+            HitZone::Torso,
+            BallisticProfile::rifle_556(),
+            50.0,
+            7,
+        );
+        let out = resolve_hit_against_player(&mut vitals, &mut armor, &req);
+        assert_eq!(out.armor_mitigation, 0.0);
+        assert!(out.remaining_health.is_finite() && out.remaining_health > 0.0);
     }
 }

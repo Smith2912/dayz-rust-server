@@ -35,19 +35,36 @@ fn copy_match(
     len: usize,
     max_len: usize,
 ) -> Result<(), SegmentedDataError> {
-    if dist == 0 || dist > out.len() {
+    let cur_len = out.len();
+    if dist == 0 || dist > cur_len {
         return Err(SegmentedDataError::DecompressionFailed);
     }
-    let end = out
-        .len()
+    let end = cur_len
         .checked_add(len)
         .ok_or(SegmentedDataError::DecompressionFailed)?;
     if end > max_len {
         return Err(SegmentedDataError::DecompressionFailed);
     }
-    for _ in 0..len {
-        let byte = out[out.len() - dist];
-        out.push(byte);
+    if len == 0 {
+        return Ok(());
+    }
+    if dist >= len {
+        let start = cur_len - dist;
+        out.extend_from_within(start..start + len);
+    } else if dist == 1 {
+        let byte = out[cur_len - 1];
+        out.resize(end, byte);
+    } else {
+        // Overlapping match (dist < len): power-of-2 doubling copies from fixed base `cur_len - dist`.
+        let base = cur_len - dist;
+        let mut copied = 0usize;
+        let mut avail = dist;
+        while copied < len {
+            let chunk = (len - copied).min(avail);
+            out.extend_from_within(base..base + chunk);
+            copied += chunk;
+            avail += chunk;
+        }
     }
     Ok(())
 }
@@ -356,7 +373,7 @@ pub fn decompress_zlib(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Segme
             }
             1 => {
                 let (lit_tree, dist_tree) = fixed_huffman_trees();
-                decode_huffman_block(&mut reader, &lit_tree, &dist_tree, &mut out, expected_len)?;
+                decode_huffman_block(&mut reader, lit_tree, dist_tree, &mut out, expected_len)?;
             }
             2 => {
                 let (lit_tree, dist_tree) = read_dynamic_huffman_trees(&mut reader)?;
@@ -383,11 +400,17 @@ pub fn decompress_zlib(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Segme
 
 fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65521;
+    // Largest n such that 255*n*(n+1)/2 + (n+1)*(MOD_ADLER-1) <= u32::MAX.
+    const NMAX: usize = 5552;
     let mut a = 1u32;
     let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
+    for chunk in data.chunks(NMAX) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD_ADLER;
+        b %= MOD_ADLER;
     }
     (b << 16) | a
 }
@@ -395,7 +418,7 @@ fn adler32(data: &[u8]) -> u32 {
 struct DeflateBitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_count: u8,
 }
 
@@ -409,39 +432,62 @@ impl<'a> DeflateBitReader<'a> {
         }
     }
 
-    fn ensure_bits(&mut self, n: u8) -> Result<(), SegmentedDataError> {
-        while self.bit_count < n {
-            let b = *self
-                .data
-                .get(self.byte_pos)
-                .ok_or(SegmentedDataError::DecompressionFailed)?;
+    #[inline]
+    fn refill(&mut self) {
+        if self.bit_count <= 56 && self.data.len().saturating_sub(self.byte_pos) >= 8 {
+            let word = u64::from_le_bytes(
+                self.data[self.byte_pos..self.byte_pos + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let free_bytes = ((64 - self.bit_count) >> 3) as usize;
+            let free_bits = (free_bytes << 3) as u32;
+            let masked = if free_bits == 64 {
+                word
+            } else {
+                word & ((1u64 << free_bits) - 1)
+            };
+            self.bit_buf |= masked << self.bit_count;
+            self.byte_pos += free_bytes;
+            self.bit_count += free_bits as u8;
+            return;
+        }
+        while self.bit_count <= 56 {
+            let Some(&b) = self.data.get(self.byte_pos) else {
+                break;
+            };
             self.byte_pos += 1;
-            self.bit_buf |= u32::from(b) << self.bit_count;
+            self.bit_buf |= u64::from(b) << self.bit_count;
             self.bit_count += 8;
         }
-        Ok(())
     }
 
+    #[inline]
     fn read_bits(&mut self, n: u8) -> Result<u32, SegmentedDataError> {
         if n == 0 {
             return Ok(0);
         }
-        self.ensure_bits(n)?;
-        let mask = (1u32 << n) - 1;
-        let val = self.bit_buf & mask;
+        if self.bit_count < n {
+            self.refill();
+            if self.bit_count < n {
+                return Err(SegmentedDataError::DecompressionFailed);
+            }
+        }
+        let mask = (1u64 << n) - 1;
+        let val = (self.bit_buf & mask) as u32;
         self.bit_buf >>= n;
         self.bit_count -= n;
         Ok(val)
     }
 
     fn align_byte(&mut self) {
-        let discard = self.bit_count % 8;
+        let discard = self.bit_count & 7;
         if discard > 0 {
             self.bit_buf >>= discard;
             self.bit_count -= discard;
         }
         // Push unused full bytes back into byte_pos so slice reads work cleanly.
-        let unused_bytes = (self.bit_count / 8) as usize;
+        let unused_bytes = (self.bit_count >> 3) as usize;
         self.byte_pos = self.byte_pos.saturating_sub(unused_bytes);
         self.bit_buf = 0;
         self.bit_count = 0;
@@ -471,8 +517,12 @@ impl<'a> DeflateBitReader<'a> {
 }
 
 const MAX_HUFFMAN_BITS: usize = 15;
+const HUFFMAN_FAST_BITS: usize = 9;
+const HUFFMAN_FAST_SIZE: usize = 1 << HUFFMAN_FAST_BITS;
+const HUFFMAN_FAST_MASK: u64 = (HUFFMAN_FAST_SIZE as u64) - 1;
 
 struct HuffmanTree {
+    fast_table: [u32; HUFFMAN_FAST_SIZE],
     counts: [u16; MAX_HUFFMAN_BITS + 1],
     symbols: Vec<u16>,
 }
@@ -499,24 +549,63 @@ impl HuffmanTree {
         }
 
         let mut offsets = [0u16; MAX_HUFFMAN_BITS + 1];
+        let mut next_code = [0u32; MAX_HUFFMAN_BITS + 1];
         let mut total = 0u16;
+        let mut code = 0u32;
         for bits in 1..=MAX_HUFFMAN_BITS {
             offsets[bits] = total;
             total += counts[bits];
+            code = (code + u32::from(counts[bits - 1])) << 1;
+            next_code[bits] = code;
         }
 
+        let mut fast_table = [0u32; HUFFMAN_FAST_SIZE];
         let mut symbols = vec![0u16; total as usize];
         for (sym, &len) in lengths.iter().enumerate() {
             if len != 0 {
-                let dst = &mut offsets[len as usize];
+                let l = len as usize;
+                let dst = &mut offsets[l];
                 symbols[*dst as usize] = sym as u16;
                 *dst += 1;
+
+                let c = next_code[l];
+                next_code[l] = c + 1;
+                if l <= HUFFMAN_FAST_BITS {
+                    let rev = ((c as u16).reverse_bits() >> (16 - l)) as usize;
+                    let step = 1usize << l;
+                    let entry = ((sym as u32) << 8) | u32::from(len);
+                    let mut idx = rev;
+                    while idx < HUFFMAN_FAST_SIZE {
+                        fast_table[idx] = entry;
+                        idx += step;
+                    }
+                }
             }
         }
-        Ok(Self { counts, symbols })
+        Ok(Self {
+            fast_table,
+            counts,
+            symbols,
+        })
     }
 
+    #[inline]
     fn decode(&self, reader: &mut DeflateBitReader<'_>) -> Result<u16, SegmentedDataError> {
+        if reader.bit_count < MAX_HUFFMAN_BITS as u8 {
+            reader.refill();
+        }
+        let entry = self.fast_table[(reader.bit_buf & HUFFMAN_FAST_MASK) as usize];
+        let bits = (entry & 0xFF) as u8;
+        if bits != 0 && reader.bit_count >= bits {
+            reader.bit_buf >>= bits;
+            reader.bit_count -= bits;
+            return Ok((entry >> 8) as u16);
+        }
+        self.decode_slow(reader)
+    }
+
+    #[cold]
+    fn decode_slow(&self, reader: &mut DeflateBitReader<'_>) -> Result<u16, SegmentedDataError> {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -540,17 +629,20 @@ impl HuffmanTree {
     }
 }
 
-fn fixed_huffman_trees() -> (HuffmanTree, HuffmanTree) {
-    let mut lit_lens = [0u8; 288];
-    lit_lens[0..144].fill(8);
-    lit_lens[144..256].fill(9);
-    lit_lens[256..280].fill(7);
-    lit_lens[280..288].fill(8);
-    let dist_lens = [5u8; 32];
-    (
-        HuffmanTree::from_lengths(&lit_lens).unwrap(),
-        HuffmanTree::from_lengths(&dist_lens).unwrap(),
-    )
+fn fixed_huffman_trees() -> &'static (HuffmanTree, HuffmanTree) {
+    static FIXED: std::sync::OnceLock<(HuffmanTree, HuffmanTree)> = std::sync::OnceLock::new();
+    FIXED.get_or_init(|| {
+        let mut lit_lens = [0u8; 288];
+        lit_lens[0..144].fill(8);
+        lit_lens[144..256].fill(9);
+        lit_lens[256..280].fill(7);
+        lit_lens[280..288].fill(8);
+        let dist_lens = [5u8; 32];
+        (
+            HuffmanTree::from_lengths(&lit_lens).unwrap(),
+            HuffmanTree::from_lengths(&dist_lens).unwrap(),
+        )
+    })
 }
 
 fn read_dynamic_huffman_trees(

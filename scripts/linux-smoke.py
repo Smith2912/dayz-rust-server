@@ -163,6 +163,252 @@ def run(args, template, expected, size, stop):
                               p99_us=end["p99_tick_us"], max_us=end["max_tick_us"])), flush=True)
 
 
+STEAM_LOOPBACK_STUB_C = r"""
+#include <stdint.h>
+
+typedef struct {
+    int32_t m_hSteamUser;
+    int32_t m_iCallback;
+    uint8_t *m_pubParam;
+    int32_t m_cubParam;
+} CallbackMsgT;
+
+#pragma pack(push, 4)
+typedef struct {
+    uint64_t m_SteamID;
+    int32_t m_eAuthSessionResponse;
+    uint64_t m_OwnerSteamID;
+} ValidateAuthTicketResponseT;
+#pragma pack(pop)
+
+static ValidateAuthTicketResponseT g_queue[256];
+static uint32_t g_head = 0, g_tail = 0;
+static ValidateAuthTicketResponseT g_active;
+static int g_dummy_iface = 1;
+
+uint8_t SteamInternal_GameServer_Init(uint32_t ip, uint16_t sp, uint16_t gp, uint16_t qp, int32_t mode, const char *ver) {
+    (void)ip; (void)sp; (void)gp; (void)qp; (void)mode; (void)ver;
+    g_head = 0; g_tail = 0;
+    return 1;
+}
+void *SteamAPI_SteamGameServer_v015(void) { return &g_dummy_iface; }
+int32_t SteamGameServer_GetHSteamPipe(void) { return 1; }
+void SteamGameServer_Shutdown(void) {}
+void SteamAPI_ISteamGameServer_SetProduct(void *s, const char *v) { (void)s; (void)v; }
+void SteamAPI_ISteamGameServer_SetModDir(void *s, const char *v) { (void)s; (void)v; }
+void SteamAPI_ISteamGameServer_SetDedicatedServer(void *s, uint8_t v) { (void)s; (void)v; }
+void SteamAPI_ISteamGameServer_SetGameDescription(void *s, const char *v) { (void)s; (void)v; }
+void SteamAPI_ISteamGameServer_LogOnAnonymous(void *s) { (void)s; }
+uint8_t SteamAPI_ISteamGameServer_BLoggedOn(void *s) { (void)s; return 1; }
+uint64_t SteamAPI_ISteamGameServer_GetSteamID(void *s) { (void)s; return 0x0140000100000042ULL; }
+uint8_t SteamAPI_ISteamGameServer_BSecure(void *s) { (void)s; return 0; }
+int32_t SteamAPI_ISteamGameServer_BeginAuthSession(void *s, const void *t, int32_t len, uint64_t sid) {
+    (void)s; (void)t; (void)len;
+    if (g_tail - g_head < 256) {
+        ValidateAuthTicketResponseT *slot = &g_queue[g_tail++ & 255];
+        slot->m_SteamID = sid;
+        slot->m_eAuthSessionResponse = 0;
+        slot->m_OwnerSteamID = sid;
+    }
+    return 0;
+}
+void SteamAPI_ISteamGameServer_EndAuthSession(void *s, uint64_t sid) { (void)s; (void)sid; }
+void SteamAPI_ManualDispatch_Init(void) {}
+void SteamAPI_ManualDispatch_RunFrame(int32_t pipe) { (void)pipe; }
+uint8_t SteamAPI_ManualDispatch_GetNextCallback(int32_t pipe, CallbackMsgT *out) {
+    (void)pipe;
+    if (g_head == g_tail) return 0;
+    g_active = g_queue[g_head++ & 255];
+    out->m_hSteamUser = 0;
+    out->m_iCallback = 143;
+    out->m_pubParam = (uint8_t *)&g_active;
+    out->m_cubParam = (int32_t)sizeof(ValidateAuthTicketResponseT);
+    return 1;
+}
+void SteamAPI_ManualDispatch_FreeLastCallback(int32_t pipe) { (void)pipe; }
+"""
+
+
+def build_loopback_steam_stub(root: Path) -> Path:
+    src = root / "steam_loopback_stub.c"
+    so = root / "libsteam_api.so"
+    src.write_text(STEAM_LOOPBACK_STUB_C)
+    res = subprocess.run(
+        ["cc", "-shared", "-fPIC", "-O2", str(src), "-o", str(so)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"failed to compile loopback libsteam_api.so: {res.stderr}"
+    return so
+
+
+def resolve_sim_client(args) -> Path:
+    if args.sim_client is not None:
+        return args.sim_client.resolve()
+    server_dir = args.server.resolve().parent
+    candidates = [
+        server_dir / "examples" / "sim_session_client",
+        Path("target/release/examples/sim_session_client"),
+        Path("target/debug/examples/sim_session_client"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError(
+        "sim_session_client binary not found; build it with "
+        "`cargo build --release --offline --locked -p dayz-bootstrap --example sim_session_client` "
+        "or pass `--sim-client <path>`"
+    )
+
+
+def run_connected_session_case(args, sim_client: Path):
+    """Drive real fail-closed loopback sessions (RSA/AES-CTR/HMAC + Steam + Stage 4/5 + ACKs)."""
+    clients_n = args.connected_clients
+    active_secs = max(3, min(args.seconds, 5))
+    drain_ms = 2200
+    synth_peers = min(args.peers, 16)
+    with tempfile.TemporaryDirectory(prefix="dayz-connected-") as directory:
+        root = Path(directory)
+        extra_args = fixture(root, "livonia")
+        build_loopback_steam_stub(root)
+        game, query = port(socket.SOCK_DGRAM), port(socket.SOCK_DGRAM)
+        while query == game:
+            query = port(socket.SOCK_DGRAM)
+        metrics = port(socket.SOCK_STREAM)
+        cmd = [
+            str(args.server.resolve()), "run", f"-port={game}", f"--query-port={query}",
+            f"--metrics-port={metrics}", "--bind-ip=127.0.0.1", "--metrics-bind=127.0.0.1",
+            "--steam-auth", f"--synthetic-peers={synth_peers}", "--verify-signatures=0",
+            f"--duration-seconds={active_secs + 30}",
+            *extra_args, str(root),
+        ]
+        with subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            client_proc = None
+            try:
+                base = f"http://127.0.0.1:{metrics}"
+                deadline = time.monotonic() + 20
+                while True:
+                    try:
+                        with urlopen(base + "/healthz", timeout=2) as response:
+                            assert json.load(response)["server_ready"]
+                        break
+                    except OSError:
+                        if proc.poll() is not None:
+                            _, err = proc.communicate(timeout=5)
+                            raise RuntimeError(
+                                f"connected-session server exited at startup with {proc.returncode}: {err}"
+                            ) from None
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+
+                client_cmd = [
+                    str(sim_client),
+                    f"--server=127.0.0.1:{game}",
+                    f"--clients={clients_n}",
+                    f"--seconds={active_secs}",
+                    f"--drain-ms={drain_ms}",
+                ]
+                client_proc = subprocess.Popen(
+                    client_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                )
+
+                # Observe nonzero connected players in live /metrics and /metrics.json while in-game.
+                peak_players_online = 0
+                observed_live_drain = False
+                live_deadline = time.monotonic() + active_secs + (drain_ms / 1000.0) + 5.0
+                active_end_est = time.monotonic() + active_secs
+                while time.monotonic() < live_deadline:
+                    with urlopen(base + "/metrics.json", timeout=2) as resp:
+                        snap = json.load(resp)
+                    peak_players_online = max(peak_players_online, int(snap["players_online"]))
+                    if (
+                        time.monotonic() >= active_end_est + 0.35
+                        and snap["reliable_packets_acked"] > 0
+                        and snap["reliable_unacked_inflight"] == 0
+                    ):
+                        observed_live_drain = True
+                        break
+                    if client_proc.poll() is not None:
+                        break
+                    time.sleep(0.15)
+
+                # Gracefully stop the server while clients are still draining & ACKing so final
+                # transfer telemetry captures steady drained state.
+                proc.send_signal(signal.SIGTERM)
+                logs, err_logs = proc.communicate(timeout=20)
+                assert proc.returncode == 0, f"server rc={proc.returncode} stderr={err_logs} logs={logs}"
+
+                client_out, client_err = client_proc.communicate(timeout=15)
+                assert client_proc.returncode == 0, (
+                    f"sim_session_client rc={client_proc.returncode} stderr={client_err} out={client_out}"
+                )
+            finally:
+                if client_proc is not None and client_proc.poll() is None:
+                    client_proc.kill()
+                if proc.poll() is None:
+                    proc.kill()
+
+        client_report = json.loads(client_out)
+        records = [json.loads(line) for line in logs.splitlines()]
+        end = records[-1]
+        assert end["mode"] == "dedicated_stopped" and end["ticks"] > 0, end
+        tt = end["transfer_telemetry"]
+
+        assert peak_players_online >= clients_n, f"expected >= {clients_n} live players, got {peak_players_online}"
+        assert client_report["clients_in_game"] == clients_n, client_report
+        assert client_report["replication_messages_decoded"] > 0, client_report
+        assert client_report["decrypt_errors"] == 0, client_report
+        assert client_report["checksum_errors"] == 0, client_report
+        assert client_report["acks_sent"] > 0, client_report
+
+        assert end["players_spawned"] >= clients_n, end
+        assert tt["transport_timing_enabled"] is True, tt
+        assert tt["replication_batches_dispatched"] > 0, tt
+        assert tt["replication_reliable_packets_sent"] > 0, tt
+        assert tt["replication_unreliable_packets_sent"] > 0, tt
+        assert tt["replication_wire_bytes_sent"] > 0, tt
+        assert tt["reliable_packets_acked"] > 0, tt
+        assert observed_live_drain or tt["reliable_unacked_inflight"] == 0, tt
+        assert tt["reliable_unacked_inflight"] == 0, f"unacked queue did not drain cleanly: {tt}"
+        assert tt["reliable_overflow_drops"] == 0, tt
+        assert tt["reliable_retry_exhausted_drops"] == 0, tt
+        assert tt["persistence_count"] > 0, tt
+
+        persist_dir = Path(end["persistence_dir"])
+        players_bin = persist_dir / "players.bin"
+        world_bin = persist_dir / "world_objects.bin"
+        assert players_bin.is_file() and players_bin.stat().st_size > 0, persist_dir
+        assert world_bin.is_file() and world_bin.stat().st_size > 0, persist_dir
+
+        print(json.dumps({
+            "case": "connected_session_transfer",
+            "clients_in_game": client_report["clients_in_game"],
+            "peak_players_online": peak_players_online,
+            "synthetic_peers": synth_peers,
+            "ticks": end["ticks"],
+            "p99_tick_us": end["p99_tick_us"],
+            "max_tick_us": end["max_tick_us"],
+            "replication_batches_dispatched": tt["replication_batches_dispatched"],
+            "replication_reliable_packets_sent": tt["replication_reliable_packets_sent"],
+            "replication_unreliable_packets_sent": tt["replication_unreliable_packets_sent"],
+            "replication_wire_bytes_sent": tt["replication_wire_bytes_sent"],
+            "client_replication_messages_decoded": client_report["replication_messages_decoded"],
+            "reliable_packets_acked": tt["reliable_packets_acked"],
+            "reliable_unacked_inflight": tt["reliable_unacked_inflight"],
+            "reliable_overflow_drops": tt["reliable_overflow_drops"],
+            "reliable_retry_exhausted_drops": tt["reliable_retry_exhausted_drops"],
+            "stage_us_totals": {
+                "replication_tick_us_total": tt["replication_tick_us_total"],
+                "replication_dispatch_us_total": tt["replication_dispatch_us_total"],
+                "transport_encrypt_us_total": tt["transport_encrypt_us_total"],
+                "transport_udp_send_us_total": tt["transport_udp_send_us_total"],
+                "persistence_us_total": tt["persistence_us_total"],
+            },
+        }), flush=True)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O to enable assertions")
@@ -170,11 +416,22 @@ if __name__ == "__main__":
     parser.add_argument("server", type=Path)
     parser.add_argument("--seconds", type=int, default=3, help="duration per map")
     parser.add_argument("--peers", type=int, default=12)
+    parser.add_argument("--connected-clients", type=int, default=4,
+                        help="simulated loopback clients for connected-session transfer case")
+    parser.add_argument("--sim-client", type=Path, default=None,
+                        help="path to sim_session_client example binary")
+    parser.add_argument("--skip-connected", action="store_true",
+                        help="skip the simulated connected-session transfer case")
     args = parser.parse_args()
     if not 1 <= args.peers <= 120 or not 3 <= args.seconds <= 86370:
         parser.error("expected 1..120 peers and 3..86370 seconds")
+    if not 1 <= args.connected_clients <= 32:
+        parser.error("expected 1..32 connected clients")
     check_startup_rejections(args.server)
     run(args, "livonia", "enoch", [12800, 12800], signal.SIGTERM)
     run(args, "sakhalin", "sakhal", [15360, 15360], signal.SIGINT)
     run(args, "island", "island", [24000, 6000], None)
     run(args, "custom", "custom", [24000, 4096], None)
+    if not args.skip_connected:
+        sim_client = resolve_sim_client(args)
+        run_connected_session_case(args, sim_client)

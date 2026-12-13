@@ -13,6 +13,7 @@ pub mod crafting;
 pub mod declarations;
 pub mod dispatcher;
 pub mod environment;
+pub(crate) mod fast_hash;
 pub mod fireplace;
 pub mod gameplay_rpc;
 pub mod mission_entry;

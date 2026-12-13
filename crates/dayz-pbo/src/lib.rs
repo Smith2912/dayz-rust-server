@@ -3,13 +3,14 @@
 use serde::Serialize;
 use sha1::{Digest, Sha1};
 use std::{
-    collections::HashSet,
     fmt,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
+mod fast_hash;
+use fast_hash::FxHashSet;
 mod package;
 pub use package::Package;
 mod shared;
@@ -255,7 +256,7 @@ fn parse_header_with_source(
 ) -> Result<ParsedHeader, Error> {
     let mut properties = Vec::new();
     let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     loop {
         let name = src.read_cstr(MAX_STRING)?;
         let fields = [

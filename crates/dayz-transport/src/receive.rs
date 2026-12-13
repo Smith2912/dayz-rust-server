@@ -108,6 +108,8 @@ impl Error for ReceiveError {
 /// blocking mode. This API cannot prevent already-existing clones outside its ownership.
 pub struct WindowsReceiver {
     socket: UdpSocket,
+    #[cfg(target_os = "linux")]
+    scratch: [u8; OBSERVED_RECEIVE_CAPACITY + 1],
 }
 
 impl WindowsReceiver {
@@ -118,7 +120,11 @@ impl WindowsReceiver {
     /// bound, connected, cloned or converted into a second raw-handle owner.
     pub fn from_socket(socket: UdpSocket) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            #[cfg(target_os = "linux")]
+            scratch: [0; OBSERVED_RECEIVE_CAPACITY + 1],
+        })
     }
 
     /// Borrow caller storage for exactly one attempt, with no waiting or retry.
@@ -141,15 +147,14 @@ impl WindowsReceiver {
             }
             // recv_from silently truncates on Linux. A spare byte distinguishes
             // oversized datagrams without exposing a truncated packet to the parser.
-            let mut packet = [0; OBSERVED_RECEIVE_CAPACITY + 1];
-            match self.socket.recv_from(&mut packet) {
+            match self.socket.recv_from(&mut self.scratch) {
                 Ok((0, _)) => Ok(ReceiveOutcome::ZeroLengthDatagram),
                 Ok((n, _)) if n > OBSERVED_RECEIVE_CAPACITY => Err(ReceiveError::InvalidCount {
                     count: n as i32,
                     capacity: OBSERVED_RECEIVE_CAPACITY,
                 }),
                 Ok((n, source)) => {
-                    buffer[..n].copy_from_slice(&packet[..n]);
+                    buffer[..n].copy_from_slice(&self.scratch[..n]);
                     Ok(ReceiveOutcome::Received(ReceivedDatagram {
                         bytes: &buffer[..n],
                         source,

@@ -4,6 +4,7 @@
 //! `MovementValidator::validate_step` executes in `O(1)` time with zero heap
 //! allocations on every client input frame.
 
+use crate::fast_hash::FxHashMap;
 use crate::player_sim::PlayerStance;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt};
@@ -81,6 +82,7 @@ impl Default for WorldBounds {
 }
 
 impl WorldBounds {
+    #[inline]
     pub fn contains(self, pos: [f32; 3]) -> bool {
         pos[0].is_finite()
             && pos[1].is_finite()
@@ -93,6 +95,7 @@ impl WorldBounds {
             && pos[2] <= self.max_z
     }
 
+    #[inline]
     pub fn clamp(self, pos: [f32; 3]) -> [f32; 3] {
         [
             pos[0].clamp(self.min_x, self.max_x),
@@ -184,20 +187,62 @@ impl MovementState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MovementPolicyCache {
+    teleport_sq: f32,
+    stance_speed_with_slack: [f32; 5],
+    bounds_finite: bool,
+    bounds_ordered: bool,
+}
+
+impl MovementPolicyCache {
+    #[inline]
+    fn from_policy(policy: &AntiCheatPolicy) -> Self {
+        let b = &policy.world_bounds;
+        let slack = policy.max_speed_slack;
+        Self {
+            teleport_sq: policy.teleport_distance_meters * policy.teleport_distance_meters,
+            stance_speed_with_slack: [
+                MovementStance::Prone.max_speed_mps() * slack,
+                MovementStance::Crouched.max_speed_mps() * slack,
+                MovementStance::ErectWalk.max_speed_mps() * slack,
+                MovementStance::ErectJog.max_speed_mps() * slack,
+                MovementStance::ErectSprint.max_speed_mps() * slack,
+            ],
+            bounds_finite: b.min_x.is_finite()
+                && b.max_x.is_finite()
+                && b.min_y.is_finite()
+                && b.max_y.is_finite()
+                && b.min_z.is_finite()
+                && b.max_z.is_finite(),
+            bounds_ordered: b.min_x <= b.max_x && b.min_y <= b.max_y && b.min_z <= b.max_z,
+        }
+    }
+}
+
 /// `O(1)`, zero-allocation server movement validator enforcing finite coordinates,
 /// map bounds, stance-aware horizontal speeds, and vertical/teleport limits.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MovementValidator {
     policy: AntiCheatPolicy,
-    players: HashMap<u64, MovementState>,
+    cached: MovementPolicyCache,
+    players: FxHashMap<u64, MovementState>,
     telemetry: AntiCheatTelemetry,
+}
+
+impl Default for MovementValidator {
+    fn default() -> Self {
+        Self::new(AntiCheatPolicy::default())
+    }
 }
 
 impl MovementValidator {
     pub fn new(policy: AntiCheatPolicy) -> Self {
+        let cached = MovementPolicyCache::from_policy(&policy);
         Self {
             policy,
-            players: HashMap::new(),
+            cached,
+            players: FxHashMap::default(),
             telemetry: AntiCheatTelemetry::default(),
         }
     }
@@ -219,11 +264,13 @@ impl MovementValidator {
         self.players.remove(&player_id)
     }
 
+    #[inline]
     pub fn player_state(&self, player_id: u64) -> Option<MovementState> {
         self.players.get(&player_id).copied()
     }
 
-    /// Validates a movement step for a registered `player_id` in `O(1)` time.
+    /// Validates a movement step for a registered `player_id` in `O(1)` time (single hash lookup).
+    #[inline]
     pub fn validate_player_step(
         &mut self,
         player_id: u64,
@@ -231,29 +278,44 @@ impl MovementValidator {
         stance: MovementStance,
         dt_secs: f32,
     ) -> MovementCheckOutcome {
-        let mut state = match self.players.get(&player_id) {
-            Some(&s) => s,
-            None => {
-                if proposed_pos.iter().any(|v| !v.is_finite())
-                    || !self.policy.world_bounds.contains(proposed_pos)
-                {
-                    self.telemetry.violations_total += 1;
-                    self.telemetry.kicks += 1;
-                    return MovementCheckOutcome::RejectedDisconnect {
-                        reason: "initial position invalid or out of world bounds",
-                    };
-                }
-                let s = MovementState::new(proposed_pos);
-                self.players.insert(player_id, s);
-                s
-            }
-        };
-        let outcome = self.validate_step(&mut state, proposed_pos, stance, dt_secs);
+        if let Some(state) = self.players.get_mut(&player_id) {
+            return validate_step_inner(
+                &self.policy,
+                &self.cached,
+                &mut self.telemetry,
+                state,
+                proposed_pos,
+                stance,
+                dt_secs,
+            );
+        }
+        if !proposed_pos[0].is_finite()
+            || !proposed_pos[1].is_finite()
+            || !proposed_pos[2].is_finite()
+            || !self.policy.world_bounds.contains(proposed_pos)
+        {
+            self.telemetry.violations_total += 1;
+            self.telemetry.kicks += 1;
+            return MovementCheckOutcome::RejectedDisconnect {
+                reason: "initial position invalid or out of world bounds",
+            };
+        }
+        let mut state = MovementState::new(proposed_pos);
+        let outcome = validate_step_inner(
+            &self.policy,
+            &self.cached,
+            &mut self.telemetry,
+            &mut state,
+            proposed_pos,
+            stance,
+            dt_secs,
+        );
         self.players.insert(player_id, state);
         outcome
     }
 
     /// Zero-allocation `O(1)` movement validation against an inline `MovementState`.
+    #[inline(always)]
     pub fn validate_step(
         &mut self,
         state: &mut MovementState,
@@ -261,113 +323,229 @@ impl MovementValidator {
         stance: MovementStance,
         dt_secs: f32,
     ) -> MovementCheckOutcome {
-        state.total_inputs = state.total_inputs.saturating_add(1);
+        validate_step_inner(
+            &self.policy,
+            &self.cached,
+            &mut self.telemetry,
+            state,
+            proposed_pos,
+            stance,
+            dt_secs,
+        )
+    }
+}
 
-        if proposed_pos.iter().any(|v| !v.is_finite()) || !dt_secs.is_finite() || dt_secs < 0.0 {
-            state.violation_score = state.violation_score.max(self.policy.kick_threshold);
-            self.telemetry.violations_total += 1;
-            self.telemetry.kicks += 1;
-            return MovementCheckOutcome::RejectedDisconnect {
-                reason: "non-finite position or dt",
-            };
-        }
+#[inline(always)]
+fn validate_step_inner(
+    policy: &AntiCheatPolicy,
+    cached: &MovementPolicyCache,
+    telemetry: &mut AntiCheatTelemetry,
+    state: &mut MovementState,
+    proposed_pos: [f32; 3],
+    stance: MovementStance,
+    dt_secs: f32,
+) -> MovementCheckOutcome {
+    state.total_inputs = state.total_inputs.saturating_add(1);
 
-        let prev = state.last_accepted_pos;
-        if !self.policy.world_bounds.contains(proposed_pos) {
-            return self.record_violation_or_clamp(
-                state,
-                self.policy.world_bounds.clamp(prev),
-                self.policy.oob_violation_weight,
-                "position out of map bounds",
-            );
-        }
+    let px = proposed_pos[0];
+    let py = proposed_pos[1];
+    let pz = proposed_pos[2];
+    let b = &policy.world_bounds;
+    let dt_ok = dt_secs.to_bits() < 0x7f80_0000;
+    let in_bounds = (px >= b.min_x)
+        & (px <= b.max_x)
+        & (py >= b.min_y)
+        & (py <= b.max_y)
+        & (pz >= b.min_z)
+        & (pz <= b.max_z);
+    if !(dt_ok & in_bounds & cached.bounds_finite) {
+        return validate_step_slow(policy, cached, telemetry, state, proposed_pos, stance, dt_secs);
+    }
 
-        let dx = proposed_pos[0] - prev[0];
-        let dy = proposed_pos[1] - prev[1];
-        let dz = proposed_pos[2] - prev[2];
-        let horiz_sq = dx * dx + dz * dz;
-        let abs_dy = dy.abs();
-        let teleport_m = self.policy.teleport_distance_meters;
+    let prev = state.last_accepted_pos;
+    let dx = px - prev[0];
+    let dy = py - prev[1];
+    let dz = pz - prev[2];
+    let horiz_sq = dx * dx + dz * dz;
 
-        if horiz_sq >= teleport_m * teleport_m || abs_dy >= self.policy.max_vertical_teleport_meters {
-            state.violation_score = state
-                .violation_score
-                .saturating_add(self.policy.kick_threshold);
-            self.telemetry.violations_total += 1;
-            self.telemetry.kicks += 1;
-            return MovementCheckOutcome::RejectedDisconnect {
-                reason: "teleport delta exceeded",
-            };
-        }
+    let max_horiz_step = if dt_secs == 0.0 {
+        0.05
+    } else {
+        cached.stance_speed_with_slack[stance as usize] * dt_secs + policy.position_tolerance_m
+    };
+    let max_horiz_sq = max_horiz_step * max_horiz_step;
+    let upward_limit = policy.max_vertical_step_meters + (dt_secs * 6.0).min(4.0);
 
-        let max_horiz_step = if dt_secs == 0.0 {
-            0.05
-        } else {
-            stance.max_speed_mps() * self.policy.max_speed_slack * dt_secs
-                + self.policy.position_tolerance_m
-        };
-
-        let upward_limit =
-            self.policy.max_vertical_step_meters + (dt_secs * 6.0).min(4.0);
-        let speed_exceeded = horiz_sq > max_horiz_step * max_horiz_step;
-        let climb_exceeded = dy > upward_limit;
-
-        if speed_exceeded || climb_exceeded {
-            let clamped_horiz = if speed_exceeded && horiz_sq > 1e-12 {
-                let scale = max_horiz_step / horiz_sq.sqrt();
-                [prev[0] + dx * scale, prev[2] + dz * scale]
-            } else {
-                [proposed_pos[0], proposed_pos[2]]
-            };
-            let clamped_y = if climb_exceeded {
-                prev[1] + upward_limit
-            } else {
-                proposed_pos[1]
-            };
-            let clamped = self
-                .policy
-                .world_bounds
-                .clamp([clamped_horiz[0], clamped_y, clamped_horiz[1]]);
-            let reason = if climb_exceeded && !speed_exceeded {
-                "vertical step exceeded"
-            } else {
-                "horizontal speed exceeds stance limit"
-            };
-            return self.record_violation_or_clamp(
-                state,
-                clamped,
-                self.policy.speed_violation_weight,
-                reason,
-            );
-        }
-
+    let accepted = (horiz_sq <= max_horiz_sq)
+        & (dy <= upward_limit)
+        & (horiz_sq < cached.teleport_sq)
+        & (dy.abs() < policy.max_vertical_teleport_meters);
+    if accepted {
         state.last_accepted_pos = proposed_pos;
         state.violation_score = state
             .violation_score
-            .saturating_sub(self.policy.score_decay_per_accepted);
-        MovementCheckOutcome::Accepted
+            .saturating_sub(policy.score_decay_per_accepted);
+        return MovementCheckOutcome::Accepted;
     }
 
-    fn record_violation_or_clamp(
-        &mut self,
-        state: &mut MovementState,
-        clamped_pos: [f32; 3],
-        weight: u32,
-        reason: &'static str,
-    ) -> MovementCheckOutcome {
-        state.violation_score = state.violation_score.saturating_add(weight);
-        self.telemetry.violations_total += 1;
-        if state.violation_score >= self.policy.kick_threshold {
-            self.telemetry.kicks += 1;
-            return MovementCheckOutcome::RejectedDisconnect { reason };
-        }
-        state.clamped_count = state.clamped_count.saturating_add(1);
-        state.last_accepted_pos = clamped_pos;
-        self.telemetry.clamped_moves += 1;
-        MovementCheckOutcome::Clamped {
-            clamped_pos,
-            reason,
-        }
+    handle_exceeded_step(
+        policy,
+        cached,
+        telemetry,
+        state,
+        proposed_pos,
+        stance,
+        dt_secs,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn validate_step_slow(
+    policy: &AntiCheatPolicy,
+    cached: &MovementPolicyCache,
+    telemetry: &mut AntiCheatTelemetry,
+    state: &mut MovementState,
+    proposed_pos: [f32; 3],
+    stance: MovementStance,
+    dt_secs: f32,
+) -> MovementCheckOutcome {
+    let px = proposed_pos[0];
+    let py = proposed_pos[1];
+    let pz = proposed_pos[2];
+    if !px.is_finite() || !py.is_finite() || !pz.is_finite() || !dt_secs.is_finite() || dt_secs < 0.0
+    {
+        state.violation_score = state.violation_score.max(policy.kick_threshold);
+        telemetry.violations_total += 1;
+        telemetry.kicks += 1;
+        return MovementCheckOutcome::RejectedDisconnect {
+            reason: "non-finite position or dt",
+        };
+    }
+    let b = &policy.world_bounds;
+    if px < b.min_x || px > b.max_x || py < b.min_y || py > b.max_y || pz < b.min_z || pz > b.max_z
+    {
+        let prev = state.last_accepted_pos;
+        return record_violation_or_clamp_inner(
+            policy,
+            telemetry,
+            state,
+            b.clamp(prev),
+            policy.oob_violation_weight,
+            "position out of map bounds",
+        );
+    }
+    // Finite coordinates inside infinite world bounds: evaluate motion normally.
+    handle_exceeded_step(
+        policy,
+        cached,
+        telemetry,
+        state,
+        proposed_pos,
+        stance,
+        dt_secs,
+    )
+}
+
+#[inline(never)]
+fn handle_exceeded_step(
+    policy: &AntiCheatPolicy,
+    cached: &MovementPolicyCache,
+    telemetry: &mut AntiCheatTelemetry,
+    state: &mut MovementState,
+    proposed_pos: [f32; 3],
+    stance: MovementStance,
+    dt_secs: f32,
+) -> MovementCheckOutcome {
+    let prev = state.last_accepted_pos;
+    let dx = proposed_pos[0] - prev[0];
+    let dy = proposed_pos[1] - prev[1];
+    let dz = proposed_pos[2] - prev[2];
+    let horiz_sq = dx * dx + dz * dz;
+
+    if horiz_sq >= cached.teleport_sq || dy.abs() >= policy.max_vertical_teleport_meters {
+        state.violation_score = state.violation_score.saturating_add(policy.kick_threshold);
+        telemetry.violations_total += 1;
+        telemetry.kicks += 1;
+        return MovementCheckOutcome::RejectedDisconnect {
+            reason: "teleport delta exceeded",
+        };
+    }
+
+    let max_horiz_step = if dt_secs == 0.0 {
+        0.05
+    } else {
+        cached.stance_speed_with_slack[stance as usize] * dt_secs + policy.position_tolerance_m
+    };
+    let upward_limit = policy.max_vertical_step_meters + (dt_secs * 6.0).min(4.0);
+    let speed_exceeded = horiz_sq > max_horiz_step * max_horiz_step;
+    let climb_exceeded = dy > upward_limit;
+
+    if !speed_exceeded && !climb_exceeded {
+        state.last_accepted_pos = proposed_pos;
+        state.violation_score = state
+            .violation_score
+            .saturating_sub(policy.score_decay_per_accepted);
+        return MovementCheckOutcome::Accepted;
+    }
+
+    let clamped_horiz = if speed_exceeded && horiz_sq > 1e-12 {
+        let scale = max_horiz_step / horiz_sq.sqrt();
+        [prev[0] + dx * scale, prev[2] + dz * scale]
+    } else {
+        [proposed_pos[0], proposed_pos[2]]
+    };
+    let clamped_y = if climb_exceeded {
+        prev[1] + upward_limit
+    } else {
+        proposed_pos[1]
+    };
+    let b = &policy.world_bounds;
+    let clamped = if cached.bounds_ordered {
+        [
+            clamped_horiz[0].max(b.min_x).min(b.max_x),
+            clamped_y.max(b.min_y).min(b.max_y),
+            clamped_horiz[1].max(b.min_z).min(b.max_z),
+        ]
+    } else {
+        b.clamp([clamped_horiz[0], clamped_y, clamped_horiz[1]])
+    };
+    let reason = if climb_exceeded && !speed_exceeded {
+        "vertical step exceeded"
+    } else {
+        "horizontal speed exceeds stance limit"
+    };
+    record_violation_or_clamp_inner(
+        policy,
+        telemetry,
+        state,
+        clamped,
+        policy.speed_violation_weight,
+        reason,
+    )
+}
+
+#[inline]
+fn record_violation_or_clamp_inner(
+    policy: &AntiCheatPolicy,
+    telemetry: &mut AntiCheatTelemetry,
+    state: &mut MovementState,
+    clamped_pos: [f32; 3],
+    weight: u32,
+    reason: &'static str,
+) -> MovementCheckOutcome {
+    state.violation_score = state.violation_score.saturating_add(weight);
+    telemetry.violations_total += 1;
+    if state.violation_score >= policy.kick_threshold {
+        telemetry.kicks += 1;
+        return MovementCheckOutcome::RejectedDisconnect { reason };
+    }
+    state.clamped_count = state.clamped_count.saturating_add(1);
+    state.last_accepted_pos = clamped_pos;
+    telemetry.clamped_moves += 1;
+    MovementCheckOutcome::Clamped {
+        clamped_pos,
+        reason,
     }
 }
 
@@ -450,8 +628,10 @@ impl std::error::Error for InventoryValidationError {}
 #[derive(Debug, Clone, Default)]
 pub struct InventoryValidator {
     policy: AntiCheatPolicy,
-    custody_owners: HashMap<u64, String>,
-    in_flight_takes: HashMap<u64, String>,
+    owner_uids: Vec<Box<str>>,
+    owner_uid_to_id: FxHashMap<Box<str>, u32>,
+    custody_owners: FxHashMap<u64, u32>,
+    in_flight_takes: FxHashMap<u64, u32>,
     telemetry: AntiCheatTelemetry,
 }
 
@@ -459,10 +639,29 @@ impl InventoryValidator {
     pub fn new(policy: AntiCheatPolicy) -> Self {
         Self {
             policy,
-            custody_owners: HashMap::new(),
-            in_flight_takes: HashMap::new(),
+            owner_uids: Vec::new(),
+            owner_uid_to_id: FxHashMap::default(),
+            custody_owners: FxHashMap::default(),
+            in_flight_takes: FxHashMap::default(),
             telemetry: AntiCheatTelemetry::default(),
         }
+    }
+
+    #[inline]
+    fn intern_owner(&mut self, uid: &str) -> u32 {
+        if let Some(&id) = self.owner_uid_to_id.get(uid) {
+            return id;
+        }
+        let id = self.owner_uids.len() as u32;
+        let boxed: Box<str> = uid.into();
+        self.owner_uid_to_id.insert(boxed.clone(), id);
+        self.owner_uids.push(boxed);
+        id
+    }
+
+    #[inline]
+    fn owner_str(&self, id: u32) -> &str {
+        self.owner_uids[id as usize].as_ref()
     }
 
     pub fn policy(&self) -> AntiCheatPolicy {
@@ -473,18 +672,32 @@ impl InventoryValidator {
         self.telemetry
     }
 
+    #[inline]
     pub fn custody_owner(&self, object_id: u64) -> Option<&str> {
-        self.custody_owners.get(&object_id).map(String::as_str)
+        self.custody_owners
+            .get(&object_id)
+            .map(|&id| self.owner_str(id))
     }
 
+    #[inline]
     pub fn check_reach(
         &mut self,
         requester_pos: [f32; 3],
         target_pos: [f32; 3],
         requested_max_m: Option<f32>,
     ) -> Result<(), InventoryValidationError> {
-        if requester_pos.iter().any(|v| !v.is_finite())
-            || target_pos.iter().any(|v| !v.is_finite())
+        let rx = requester_pos[0];
+        let ry = requester_pos[1];
+        let rz = requester_pos[2];
+        let tx = target_pos[0];
+        let ty = target_pos[1];
+        let tz = target_pos[2];
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || !rz.is_finite()
+            || !tx.is_finite()
+            || !ty.is_finite()
+            || !tz.is_finite()
         {
             self.record_denial();
             return Err(InventoryValidationError::NonFinitePosition);
@@ -493,9 +706,9 @@ impl InventoryValidator {
             Some(r) if r.is_finite() && r > 0.0 => r.min(self.policy.max_reach_meters),
             _ => self.policy.max_reach_meters,
         };
-        let dx = requester_pos[0] - target_pos[0];
-        let dy = requester_pos[1] - target_pos[1];
-        let dz = requester_pos[2] - target_pos[2];
+        let dx = rx - tx;
+        let dy = ry - ty;
+        let dz = rz - tz;
         let dist_sq = dx * dx + dy * dy + dz * dz;
         if dist_sq > max_m * max_m {
             let dist = dist_sq.sqrt();
@@ -531,8 +744,8 @@ impl InventoryValidator {
             return Err(InventoryValidationError::NotOwner { object_id });
         }
 
-        if let Some(current_owner) = self.custody_owners.get(&object_id)
-            && current_owner != requester_uid
+        if let Some(&current_owner_id) = self.custody_owners.get(&object_id)
+            && self.owner_str(current_owner_id) != requester_uid
         {
             self.record_denial();
             return Err(InventoryValidationError::DoubleTakeConflict { object_id });
@@ -543,12 +756,13 @@ impl InventoryValidator {
             return Err(InventoryValidationError::DoubleTakeConflict { object_id });
         }
 
-        self.in_flight_takes
-            .insert(object_id, requester_uid.to_string());
+        let owner_id = self.intern_owner(requester_uid);
+        self.in_flight_takes.insert(object_id, owner_id);
         Ok(())
     }
 
     /// Verifies that an owned/claimed inventory object is either unclaimed or owned by `requester_uid`.
+    #[inline]
     pub fn check_ownership_or_unclaimed(
         &mut self,
         object_id: u64,
@@ -557,8 +771,8 @@ impl InventoryValidator {
         if object_id == 0 {
             return Ok(());
         }
-        if let Some(owner) = self.custody_owners.get(&object_id)
-            && owner != requester_uid
+        if let Some(&owner_id) = self.custody_owners.get(&object_id)
+            && self.owner_str(owner_id) != requester_uid
         {
             self.record_denial();
             return Err(InventoryValidationError::NotOwner { object_id });
@@ -571,7 +785,8 @@ impl InventoryValidator {
         self.in_flight_takes.remove(&object_id);
         match new_owner_uid {
             Some(uid) => {
-                self.custody_owners.insert(object_id, uid.to_string());
+                let owner_id = self.intern_owner(uid);
+                self.custody_owners.insert(object_id, owner_id);
             }
             None => {
                 self.custody_owners.remove(&object_id);
@@ -580,11 +795,13 @@ impl InventoryValidator {
     }
 
     /// Rolls back an in-flight take lock without granting ownership.
+    #[inline]
     pub fn release_in_flight(&mut self, object_id: u64) {
         self.in_flight_takes.remove(&object_id);
     }
 
     /// Detects direct self-nesting or ancestor cycles (`A -> B -> A`).
+    #[inline]
     pub fn validate_container_nesting<F>(
         &mut self,
         item_id: u64,
@@ -635,6 +852,7 @@ impl InventoryValidator {
     }
 
     /// Checks stack bounds (`1..=max_stack_size`) and player slot capacity (`< max_inventory_items`).
+    #[inline]
     pub fn validate_stack_and_capacity(
         &mut self,
         current_items: usize,
@@ -658,6 +876,7 @@ impl InventoryValidator {
         Ok(())
     }
 
+    #[cold]
     fn record_denial(&mut self) {
         self.telemetry.violations_total += 1;
         self.telemetry.inventory_denials += 1;
@@ -731,8 +950,8 @@ pub struct CombatAntiCheatTelemetry {
 #[derive(Debug, Clone, Default)]
 pub struct CombatValidator {
     policy: CombatValidationPolicy,
-    last_shot_by_attacker: HashMap<u64, (u64, Option<u64>)>,
-    last_melee_ms_by_attacker: HashMap<u64, u64>,
+    last_shot_by_attacker: FxHashMap<u64, (u64, Option<u64>)>,
+    last_melee_ms_by_attacker: FxHashMap<u64, u64>,
     telemetry: CombatAntiCheatTelemetry,
 }
 
@@ -740,8 +959,8 @@ impl CombatValidator {
     pub fn new(policy: CombatValidationPolicy) -> Self {
         Self {
             policy,
-            last_shot_by_attacker: HashMap::new(),
-            last_melee_ms_by_attacker: HashMap::new(),
+            last_shot_by_attacker: FxHashMap::default(),
+            last_melee_ms_by_attacker: FxHashMap::default(),
             telemetry: CombatAntiCheatTelemetry::default(),
         }
     }
@@ -771,6 +990,7 @@ impl CombatValidator {
     }
 
     /// Validates an authoritative melee strike (`<= max_melee_range_m`, finite, live attacker).
+    #[inline]
     pub fn validate_melee_hit(
         &mut self,
         attacker_id: u64,
@@ -794,6 +1014,7 @@ impl CombatValidator {
     }
 
     /// Validates an authoritative firearm hit (`<= max_firearm_range_m`, fire-rate, LOS, finite).
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn validate_firearm_hit(
         &mut self,
@@ -820,6 +1041,7 @@ impl CombatValidator {
 
     /// Validate a hit already charged against a server-recorded shot. All hits
     /// from that shot share a cooldown, but each needs its own geometry checks.
+    #[inline]
     pub fn validate_shot_hit(
         &mut self,
         attacker_id: u64,
@@ -842,6 +1064,7 @@ impl CombatValidator {
         )
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn validate_hit_common(
         &mut self,
@@ -857,7 +1080,19 @@ impl CombatValidator {
     ) -> CombatValidationDecision {
         self.telemetry.total_checks += 1;
 
-        if attacker_pos.iter().any(|v| !v.is_finite()) || target_pos.iter().any(|v| !v.is_finite()) {
+        let ax = attacker_pos[0];
+        let ay = attacker_pos[1];
+        let az = attacker_pos[2];
+        let tx = target_pos[0];
+        let ty = target_pos[1];
+        let tz = target_pos[2];
+        if !ax.is_finite()
+            || !ay.is_finite()
+            || !az.is_finite()
+            || !tx.is_finite()
+            || !ty.is_finite()
+            || !tz.is_finite()
+        {
             return self.deny(CombatViolationKind::InvalidCoords);
         }
         if target_id == 0 || attacker_id == 0 {
@@ -883,9 +1118,9 @@ impl CombatValidator {
             });
         }
 
-        let dx = attacker_pos[0] - target_pos[0];
-        let dy = attacker_pos[1] - target_pos[1];
-        let dz = attacker_pos[2] - target_pos[2];
+        let dx = ax - tx;
+        let dy = ay - ty;
+        let dz = az - tz;
         let dist_sq = dx * dx + dy * dy + dz * dz;
         if dist_sq > max_range * max_range {
             return self.deny(if is_firearm {
@@ -895,42 +1130,46 @@ impl CombatValidator {
             });
         }
 
-        let min_interval_ms = if is_firearm {
-            self.policy.min_shot_interval_ms
-        } else {
-            self.policy.min_melee_interval_ms
-        };
-        let previous = if is_firearm {
-            self.last_shot_by_attacker.get(&attacker_id).copied()
-        } else {
-            self.last_melee_ms_by_attacker
-                .get(&attacker_id)
-                .map(|&ms| (ms, None))
-        };
-        let same_shot = weapon_oid.is_some() && previous == Some((now_ms, weapon_oid));
-        if !same_shot
-            && min_interval_ms > 0
-            && let Some((prev_ms, _)) = previous
-            && now_ms.saturating_sub(prev_ms) < min_interval_ms
-        {
-            return self.deny(CombatViolationKind::FireRateExceeded);
-        }
-
-        if is_firearm && self.policy.enable_los_check && !los_clear {
-            return self.deny(CombatViolationKind::LineOfSightBlocked);
-        }
-
         if is_firearm {
-            self.last_shot_by_attacker
-                .insert(attacker_id, (now_ms, weapon_oid));
+            let min_interval_ms = self.policy.min_shot_interval_ms;
+            if let Some(entry) = self.last_shot_by_attacker.get_mut(&attacker_id) {
+                let (prev_ms, prev_oid) = *entry;
+                let same_shot =
+                    weapon_oid.is_some() && prev_ms == now_ms && prev_oid == weapon_oid;
+                if !same_shot
+                    && min_interval_ms > 0
+                    && now_ms.saturating_sub(prev_ms) < min_interval_ms
+                {
+                    return self.deny(CombatViolationKind::FireRateExceeded);
+                }
+                if self.policy.enable_los_check && !los_clear {
+                    return self.deny(CombatViolationKind::LineOfSightBlocked);
+                }
+                *entry = (now_ms, weapon_oid);
+            } else {
+                if self.policy.enable_los_check && !los_clear {
+                    return self.deny(CombatViolationKind::LineOfSightBlocked);
+                }
+                self.last_shot_by_attacker
+                    .insert(attacker_id, (now_ms, weapon_oid));
+            }
         } else {
-            self.last_melee_ms_by_attacker.insert(attacker_id, now_ms);
+            let min_interval_ms = self.policy.min_melee_interval_ms;
+            if let Some(prev_ms) = self.last_melee_ms_by_attacker.get_mut(&attacker_id) {
+                if min_interval_ms > 0 && now_ms.saturating_sub(*prev_ms) < min_interval_ms {
+                    return self.deny(CombatViolationKind::FireRateExceeded);
+                }
+                *prev_ms = now_ms;
+            } else {
+                self.last_melee_ms_by_attacker.insert(attacker_id, now_ms);
+            }
         }
 
         self.telemetry.allowed_hits += 1;
         CombatValidationDecision::Allow
     }
 
+    #[cold]
     fn deny(&mut self, kind: CombatViolationKind) -> CombatValidationDecision {
         self.telemetry.denied_hits += 1;
         match kind {
@@ -1218,5 +1457,44 @@ mod tests {
         assert_eq!(t.firearm_out_of_range, 1);
         assert_eq!(t.los_blocked, 1);
         assert_eq!(t.fire_rate_exceeded, 1);
+    }
+
+    #[test]
+    fn movement_validator_handles_neg_zero_dt_and_infinite_bounds() {
+        let mut mv = MovementValidator::default();
+        let mut s = MovementState::new([6500.0, 10.0, 2400.0]);
+        assert_eq!(
+            mv.validate_step(&mut s, [6500.01, 10.0, 2400.0], MovementStance::ErectWalk, -0.0),
+            MovementCheckOutcome::Accepted
+        );
+        assert!(matches!(
+            mv.validate_step(&mut s, [6500.01, 10.0, 2400.0], MovementStance::ErectWalk, f32::NAN),
+            MovementCheckOutcome::RejectedDisconnect { .. }
+        ));
+        assert!(matches!(
+            mv.validate_step(&mut s, [f32::INFINITY, 10.0, 2400.0], MovementStance::ErectWalk, 0.05),
+            MovementCheckOutcome::RejectedDisconnect { .. }
+        ));
+
+        // Infinite bounds fall through to slow path while still validating finite coords & speed
+        let mut policy = AntiCheatPolicy::default();
+        policy.world_bounds = WorldBounds {
+            min_x: f32::NEG_INFINITY,
+            max_x: f32::INFINITY,
+            min_y: f32::NEG_INFINITY,
+            max_y: f32::INFINITY,
+            min_z: f32::NEG_INFINITY,
+            max_z: f32::INFINITY,
+        };
+        let mut mv_inf = MovementValidator::new(policy);
+        let mut s_inf = MovementState::new([6500.0, 10.0, 2400.0]);
+        assert_eq!(
+            mv_inf.validate_step(&mut s_inf, [6500.2, 10.0, 2400.0], MovementStance::ErectSprint, 0.05),
+            MovementCheckOutcome::Accepted
+        );
+        assert!(matches!(
+            mv_inf.validate_step(&mut s_inf, [f32::INFINITY, 10.0, 2400.0], MovementStance::ErectSprint, 0.05),
+            MovementCheckOutcome::RejectedDisconnect { .. }
+        ));
     }
 }

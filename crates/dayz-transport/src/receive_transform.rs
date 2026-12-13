@@ -17,6 +17,40 @@ pub struct CryptoResult {
 pub trait ReceiveCryptoBackend {
     fn digest(&mut self, input: &[u8], output: &mut [u8; 32]) -> CryptoResult;
     fn encrypt_block(&mut self, block: &mut [u8; 16]) -> CryptoResult;
+
+    /// XOR `payload` in place with the AES-CTR keystream derived from
+    /// `prefix || state_bytes || (start_counter + i).to_be_bytes()`.
+    ///
+    /// The default implementation delegates block-by-block to `encrypt_block`,
+    /// preserving exact call order and partial-effect semantics for mock and
+    /// fallback backends.
+    fn xor_ctr_stream(
+        &mut self,
+        prefix: [u8; 4],
+        state_bytes: [u8; 8],
+        start_counter: u32,
+        payload: &mut [u8],
+    ) -> bool {
+        let mut counter = start_counter;
+        let mut offset = 0;
+        while offset < payload.len() {
+            let mut block = [0_u8; 16];
+            block[..4].copy_from_slice(&prefix);
+            block[4..12].copy_from_slice(&state_bytes);
+            block[12..].copy_from_slice(&counter.to_be_bytes());
+            counter = counter.wrapping_add(1);
+            let encrypted = self.encrypt_block(&mut block);
+            if encrypted.status < 0 || encrypted.bytes != 16 {
+                return false;
+            }
+            let size = (payload.len() - offset).min(16);
+            for (byte, key) in payload[offset..offset + size].iter_mut().zip(block) {
+                *byte ^= key;
+            }
+            offset += size;
+        }
+        true
+    }
 }
 
 /// Independently supplied record bytes used in each local block.
@@ -69,23 +103,9 @@ pub fn transform_receive<B: ReceiveCryptoBackend>(
         return Ok(4);
     }
 
-    let mut counter = u32::from_be_bytes(parameters.counter);
-    let mut offset = 0;
-    while offset < payload_len {
-        let mut block = [0_u8; 16];
-        block[..4].copy_from_slice(&parameters.prefix);
-        block[4..12].copy_from_slice(&trailer);
-        block[12..].copy_from_slice(&counter.to_be_bytes());
-        counter = counter.wrapping_add(1);
-        let encrypted = backend.encrypt_block(&mut block);
-        if encrypted.status < 0 || encrypted.bytes != 16 {
-            return Ok(6);
-        }
-        let size = (payload_len - offset).min(16);
-        for (byte, key) in buffer[offset..offset + size].iter_mut().zip(block) {
-            *byte ^= key;
-        }
-        offset += size;
+    let counter = u32::from_be_bytes(parameters.counter);
+    if !backend.xor_ctr_stream(parameters.prefix, trailer, counter, &mut buffer[..payload_len]) {
+        return Ok(6);
     }
     Ok(0)
 }

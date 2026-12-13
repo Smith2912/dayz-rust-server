@@ -25,9 +25,9 @@ use dayz_transport::{
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
-    net::SocketAddr,
+    net::{SocketAddr, UdpSocket},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -65,6 +65,23 @@ const MAX_VON_DRAIN_PER_POLL: usize = 32;
 pub(super) struct VonBridge {
     pub rx: VecDeque<(SocketAddr, Vec<u8>)>,
     pub tx: VecDeque<(SocketAddr, Vec<u8>)>,
+    /// Optional send-only socket clone used to transmit VoN replies once per tick
+    /// without borrowing `VonBridge` inside `Io::submit` / `Io::receive`.
+    pub tx_socket: Option<UdpSocket>,
+}
+
+impl VonBridge {
+    #[inline]
+    pub(super) fn flush_tx(&mut self) {
+        if self.tx.is_empty() {
+            return;
+        }
+        if let Some(sock) = self.tx_socket.as_ref() {
+            while let Some((dest, pkt)) = self.tx.pop_front() {
+                let _ = sock.send_to(&pkt, dest);
+            }
+        }
+    }
 }
 
 pub(super) struct Io {
@@ -72,18 +89,6 @@ pub(super) struct Io {
     pub journal: Journal,
     pub log_datagrams: bool,
     pub von_bridge: Option<Rc<RefCell<VonBridge>>>,
-}
-
-impl Io {
-    fn flush_von_tx(&mut self) {
-        let Some(bridge) = self.von_bridge.as_ref() else {
-            return;
-        };
-        let mut guard = bridge.borrow_mut();
-        while let Some((dest, pkt)) = guard.tx.pop_front() {
-            let _ = self.receiver.send_to(dest, &pkt);
-        }
-    }
 }
 
 // Delegate exactly the manager-provided destination and bytes. Journal only
@@ -116,12 +121,12 @@ pub(super) fn submit_game_reply<R: ReplySink>(
 
 impl ReplySink for Io {
     type Error = RawSendError;
+    #[inline]
     fn submit(
         &mut self,
         destination: SocketAddr,
         bytes: &[u8],
     ) -> Result<RawSendOutcome, Self::Error> {
-        self.flush_von_tx();
         if self.log_datagrams {
             submit_game_reply(&mut self.receiver, &self.journal, destination, bytes)
         } else {
@@ -133,7 +138,6 @@ impl ReplySink for Io {
 impl DatagramIo for Io {
     type ReceiveError = ReceiveError;
     fn receive(&mut self, bytes: &mut [u8; 2047]) -> Result<DatagramPoll, Self::ReceiveError> {
-        self.flush_von_tx();
         for _ in 0..MAX_VON_DRAIN_PER_POLL {
             match self.receiver.receive(bytes) {
                 Ok(ReceiveOutcome::Received(datagram)) => {
@@ -192,6 +196,9 @@ pub(super) struct LeasedAdmission {
 
 pub(super) struct LocalTransportAdmission {
     pub retained: Vec<Option<LeasedAdmission>>,
+    session_to_slot: HashMap<SessionId, usize>,
+    active_count: usize,
+    min_expires_at: Option<Instant>,
     pub outstanding: Option<(u64, PendingSelector, SocketAddr)>,
     pub next_token: u64,
     pub loopback_only: bool,
@@ -210,8 +217,12 @@ impl LocalTransportAdmission {
         loopback_only: bool,
         lease_duration: Duration,
     ) -> Self {
+        let cap = capacity.max(1);
         Self {
-            retained: vec![None; capacity.max(1)],
+            retained: vec![None; cap],
+            session_to_slot: HashMap::with_capacity(cap),
+            active_count: 0,
+            min_expires_at: None,
             outstanding: None,
             next_token: 0,
             loopback_only,
@@ -234,10 +245,26 @@ impl LocalTransportAdmission {
         let expires_at = now
             .checked_add(self.lease_duration)
             .ok_or(MissPolicyError { code: 1 })?;
-        self.retained[usize::from(retained.pending.0)] = Some(LeasedAdmission {
+        let slot_idx = usize::from(retained.pending.0);
+        if let Some(prev) = self.retained[slot_idx].replace(LeasedAdmission {
             admission: retained,
             expires_at,
-        });
+        }) {
+            self.session_to_slot.remove(&prev.admission.session);
+            if self.min_expires_at == Some(prev.expires_at) {
+                self.min_expires_at = None;
+            }
+        } else {
+            self.active_count += 1;
+        }
+        self.session_to_slot.insert(retained.session, slot_idx);
+        if let Some(min_exp) = self.min_expires_at {
+            if expires_at < min_exp {
+                self.min_expires_at = Some(expires_at);
+            }
+        } else if self.active_count == 1 {
+            self.min_expires_at = Some(expires_at);
+        }
         self.outstanding = None;
         Ok(())
     }
@@ -255,20 +282,44 @@ impl LocalTransportAdmission {
             .collect()
     }
 
+    #[inline]
     pub(super) fn refresh_lease(&mut self, session: SessionId, now: Instant) -> bool {
-        let Some(slot) = self
+        let Some(&slot_idx) = self.session_to_slot.get(&session) else {
+            return false;
+        };
+        let Some(lease) = self
             .retained
-            .iter_mut()
-            .flatten()
-            .find(|lease| lease.admission.session == session)
+            .get_mut(slot_idx)
+            .and_then(Option::as_mut)
+            .filter(|lease| lease.admission.session == session)
         else {
             return false;
         };
         let Some(expires_at) = now.checked_add(self.lease_duration) else {
             return false;
         };
-        slot.expires_at = expires_at;
+        let old_expires = lease.expires_at;
+        lease.expires_at = expires_at;
+        if self.min_expires_at == Some(old_expires) {
+            self.min_expires_at = None;
+        }
         true
+    }
+
+    #[inline]
+    fn has_any_expired(&mut self, now: Instant) -> bool {
+        if self.active_count == 0 {
+            return false;
+        }
+        if let Some(earliest) = self.min_expires_at {
+            return now >= earliest;
+        }
+        let mut earliest: Option<Instant> = None;
+        for lease in self.retained.iter().flatten() {
+            earliest = Some(earliest.map_or(lease.expires_at, |cur| cur.min(lease.expires_at)));
+        }
+        self.min_expires_at = earliest;
+        earliest.is_some_and(|t| now >= t)
     }
 }
 
@@ -328,15 +379,19 @@ impl MissAdmissionPolicy for LocalTransportAdmission {
 
 impl RetireCommittedAdmission for LocalTransportAdmission {
     fn retire_committed(&mut self, session: SessionId) -> bool {
-        let Some(slot) = self
-            .retained
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|lease| lease.admission.session == session))
-        else {
+        let Some(slot_idx) = self.session_to_slot.remove(&session) else {
             return false;
         };
-        *slot = None;
-        true
+        if let Some(slot) = self.retained.get_mut(slot_idx)
+            && let Some(prev) = slot.take()
+        {
+            self.active_count = self.active_count.saturating_sub(1);
+            if self.min_expires_at == Some(prev.expires_at) || self.active_count == 0 {
+                self.min_expires_at = None;
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -345,14 +400,10 @@ pub(super) fn expire_diagnostic_transports<I, N, C>(
     now: Instant,
 ) -> usize {
     const STACK_CAP: usize = 64;
-    let retained = &server.admission_policy().retained;
-    if !retained
-        .iter()
-        .flatten()
-        .any(|lease| now >= lease.expires_at)
-    {
+    if !server.admission_policy_mut().has_any_expired(now) {
         return 0;
     }
+    let retained = &server.admission_policy().retained;
     if retained.len() <= STACK_CAP {
         let mut due_buf: [Option<SessionId>; STACK_CAP] = [None; STACK_CAP];
         let mut due_count = 0usize;
@@ -429,7 +480,7 @@ impl DiagnosticServices {
     }
 
     fn prepare_output(&mut self, payload: &[u8]) -> Option<()> {
-        self.packet.reset();
+        self.packet.reset_header();
         self.packet.set_outbound_payload(payload).ok()?;
         self.packet.apply_outbound_flags(u16::MAX, 0x4801);
         // The attached fallback channel starts at acknowledgment 1 with
