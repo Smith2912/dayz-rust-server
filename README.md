@@ -196,7 +196,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ✅ **TESTED** — The Linux workspace suite passed locally. [CI](.github/workflows/ci.yml) targets Windows and Linux and runs four synthetic missions on Linux.
 - ✅ **IMPLEMENTED** — Livonia/Enoch, Sakhal/Sakhalin and Workshop map selection, with independent X and Z bounds from WRP data or configured dimensions.
 - ✅ **IMPLEMENTED** — Linux x86_64 UDP, OpenSSL transport, native library loading and graceful SIGINT/SIGTERM shutdown. Live Steam authentication and licensed adapter integration on Linux remain unverified.
-- **SIMULATED QA** — [Results and commands](docs/LINUX_AND_SOAK.md#recorded-simulated-results). The 12-player soak and eight-hour economy test passed. At 120 players the simulation missed 56 of 216,000 tick deadlines without concurrent builds.
+- **SIMULATED QA** — [Results and commands](docs/LINUX_AND_SOAK.md#recorded-simulated-results) · [Performance agent handoff](docs/PERFORMANCE_HANDOFF.md). The 12-player soak and eight-hour economy test passed. At 120 players the simulation missed 56 of 216,000 tick deadlines without concurrent builds.
 - ✅ **DONE** — Windows x86_64 drop-in release packaging & GitHub Release workflow (`scripts/package-windows-dropin.ps1`, `.github/workflows/release.yml`)
 
 ---
