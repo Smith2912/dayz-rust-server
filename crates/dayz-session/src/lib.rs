@@ -362,3 +362,6 @@ mod tests {
         assert_eq!(registry.get(ipv6_id), Some(&3));
     }
 }
+
+#[cfg(target_os = "linux")]
+mod linux_library;

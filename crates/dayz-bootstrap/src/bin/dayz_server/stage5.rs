@@ -297,22 +297,25 @@ pub(super) fn build_server_time_msg(elapsed_ms: u64, initial: bool) -> ServerTim
 pub(super) const MAX_LIVE_MAPGROUP_LOOT: usize = 25_000;
 
 #[inline]
-pub(super) fn is_valid_world_pos(pos: [f32; 3], world_size_m: f32) -> bool {
-    let max_m = world_size_m.max(64.0);
+pub(super) fn is_valid_world_pos(pos: [f32; 3], bounds: WorldBounds) -> bool {
     pos.iter().all(|c| c.is_finite())
-        && (0.0..=max_m).contains(&pos[0])
+        && bounds.contains(pos[0], pos[2])
         && (-50.0..=1_200.0).contains(&pos[1])
-        && (0.0..=max_m).contains(&pos[2])
         && !(pos[0].abs() < 1.0 && pos[1].abs() < 1.0 && pos[2].abs() < 1.0)
 }
 
-#[inline]
-#[allow(dead_code)]
-fn is_valid_chernarus_pos(pos: [f32; 3]) -> bool {
-    is_valid_world_pos(pos, 15_360.0)
+#[cfg(test)]
+fn test_bounds() -> WorldBounds {
+    dayz_world::WorldMapSpec::chernarus_plus()
+        .expected_bounds()
+        .unwrap()
 }
 
-fn populate_frame_from_chunk(chunk: &NetworkInputChunk, frame: &mut PlayerInputFrame) {
+fn populate_frame_from_chunk(
+    chunk: &NetworkInputChunk,
+    frame: &mut PlayerInputFrame,
+    bounds: WorldBounds,
+) {
     for samples in [
         &chunk.bit_001,
         &chunk.bit_002,
@@ -419,7 +422,7 @@ fn populate_frame_from_chunk(chunk: &NetworkInputChunk, frame: &mut PlayerInputF
         }
     }
     if let Some(pos) = chunk.bit_400
-        && is_valid_chernarus_pos(pos)
+        && is_valid_world_pos(pos, bounds)
     {
         frame.latest_move_pos = Some(Vec3::new(pos[0], pos[1], pos[2]));
     }
@@ -432,7 +435,7 @@ fn populate_frame_from_chunk(chunk: &NetworkInputChunk, frame: &mut PlayerInputF
 pub(super) fn input_actions_to_frame(msg: &UpdateNetworkInputActionsMsg) -> PlayerInputFrame {
     let mut frame = PlayerInputFrame::idle(msg.input_data.frame_or_timestamp);
     for chunk in &msg.input_data.chunks {
-        populate_frame_from_chunk(chunk, &mut frame);
+        populate_frame_from_chunk(chunk, &mut frame, test_bounds());
     }
     frame
 }
@@ -443,21 +446,22 @@ fn input_actions_to_steps(
     prev_processed_ts: Option<u32>,
 ) -> Vec<(u32, f32, PlayerInputFrame)> {
     let window = super::input_window::InputWindow::new(msg, prev_processed_ts, None);
-    input_window_steps(&window, prev_processed_ts)
+    input_window_steps(&window, prev_processed_ts, test_bounds())
 }
 
 pub(super) fn input_window_steps(
     window: &super::input_window::InputWindow<'_>,
     prev_processed_ts: Option<u32>,
+    bounds: WorldBounds,
 ) -> Vec<(u32, f32, PlayerInputFrame)> {
     let mut prev_ts = prev_processed_ts;
     let mut steps: Vec<(u32, f32, PlayerInputFrame)> = Vec::with_capacity(window.chunks.len());
     for &(chunk_ts, chunk) in &window.chunks {
         let mut frame = PlayerInputFrame::idle(chunk_ts);
-        populate_frame_from_chunk(chunk, &mut frame);
+        populate_frame_from_chunk(chunk, &mut frame, bounds);
         if frame.latest_move_pos.is_none()
             && let Some((pos, _)) = window.pose(chunk_ts)
-            && is_valid_chernarus_pos(pos)
+            && is_valid_world_pos(pos, bounds)
         {
             frame.latest_move_pos = Some(Vec3::new(pos[0], pos[1], pos[2]));
         }
@@ -518,9 +522,9 @@ pub(super) const VANILLA_MAPGROUP_LOOT: [&str; 35] = [
 fn is_valid_persisted_loot_pos(
     pos: [f32; 3],
     terrain: Option<&TerrainHeightfield>,
-    world_size_m: f32,
+    bounds: WorldBounds,
 ) -> bool {
-    if !is_valid_world_pos(pos, world_size_m) || (pos[0].abs() < 1.0 && pos[2].abs() < 1.0) {
+    if !is_valid_world_pos(pos, bounds) || (pos[0].abs() < 1.0 && pos[2].abs() < 1.0) {
         return false;
     }
     if let Some(tf) = terrain {
@@ -675,7 +679,9 @@ pub(super) fn spawn_ce_world_objects(
         live_mode,
         has_static_wrp_doors,
         "ChernarusPlus",
-        15_360.0,
+        terrain
+            .map(TerrainHeightfield::world_bounds)
+            .unwrap_or_else(test_bounds),
         now_ms,
     );
     (res.spawned_count, res.ce_spawner)
@@ -694,7 +700,7 @@ pub(super) fn spawn_ce_world_objects_with_restore(
     live_mode: bool,
     has_static_wrp_doors: bool,
     world_name: &str,
-    world_size_m: f32,
+    bounds: WorldBounds,
     now_ms: u64,
 ) -> WorldRestoreResult {
     let mut count = 0usize;
@@ -711,9 +717,14 @@ pub(super) fn spawn_ce_world_objects_with_restore(
         && !store.is_empty()
     {
         for obj in store.snapshot_sorted() {
+            if obj.kind != WorldObjectKind::DynamicLoot
+                && !bounds.contains(obj.position[0], obj.position[2])
+            {
+                continue;
+            }
             match obj.kind {
                 WorldObjectKind::DynamicLoot => {
-                    if !is_valid_persisted_loot_pos(obj.position, terrain, world_size_m) {
+                    if !is_valid_persisted_loot_pos(obj.position, terrain, bounds) {
                         quarantined_loot_ids.push(obj.object_id);
                         continue;
                     }
@@ -825,7 +836,8 @@ pub(super) fn spawn_ce_world_objects_with_restore(
         )
     {
         let protos = parse_mapgroupproto_xml(&proto_xml);
-        let instances = parse_mapgrouppos_xml(&pos_xml);
+        let mut instances = parse_mapgrouppos_xml(&pos_xml);
+        instances.retain(|inst| bounds.contains(inst.pos[0], inst.pos[2]));
         let missing_quota = MAX_LIVE_MAPGROUP_LOOT.saturating_sub(restored_dynamic_loot_count);
         let mut spawner = CeLootSpawner::build(
             &protos,
@@ -845,15 +857,6 @@ pub(super) fn spawn_ce_world_objects_with_restore(
     }
 
     if ce_spawner.is_none() && restored_dynamic_loot_count == 0 && !specs.is_empty() {
-        let bounds = terrain.map(|t| t.world_bounds()).unwrap_or(WorldBounds {
-            min_x: 0.0,
-            min_z: 0.0,
-            max_x: world_size_m.max(64.0),
-            max_z: world_size_m.max(64.0),
-            cell_size: 2.0,
-            columns: 1,
-            rows: 1,
-        });
         let bubbles = default_loot_bubbles_for_bounds(world_name, bounds);
         let policy = LootSpawnPolicy {
             max_total_items: 256,
@@ -900,6 +903,7 @@ pub(super) fn spawn_ce_world_objects_with_restore(
     {
         let veh_count = spawn_vanilla_vehicles_from_events(
             cfg,
+            bounds,
             terrain,
             world,
             world_store.as_deref_mut(),
@@ -912,7 +916,11 @@ pub(super) fn spawn_ce_world_objects_with_restore(
     }
 
     if let Some(store) = world_store {
-        if !has_door_state && !has_static_wrp_doors && store.is_empty() {
+        if world_name.eq_ignore_ascii_case("ChernarusPlus")
+            && !has_door_state
+            && !has_static_wrp_doors
+            && store.is_empty()
+        {
             const FALLBACK_DOORS: [(&str, [f32; 3]); 4] = [
                 ("Land_House_1W01", [12030.0, 6.0, 3530.0]),
                 ("Land_House_1W02", [6690.0, 6.0, 2600.0]),
@@ -961,6 +969,7 @@ pub(super) fn spawn_ce_world_objects_with_restore(
 
 pub(super) fn spawn_vanilla_vehicles_from_events(
     cfg: &DedicatedServerConfig,
+    bounds: WorldBounds,
     terrain: Option<&TerrainHeightfield>,
     world: &mut WorldReplicationRuntime,
     mut world_store: Option<&mut AsyncWorldObjectStore>,
@@ -976,6 +985,9 @@ pub(super) fn spawn_vanilla_vehicles_from_events(
         };
         let mut taken = 0;
         for site in sites {
+            if !bounds.contains(site.x, site.z) {
+                continue;
+            }
             if taken >= 2 || candidates.len() >= 16 {
                 break;
             }
@@ -1272,6 +1284,7 @@ fn push_sampled_zones(
 
 pub(super) fn build_creature_spawn_zones(
     cfg: &DedicatedServerConfig,
+    bounds: WorldBounds,
     terrain: Option<&TerrainHeightfield>,
     max_creatures: usize,
 ) -> Vec<CreatureSpawnZone> {
@@ -1304,7 +1317,12 @@ pub(super) fn build_creature_spawn_zones(
         budget -= per_species.min(budget) - species_budget;
     }
 
-    if zones.is_empty() && budget > 0 {
+    zones.retain(|zone| bounds.contains(zone.center[0], zone.center[2]));
+    if zones.is_empty()
+        && budget > 0
+        && super::dedicated::world_name_from_mission_template(cfg.mission_template())
+            == "chernarusplus"
+    {
         const FALLBACK_ZONES: [(&str, CreatureKind, [f32; 3], f32, usize); 6] = [
             ("KamyshovoInfected", CreatureKind::Infected, [12030.0, 6.0, 3530.0], 35.0, 8),
             ("ElektroInfected", CreatureKind::Infected, [10450.0, 6.0, 2250.0], 40.0, 8),
@@ -1317,9 +1335,7 @@ pub(super) fn build_creature_spawn_zones(
             if budget == 0 {
                 break;
             }
-            if let Some(tf) = terrain
-                && !tf.contains(center[0], center[2])
-            {
+            if !bounds.contains(center[0], center[2]) {
                 continue;
             }
             let count = desired.min(budget);
@@ -1336,12 +1352,7 @@ pub(super) fn build_creature_spawn_zones(
     }
 
     if zones.is_empty() && budget > 0 {
-        let center = if let Some(tf) = terrain {
-            let b = tf.world_bounds();
-            [(b.min_x + b.max_x) * 0.5, 0.0, (b.min_z + b.max_z) * 0.5]
-        } else {
-            [500.0, 0.0, 500.0]
-        };
+        let center = [bounds.width() * 0.5, 0.0, bounds.depth() * 0.5];
         zones.push(CreatureSpawnZone {
             name: "SyntheticFallbackInfected".to_owned(),
             kind: CreatureKind::Infected,
@@ -1682,6 +1693,7 @@ pub(super) fn equip_vehicle_from_spawnable_types(
 
 pub(super) fn seed_creatures_into_world(
     cfg: &DedicatedServerConfig,
+    bounds: WorldBounds,
     terrain: Option<&TerrainHeightfield>,
     creature_ai: &mut CreatureAiWorld,
     world: &mut WorldReplicationRuntime,
@@ -1690,7 +1702,7 @@ pub(super) fn seed_creatures_into_world(
     max_creatures: usize,
     now_ms: u64,
 ) -> usize {
-    let zones = build_creature_spawn_zones(cfg, terrain, max_creatures);
+    let zones = build_creature_spawn_zones(cfg, bounds, terrain, max_creatures);
     spawn_creature_zones_into_world(
         &zones,
         terrain,
@@ -1705,6 +1717,7 @@ pub(super) fn seed_creatures_into_world(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seed_wildlife_into_world(
     cfg: &DedicatedServerConfig,
+    bounds: WorldBounds,
     terrain: Option<&TerrainHeightfield>,
     creature_ai: &mut CreatureAiWorld,
     world: &mut WorldReplicationRuntime,
@@ -1731,6 +1744,7 @@ pub(super) fn seed_wildlife_into_world(
             budget -= per_species.min(budget) - species_budget;
         }
     }
+    zones.retain(|zone| bounds.contains(zone.center[0], zone.center[2]));
     spawn_creature_zones_into_world(
         &zones,
         terrain,
@@ -2170,6 +2184,43 @@ mod tests {
     use dayz_enforce::survival::{STAT_LEVEL_CRITICAL, STAT_LEVEL_GREAT, STAT_LEVEL_HIGH, STAT_LEVEL_LOW, STAT_LEVEL_MEDIUM};
     use dayz_world::replication_wire::{InputU8Sample, NetworkInputData};
     use dayz_world::wire_codec::{ParamsReader, encode_latest_move_pos};
+
+    #[test]
+    fn network_and_persisted_positions_respect_both_axes_of_selected_map() {
+        let bounds = dayz_world::WorldMapSpec::from_world_name("Island")
+            .with_expected_size_m(24000., 4096.)
+            .expected_bounds()
+            .unwrap();
+        for (pos, accepted) in [
+            ([20000., 10., 4000.], true),
+            ([20000., 10., 4200.], false),
+            ([24001., 10., 4000.], false),
+        ] {
+            assert_eq!(is_valid_persisted_loot_pos(pos, None, bounds), accepted);
+            for inline in [true, false] {
+                let msg = UpdateNetworkInputActionsMsg {
+                    input_data: NetworkInputData {
+                        frame_or_timestamp: 10,
+                        chunks: vec![NetworkInputChunk {
+                            bit_400: inline.then_some(pos),
+                            ..Default::default()
+                        }],
+                    },
+                    latest_move: encode_latest_move_pos((!inline).then_some(pos)),
+                };
+                let window = super::super::input_window::InputWindow::new(&msg, None, None);
+                let steps = input_window_steps(&window, None, bounds);
+                assert_eq!(steps[0].2.latest_move_pos.is_some(), accepted);
+                if !inline && accepted {
+                    assert!(
+                        dayz_world::wire_codec::decode_latest_move_pos(&msg.latest_move)
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn input_actions_to_steps_orders_chronologically_and_uses_latest_move_fallback() {

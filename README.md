@@ -7,7 +7,7 @@
 Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_x64.exe` / `DayZLauncher.exe`).
 
 - **Codebase:** 11 workspace crates · 251 `.rs` files · ~206,182 LOC · Rust `2024` edition
-- **Automated Tests:** `1,053` passed · `0` failed · `74` ignored (`cargo test --workspace --offline --locked`)
+- **Automated tests on Linux:** `1,152` passed · `0` failed · `71` ignored (`cargo test --workspace --offline --locked`)
 - **License:** Dual-licensed under [`MIT OR Apache-2.0`](LICENSE-MIT)
 - **Current Status:** Playable ChernarusPlus LAN / direct-connect server supporting real retail `DayZ_x64.exe` joins, Steam ticket verification, DayZ Launcher `A2S` discovery, player movement, inventory, building doors, Central Economy loot, Recast/Detour `.navmesh` infected AI, melee combat, HUD/survival vitals, BERCon, and binary persistence — actively progressing toward full vanilla production parity.
 
@@ -19,7 +19,7 @@ Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_
 |---|---|
 | `crates/dayz-bootstrap` | Dedicated server binary (`dayz-server`), CLI parsing, stage4/stage5 gameplay runtime, 338-action dispatcher, 1 ms tick loop, and `/metrics` HTTP endpoint |
 | `crates/dayz-world` | `.423` wire codec, replication messages, NetSync encoders, `.agr` animation codecs, WRP32 terrain heightfield, static P3D doors/buildings, demand-paged Recast/Detour `.navmesh` loader & A* pathing, Central Economy (`ce_mapgroups`), spatial bubble, and creature AI |
-| `crates/dayz-session` | Session handshake (`START`/`START2`, `clientState 0..10`), reliable/unreliable channel framing & CRC-32, Steam GameServer auth (`steamclient64.dll`), VoN relay, and BattlEye RCON (`UDP 2306`) |
+| `crates/dayz-session` | Session handshake (`START`/`START2`, `clientState 0..10`), reliable/unreliable channel framing & CRC-32, Steam GameServer auth (`steam_api64.dll` or `libsteam_api.so`), VoN relay, and BattlEye RCON (`UDP 2306`) |
 | `crates/dayz-transport` | Low-level `.423` UDP transport, RSA key exchange, XOR/key-table crypto, ACK/NACK bitmasks, and packet framing/split/reassembly |
 | `crates/dayz-enforce` | Player simulation, survival/metabolism/diseases, combat/ballistics/weapon FSM, crafting/fireplaces/base building, vehicles, anti-cheat validators, sandboxed Enforce script VM (preprocessor/AST/OOP/generics/stdlib) & `@CF`/`@VPPAdminTools` RPC routers, async binary persistence (`players.bin`, `world_objects.bin`), and vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity |
 | `crates/dayz-config` | Parsers for `serverDZ.cfg`, `types.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgplayerspawnpoints.xml`, `cfgeconomycore.xml`, `cfgweather.xml`, `*_territories.xml`, and admin/ban/whitelist files |
@@ -30,6 +30,15 @@ Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_
 | `crates/dayz-transport-probe` | Diagnostic UDP transport probing binary |
 
 ---
+
+## Quick start on Linux
+
+See [Linux operations and simulated QA](docs/LINUX_AND_SOAK.md) for dependencies, mission selection, UDP ports, persistence and test commands.
+
+```sh
+cargo build --release --locked -p dayz-bootstrap --bin dayz-server
+python3 scripts/linux-smoke.py target/release/dayz-server
+```
 
 ## Quick Start (Windows LAN / Direct Connect)
 
@@ -83,7 +92,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Server rules and partial retail coverage | Installed recipe lookup, material costs, fire and plot persistence. [Verification checklist](docs/CRAFTING_PLAYTEST.md) |
 | 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | ⏳ State Machines Only | `CreateCar`/`UpdateCar`/`CreateBoat` & cargo structs exist; real drivable vehicle physics & live playtest open |
 | 11 | Persistence, Modding & Enforce Scripting | ✅ Done (Automated E2E) | Full sandboxed Enforce VM (preprocessor/OOP/generics/`init.c`), PBO script loader, `@CF`/`@VPPAdminTools` RPCs & `sigVer=2` E2E, plus vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity + `import-vanilla`/`export-vanilla` CLI; optional live retail `DayZ_x64.exe` loopback smoke-test runs on Windows via `scripts/run-stage12-modded-loopback.ps1` |
-| 12 | Ops, Multi-Map, Linux Port & QA / Soak | ✅ Windows Chernarus Ready | Vanilla CLI, admin lists, `/metrics`, CI, and `1,053` tests ready; multi-map, Linux port & multi-hour soak open |
+| 12 | Ops, Multi-Map, Linux Port & QA / Soak | Linux and Windows · simulated QA | [Map setup, metrics and soak testing](docs/LINUX_AND_SOAK.md) |
 
 ---
 
@@ -181,11 +190,10 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 
 ### 12. Operations, Multi-Map, Linux Port & QA / Soak Testing
 - ✅ **DONE** — Vanilla-compatible CLI flags (`-config`, `-port`, `-profiles`, `-mod`, `-dologs`, `-adminlog`, `-netlog`), ban/whitelist enforcement, timed shutdown scheduler, and Prometheus `/metrics`
-- ✅ **DONE** — `1,053` passing automated Rust unit & integration tests (`cargo test --workspace --offline --locked`)
-- ✅ **DONE** — GitHub Actions CI workflow (`.github/workflows/ci.yml`)
-- ⏳ **TODO** — Multi-map support (Livonia / Enoch, Sakhalin, and custom Workshop terrains — removing remaining Chernarus `15360x15360` world-bounds assumptions)
-- ⏳ **TODO** — Linux dedicated server port (replacing Windows-only socket, `steam_api64.dll`, and console APIs)
-- 🟡 **PARTIAL / PLAYTEST** — Real multi-player (non-synthetic), multi-hour soak testing and performance profiling under load
+- ✅ **TESTED** — The Linux workspace suite passed locally. [CI](.github/workflows/ci.yml) targets Windows and Linux and runs four synthetic missions on Linux.
+- ✅ **IMPLEMENTED** — Livonia/Enoch, Sakhal/Sakhalin and Workshop map selection, with independent X and Z bounds from WRP data or configured dimensions.
+- ✅ **IMPLEMENTED** — Linux x86_64 UDP, OpenSSL transport, native library loading and graceful SIGINT/SIGTERM shutdown. Live Steam authentication and licensed adapter integration on Linux remain unverified.
+- **SIMULATED QA** — [Results and commands](docs/LINUX_AND_SOAK.md#recorded-simulated-results). The 12-player soak and eight-hour economy test passed. At 120 players the simulation missed 56 of 216,000 tick deadlines without concurrent builds.
 - ✅ **DONE** — Windows x86_64 drop-in release packaging & GitHub Release workflow (`scripts/package-windows-dropin.ps1`, `.github/workflows/release.yml`)
 
 ---
@@ -196,7 +204,7 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
 3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, wildlife `.agr` locomotion, and verify loot turnover and dynamic events during an extended retail session.
 4. **Live Modded Client Smoke-Test:** Run optional live retail `DayZ_x64.exe` modded loopback validation on Windows via `scripts/run-stage12-modded-loopback.ps1` (automated matched-PBO `@CF`/`@VPPAdminTools`, Enforce VM, and vanilla storage parity are complete).
-5. **Multi-Map & Linux Support:** Parameterize terrain bounds for Livonia/Sakhalin/custom maps and port platform layers to Linux.
+5. **Retail Linux verification** — Validate authorized Steam joins, DLC assets and Workshop terrain collisions with matching clients.
 
 ---
 

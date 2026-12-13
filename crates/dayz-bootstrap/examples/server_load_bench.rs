@@ -35,9 +35,9 @@ use dayz_enforce::world_storage::{
 };
 use dayz_pbo::catalog::{PboCatalog, PboCatalogEntry, PboScanConfig};
 use dayz_pbo::{Archive, extract_pbo_footer_sha1_from_bytes};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use dayz_session::rcon::{BeRconCommand, verify_rcon_crc32, write_rcon_frame_into};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use dayz_session::von::{
     VonCandidate, VonChannel, VonRelayConfig, VonRelayEngine, VonRouteOutcome, VonVoiceFrame,
 };
@@ -1095,6 +1095,14 @@ fn bench_async_world_object_store() -> AsyncWorldObjectStoreReport {
     }
 }
 
+#[derive(Default, Serialize)]
+struct TickBreakdownUs {
+    environment_and_churn: f64,
+    players_and_survival: f64,
+    ai_and_mission: f64,
+    replication: f64,
+}
+
 #[derive(Serialize)]
 struct SustainedSoakReport {
     players: usize,
@@ -1105,7 +1113,17 @@ struct SustainedSoakReport {
     churn_objects_cycled: usize,
     early_window_ticks: &'static str,
     early_window_stats: LatencyStats,
-    late_window_ticks: &'static str,
+    late_window_ticks: String,
+    simulated_seconds: f64,
+    wall_seconds: f64,
+    deadline_misses: usize,
+    tick_stats: LatencyStats,
+    mean_stage_us: TickBreakdownUs,
+    slowest_tick_index: usize,
+    slowest_tick_stage_us: TickBreakdownUs,
+    rss_kib_start: Option<u64>,
+    rss_kib_end: Option<u64>,
+    peak_rss_kib: Option<u64>,
     late_window_stats: LatencyStats,
     overall_max_tick_us: f64,
     late_to_early_p99_ratio: f64,
@@ -1118,11 +1136,20 @@ struct SustainedSoakReport {
     flatness_passed: bool,
 }
 
-fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
-    let num_players = 120usize;
-    let total_ticks = 1_000usize;
-    let initial_objects = 2_000usize;
-    let ai_agent_count = 500usize;
+fn linux_memory_kib(field: &str) -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix(field))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn bench_sustained_soak(num_players: usize, total_ticks: usize) -> SustainedSoakReport {
+    let initial_objects = 2_000 * num_players / 120;
+    let ai_agent_count = 500 * num_players / 120;
     let ident_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     let mut cfg = WorldInitConfig::chernarus_plus();
@@ -1240,8 +1267,14 @@ fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
     let mut churn_objects_cycled = 0usize;
     let dt_secs = 1.0f32 / 30.0;
 
+    let mut stage_totals = [Duration::ZERO; 4];
+    let mut slowest_stages = stage_totals;
+    let mut slowest_tick_index = 0;
+    let mut slowest = Duration::ZERO;
+    let rss_kib_start = linux_memory_kib("VmRSS:");
+    let started = Instant::now();
     for tick in 0..total_ticks {
-        let now_ms = ((tick as u64) + 1) * 33;
+        let now_ms = ((tick as u64) + 1) * 1000 / 30;
         let now_secs = (tick as f64) / 30.0;
         let ts = (tick as u32) + 1;
         let t_tick = Instant::now();
@@ -1340,7 +1373,8 @@ fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
             churn_objects_cycled += 1;
         }
 
-        // Step 120 players (input + survival + transform) and collect AI targets
+        // Step players (input + survival + transform) and collect AI targets
+        let players_start = Instant::now();
         ai_targets.clear();
         for (idx, peer) in peers.iter_mut().enumerate() {
             let input = PlayerInputFrame {
@@ -1375,14 +1409,31 @@ fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
             });
         }
 
-        // Step 500 AI agents & mission update + parallel replication
+        let ai_start = Instant::now();
         let ai_out = ai_world.tick_ai_parallel(dt_secs, &ai_targets, None, None);
         black_box(ai_out);
         black_box(mission.on_update(dt_secs).unwrap());
+        let replication_start = Instant::now();
         let batches = world_rt.tick_replication_parallel(now_secs, false).unwrap();
         black_box(batches);
 
-        tick_us.push(t_tick.elapsed().as_secs_f64() * 1_000_000.0);
+        let end = Instant::now();
+        let stages = [
+            players_start - t_tick,
+            ai_start - players_start,
+            replication_start - ai_start,
+            end - replication_start,
+        ];
+        for (sum, elapsed) in stage_totals.iter_mut().zip(stages) {
+            *sum += elapsed;
+        }
+        let elapsed = end - t_tick;
+        if elapsed > slowest {
+            slowest = elapsed;
+            slowest_tick_index = tick;
+            slowest_stages = stages;
+        }
+        tick_us.push(elapsed.as_secs_f64() * 1_000_000.0);
     }
 
     // One post-churn force_refresh tick flushes all pending_purge Deleted objects from bubbles.
@@ -1391,7 +1442,7 @@ fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
         .unwrap();
 
     let early_stats = summarize_us(&tick_us[50..250]);
-    let late_stats = summarize_us(&tick_us[750..1000]);
+    let late_stats = summarize_us(&tick_us[total_ticks - 250..]);
     let overall_max_tick_us = tick_us.iter().copied().fold(0.0f64, f64::max);
     let late_to_early_p99_ratio = late_stats.p99_us / early_stats.p99_us.max(0.001);
 
@@ -1402,7 +1453,18 @@ fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
     let final_pending_purge_count = world_rt.pending_purge_count();
     let final_ai_agents = ai_world.len();
 
+    let breakdown = |times: [Duration; 4], samples: usize| {
+        let us = times.map(|t| t.as_secs_f64() * 1_000_000.0 / samples as f64);
+        TickBreakdownUs {
+            environment_and_churn: us[0],
+            players_and_survival: us[1],
+            ai_and_mission: us[2],
+            replication: us[3],
+        }
+    };
     let flatness_passed = final_client_count == num_players
+        && final_registry_total_count == num_players + initial_objects
+        && final_pending_purge_count == 0
         && final_registry_total_count == final_registry_slot_capacity_len
         && final_spatial_grid_len == final_registry_total_count
         && final_ai_agents == ai_agent_count
@@ -1418,7 +1480,20 @@ fn bench_sustained_soak_120p_1000_ticks() -> SustainedSoakReport {
         churn_objects_cycled,
         early_window_ticks: "50..250",
         early_window_stats: early_stats,
-        late_window_ticks: "750..1000",
+        late_window_ticks: format!("{}..{total_ticks}", total_ticks - 250),
+        simulated_seconds: total_ticks as f64 / 30.0,
+        wall_seconds: started.elapsed().as_secs_f64(),
+        deadline_misses: tick_us
+            .iter()
+            .filter(|&&us| us >= 1_000_000.0 / 30.0)
+            .count(),
+        rss_kib_start,
+        rss_kib_end: linux_memory_kib("VmRSS:"),
+        peak_rss_kib: linux_memory_kib("VmHWM:"),
+        tick_stats: summarize_us(&tick_us),
+        mean_stage_us: breakdown(stage_totals, total_ticks),
+        slowest_tick_index,
+        slowest_tick_stage_us: breakdown(slowest_stages, 1),
         late_window_stats: late_stats,
         overall_max_tick_us,
         late_to_early_p99_ratio,
@@ -1451,7 +1526,7 @@ struct BerconCodecReport {
     command_parse_ops_per_sec: f64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn bench_bercon_case(
     case_name: &'static str,
     packet_type: u8,
@@ -1498,7 +1573,7 @@ fn bench_bercon_case(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn bench_bercon_codec() -> BerconCodecReport {
     let keepalive_body = [0x01u8];
     let cmd_body = b"\x02players";
@@ -1534,7 +1609,7 @@ fn bench_bercon_codec() -> BerconCodecReport {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn bench_bercon_codec() -> BerconCodecReport {
     BerconCodecReport {
         cases: Vec::new(),
@@ -1671,7 +1746,7 @@ struct VonRelayBenchReport {
     sender_excluded: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn bench_von_proximity_relay_240p() -> VonRelayBenchReport {
     let num_peers = 240usize;
     let mut cfg = VonRelayConfig::default();
@@ -1763,7 +1838,7 @@ fn bench_von_proximity_relay_240p() -> VonRelayBenchReport {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn bench_von_proximity_relay_240p() -> VonRelayBenchReport {
     VonRelayBenchReport {
         peers: 0,
@@ -2778,6 +2853,27 @@ struct ServerLoadBenchReport {
 }
 
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let usage = "usage: server_load_bench --simulate <players:2..120> <ticks:1000..2592000>";
+        let [mode, players, ticks] = args.as_slice() else {
+            panic!("{usage}")
+        };
+        let players = players.parse::<usize>().expect(usage);
+        let ticks = ticks.parse::<usize>().expect(usage);
+        assert!(
+            mode == "--simulate"
+                && (2..=120).contains(&players)
+                && (1000..=2_592_000).contains(&ticks),
+            "{usage}"
+        );
+        let report = bench_sustained_soak(players, ticks);
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        if !report.flatness_passed {
+            std::process::exit(1);
+        }
+        return;
+    }
     let enforce = bench_enforce_120_players();
     let sync_mean_us = enforce.full_tick_with_db_batch_stats.mean_us;
     let report = ServerLoadBenchReport {
@@ -2787,7 +2883,7 @@ fn main() {
         async_db_mode: bench_async_db_mode(sync_mean_us),
         survival_and_combat: bench_survival_and_combat(),
         async_world_object_store: bench_async_world_object_store(),
-        sustained_soak_120p_1000_ticks: bench_sustained_soak_120p_1000_ticks(),
+        sustained_soak_120p_1000_ticks: bench_sustained_soak(120, 1000),
         bercon_codec: bench_bercon_codec(),
         movement_anticheat: bench_movement_anticheat(),
         von_proximity_relay_240p: bench_von_proximity_relay_240p(),

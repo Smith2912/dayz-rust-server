@@ -4,9 +4,9 @@
 use crate::{SessionId, handshake::admission_gate::PendingAuthRequest};
 use std::{collections::HashMap, io, net::SocketAddrV4};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod windows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use windows::Adapter;
 
 const TIMEOUT_MS: u64 = 30_000;

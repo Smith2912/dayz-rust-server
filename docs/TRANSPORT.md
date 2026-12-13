@@ -2,7 +2,7 @@
 
 ## Address selection
 
-The Windows dedicated server binds the game and A2S query sockets to the address supplied with `--bind-ip`. The default remains `127.0.0.1`. Use `--bind-ip=::1` for IPv6 loopback, or a local IPv6 interface address for a LAN test. Use brackets when combining an IPv6 address with a port, as in `dayz-query-probe.exe [::1]:27016`. Run separate tests for each family. A wildcard IPv6 bind does not guarantee simultaneous IPv4 service.
+On Windows and Linux the dedicated server binds the game and A2S query sockets to the address supplied with `--bind-ip`. The default remains `127.0.0.1`. Use `--bind-ip=::1` for IPv6 loopback, or a local IPv6 interface address for a LAN test. Use brackets when combining an IPv6 address with a port, as in `dayz-query-probe.exe [::1]:27016`. Run separate tests for each family. A wildcard IPv6 bind does not guarantee simultaneous IPv4 service.
 
 Session and service lookups use the full IPv6 endpoint including the scope ID. The eight-byte IPv4 metadata field is zero for IPv6. It never supplies the IPv6 route. The login queue, packet history, key ownership and pending authentication requests belong to a specific session generation.
 
@@ -20,7 +20,7 @@ The payload starts at frame byte 24. The four little-endian words are the magic,
 
 ## Automated checks
 
-Run on Windows with the locked dependencies available.
+Run on Windows or [Linux](LINUX_AND_SOAK.md) with the locked dependencies available.
 
 ```powershell
 cargo test --offline --locked -p dayz-transport -p dayz-session

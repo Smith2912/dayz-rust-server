@@ -1166,17 +1166,10 @@ impl PartialOrd for HeapEntry {
 }
 
 fn find_navmesh_pbo(server_root: &Path, world_name: &str) -> Option<PathBuf> {
-    let base_world = world_name
-        .trim()
-        .strip_suffix(".wrp")
-        .unwrap_or(world_name.trim())
+    let name = crate::WorldMapSpec::from_world_name(world_name)
+        .world_name
         .to_ascii_lowercase();
-    let base_world = if base_world.is_empty() || base_world == "chernarus" {
-        "chernarusplus"
-    } else {
-        base_world.as_str()
-    };
-    let pbo_name = format!("worlds_{base_world}_nav.pbo");
+    let pbo_names = [format!("worlds_{name}_nav.pbo"), format!("{name}_nav.pbo")];
 
     let mut search_roots = vec![server_root.to_path_buf()];
     if server_root.join("addons").is_dir() {
@@ -1191,14 +1184,29 @@ fn find_navmesh_pbo(server_root: &Path, world_name: &str) -> Option<PathBuf> {
     }
 
     for root in search_roots {
-        for sub in ["addons", "bliss\\addons", "sakhal\\addons", ""] {
-            let cand = if sub.is_empty() {
-                root.join(&pbo_name)
-            } else {
-                root.join(sub).join(&pbo_name)
-            };
-            if cand.is_file() {
-                return Some(cand);
+        for dir in crate::wrp_loader::addon_dirs(&root).chain(std::iter::once(root.clone())) {
+            for name in &pbo_names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut matches: Vec<_> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name().is_some_and(|n| {
+                            pbo_names
+                                .iter()
+                                .any(|name| n.eq_ignore_ascii_case(name.as_str()))
+                        }) && p.is_file()
+                    })
+                    .collect();
+                matches.sort();
+                if let Some(path) = matches.into_iter().next() {
+                    return Some(path);
+                }
             }
         }
     }

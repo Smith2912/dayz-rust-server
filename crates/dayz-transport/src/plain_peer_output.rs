@@ -57,7 +57,7 @@ impl PlainPeerDatagram {
     /// destination. This does not select a peer or implement its active gate,
     /// socket lifetime, retries or rebinds. Positive byte counts and WouldBlock
     /// remain distinct local outcomes; neither proves delivery or admission.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn submit_once(
         &self,
         socket: &std::net::UdpSocket,

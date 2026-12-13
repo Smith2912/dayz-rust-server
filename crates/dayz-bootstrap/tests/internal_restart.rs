@@ -1,6 +1,6 @@
 //! Offline restart fixture with a private, timestamp-free JSON record.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use dayz_bootstrap::read_bounded;
 use dayz_session::{SessionId, SessionRegistry};

@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 dayz-transport = { path = "../dayz-transport" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

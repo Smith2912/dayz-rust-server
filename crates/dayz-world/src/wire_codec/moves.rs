@@ -47,9 +47,12 @@ fn finite(pos: [f32; 3]) -> Result<[f32; 3], WireError> {
 }
 
 pub(super) fn valid_position([x, y, z]: [f32; 3]) -> bool {
-    (0.0..=15_360.0).contains(&x)
+    // Map extents belong to the active server, not the wire format.
+    x.is_finite()
+        && x >= 0.0
         && (-50.0..=1_200.0).contains(&y)
-        && (0.0..=15_360.0).contains(&z)
+        && z.is_finite()
+        && z >= 0.0
         && (x.abs() >= 1e-3 || y.abs() >= 1e-3 || z.abs() >= 1e-3)
 }
 

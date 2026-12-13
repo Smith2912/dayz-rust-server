@@ -6,7 +6,7 @@ use dayz_config::{
     types_xml::{ItemTypeEntry, TypesDatabase},
 };
 use dayz_world::{
-    CeLootSpawner, EntityKind, NetId, NetworkObjectSpec, TerrainHeightfield,
+    CeLootSpawner, EntityKind, NetId, NetworkObjectSpec, TerrainHeightfield, WorldBounds,
     WorldReplicationRuntime,
 };
 use std::collections::HashMap;
@@ -272,6 +272,29 @@ impl EventScheduler {
         players: &[[f32; 3]],
         now: u64,
     ) -> EventChanges {
+        let bounds = terrain
+            .map(TerrainHeightfield::world_bounds)
+            .unwrap_or(WorldBounds {
+                min_x: 0.,
+                min_z: 0.,
+                max_x: world_size,
+                max_z: world_size,
+                cell_size: 0.,
+                columns: 0,
+                rows: 0,
+            });
+        self.tick_in_bounds(mission, world, terrain, bounds, players, now)
+    }
+
+    pub fn tick_in_bounds(
+        &mut self,
+        mission: &MissionEconomy,
+        world: &mut WorldReplicationRuntime,
+        terrain: Option<&TerrainHeightfield>,
+        bounds: WorldBounds,
+        players: &[[f32; 3]],
+        now: u64,
+    ) -> EventChanges {
         let mut changes = EventChanges::default();
         self.seed_areas(mission, world, terrain, now, &mut changes);
         self.advance(world, players, now, &mut changes);
@@ -324,7 +347,7 @@ impl EventScheduler {
                     &self.active,
                     players,
                     terrain,
-                    world_size,
+                    bounds,
                     sequence,
                 ) else {
                     break;
@@ -519,14 +542,13 @@ fn choose_site(
     active: &[DynamicWorldEvent],
     players: &[[f32; 3]],
     terrain: Option<&TerrainHeightfield>,
-    world_size: f32,
+    bounds: WorldBounds,
     sequence: u64,
 ) -> Option<(EventSite, [f32; 3])> {
     let configured = mission.sites.get(&ev.name);
     if configured.is_none() && !mission.sites.is_empty() && ev.position == "fixed" {
         return None;
     }
-    let span = world_size.max(128.);
     for i in 0..configured.map_or(16, Vec::len) {
         let site = if let Some(sites) = configured {
             sites[(sequence as usize + i) % sites.len()].clone()
@@ -534,11 +556,14 @@ fn choose_site(
             let n = (sequence + 1 + i as u64) as f64
                 + f64::from(ev.name.bytes().map(u32::from).sum::<u32>());
             EventSite {
-                x: span * (0.1 + 0.8 * (n * 0.618034).fract() as f32),
-                z: span * (0.1 + 0.8 * (n * 0.414214).fract() as f32),
+                x: bounds.min_x + bounds.width() * (0.1 + 0.8 * (n * 0.618034).fract() as f32),
+                z: bounds.min_z + bounds.depth() * (0.1 + 0.8 * (n * 0.414214).fract() as f32),
                 ..Default::default()
             }
         };
+        if !bounds.contains(site.x, site.z) {
+            continue;
+        }
         if let Some(name) = &site.group
             && mission.groups.get(name).is_none_or(Vec::is_empty)
         {

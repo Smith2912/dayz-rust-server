@@ -1,4 +1,4 @@
-//! One Windows raw receive attempt, with no packet allocation or retention.
+//! One raw receive attempt, with no packet allocation or retention.
 //!
 //! N5 Evidence ev_dfd77c327dae06257e4d0a235f4cdd58d69a7dc9ed5c84d81715542b3c774974
 //! records flags-0 recvfrom and local count/source behavior. The callback in
@@ -11,10 +11,15 @@
 use std::{
     error::Error,
     fmt, io,
+    net::{SocketAddr, UdpSocket},
+};
+#[cfg(windows)]
+use std::{
     mem::size_of,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV6, UdpSocket},
+    net::{Ipv4Addr, SocketAddrV6},
     os::windows::io::AsRawSocket,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, SOCKET_ERROR,
     WSAEWOULDBLOCK, WSAGetLastError, recvfrom,
@@ -126,6 +131,35 @@ impl WindowsReceiver {
         &mut self,
         buffer: &'b mut [u8],
     ) -> Result<ReceiveOutcome<'b>, ReceiveError> {
+        #[cfg(target_os = "linux")]
+        {
+            if buffer.len() < OBSERVED_RECEIVE_CAPACITY {
+                return Err(ReceiveError::BufferTooSmall {
+                    provided: buffer.len(),
+                    required: OBSERVED_RECEIVE_CAPACITY,
+                });
+            }
+            // recv_from silently truncates on Linux. A spare byte distinguishes
+            // oversized datagrams without exposing a truncated packet to the parser.
+            let mut packet = [0; OBSERVED_RECEIVE_CAPACITY + 1];
+            match self.socket.recv_from(&mut packet) {
+                Ok((0, _)) => Ok(ReceiveOutcome::ZeroLengthDatagram),
+                Ok((n, _)) if n > OBSERVED_RECEIVE_CAPACITY => Err(ReceiveError::InvalidCount {
+                    count: n as i32,
+                    capacity: OBSERVED_RECEIVE_CAPACITY,
+                }),
+                Ok((n, source)) => {
+                    buffer[..n].copy_from_slice(&packet[..n]);
+                    Ok(ReceiveOutcome::Received(ReceivedDatagram {
+                        bytes: &buffer[..n],
+                        source,
+                    }))
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(ReceiveOutcome::WouldBlock),
+                Err(e) => Err(ReceiveError::Os(e)),
+            }
+        }
+        #[cfg(windows)]
         receive_with_backend(
             &mut SocketBackend {
                 socket: &self.socket,
@@ -145,6 +179,7 @@ impl WindowsReceiver {
     }
 }
 
+#[cfg(windows)]
 enum BackendResult {
     Count {
         count: i32,
@@ -154,14 +189,17 @@ enum BackendResult {
     OsError(i32),
 }
 
+#[cfg(windows)]
 trait ReceiveBackend {
     fn receive(&mut self, buffer: &mut [u8]) -> BackendResult;
 }
 
+#[cfg(windows)]
 struct SocketBackend<'s> {
     socket: &'s UdpSocket,
 }
 
+#[cfg(windows)]
 impl ReceiveBackend for SocketBackend<'_> {
     fn receive(&mut self, buffer: &mut [u8]) -> BackendResult {
         debug_assert_eq!(buffer.len(), OBSERVED_RECEIVE_CAPACITY);
@@ -198,6 +236,7 @@ impl ReceiveBackend for SocketBackend<'_> {
     }
 }
 
+#[cfg(windows)]
 fn source_address(source: &SOCKADDR_INET, length: i32) -> Result<SocketAddr, ReceiveError> {
     // SAFETY: recvfrom receives zeroed storage large enough for both families.
     // The common family field and exact length select the initialized SDK view.
@@ -224,6 +263,7 @@ fn source_address(source: &SOCKADDR_INET, length: i32) -> Result<SocketAddr, Rec
     }
 }
 
+#[cfg(windows)]
 fn receive_with_backend<'b>(
     backend: &mut impl ReceiveBackend,
     buffer: &'b mut [u8],
@@ -259,5 +299,5 @@ fn receive_with_backend<'b>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;

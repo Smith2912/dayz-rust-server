@@ -1,14 +1,15 @@
-//! One bounded Windows raw send attempt using an already-owned socket.
+//! One bounded raw send attempt using an already-owned socket.
 //!
 //! No socket creation, bind, connect, retry, framing, delivery, or peer
 //! acceptance is implied by this local submission result.
 use std::{
     error::Error,
     fmt,
-    mem::size_of,
     net::{SocketAddr, UdpSocket},
-    os::windows::io::AsRawSocket,
 };
+#[cfg(windows)]
+use std::{mem::size_of, os::windows::io::AsRawSocket};
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, WSAEWOULDBLOCK,
     WSAGetLastError, sendto,
@@ -21,7 +22,7 @@ pub enum RawSendOutcome {
     WouldBlock,
 }
 
-/// Rust backend-count validation or the immediate WinSock error and result.
+/// Rust backend-count validation or the immediate socket error and result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawSendError {
     InvalidCount { count: i32, capacity: usize },
@@ -35,19 +36,21 @@ impl fmt::Display for RawSendError {
                 write!(f, "send count {count} is outside 1..={capacity}")
             }
             Self::Os { result, code } => {
-                write!(f, "send returned {result} with WinSock error {code}")
+                write!(f, "send returned {result} with socket error {code}")
             }
         }
     }
 }
 impl Error for RawSendError {}
 
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 enum BackendResult {
     Count(i32),
     NonPositive { result: i32, code: i32 },
 }
 
+#[cfg(windows)]
 trait SendBackend {
     fn send(
         &mut self,
@@ -58,10 +61,12 @@ trait SendBackend {
     ) -> BackendResult;
 }
 
+#[cfg(windows)]
 struct SocketBackend<'a> {
     socket: &'a UdpSocket,
 }
 
+#[cfg(windows)]
 impl SendBackend for SocketBackend<'_> {
     fn send(
         &mut self,
@@ -86,7 +91,7 @@ impl SendBackend for SocketBackend<'_> {
         if result > 0 {
             BackendResult::Count(result)
         } else {
-            // SAFETY: Query this thread's WinSock error immediately for every
+            // SAFETY: Query this thread's socket error immediately for every
             // nonpositive result, including zero, before any other OS call.
             let code = unsafe { WSAGetLastError() };
             BackendResult::NonPositive { result, code }
@@ -98,6 +103,7 @@ fn clamped_length(length: usize) -> usize {
     length.min(i32::MAX as usize)
 }
 
+#[cfg(windows)]
 fn socket_address(destination: SocketAddr) -> (SOCKADDR_INET, i32) {
     match destination {
         SocketAddr::V4(addr) => {
@@ -126,6 +132,7 @@ fn socket_address(destination: SocketAddr) -> (SOCKADDR_INET, i32) {
     }
 }
 
+#[cfg(windows)]
 fn send_with_backend(
     backend: &mut impl SendBackend,
     destination: SocketAddr,
@@ -170,10 +177,24 @@ pub(crate) fn send_on_socket(
     destination: SocketAddr,
     input: &[u8],
 ) -> Result<RawSendOutcome, RawSendError> {
+    #[cfg(target_os = "linux")]
+    match socket.send_to(&input[..clamped_length(input.len())], destination) {
+        Ok(0) => Err(RawSendError::InvalidCount {
+            count: 0,
+            capacity: input.len(),
+        }),
+        Ok(bytes) => Ok(RawSendOutcome::Positive { bytes }),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(RawSendOutcome::WouldBlock),
+        Err(e) => Err(RawSendError::Os {
+            result: -1,
+            code: e.raw_os_error().unwrap_or(0),
+        }),
+    }
+    #[cfg(windows)]
     send_with_backend(&mut SocketBackend { socket }, destination, input)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;

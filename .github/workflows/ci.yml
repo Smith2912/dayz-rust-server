@@ -11,8 +11,12 @@ env:
 
 jobs:
   build-and-test:
-    name: Build & Test (Windows)
-    runs-on: windows-latest
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,3 +32,17 @@ jobs:
 
       - name: Build release server and query probe
         run: cargo build --release --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
+
+      - name: Exercise Linux UDP, map selection, metrics and shutdown
+        if: runner.os == 'Linux'
+        run: |
+          cargo run --locked -p dayz-transport-probe -- --run-loopback
+          cargo run --locked -p dayz-transport-probe -- --run-loopback-v6
+          python3 scripts/linux-smoke.py target/release/dayz-server
+
+      - name: Check eight simulated economy hours and package Linux tools
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --release --locked -p dayz-bootstrap --test ce_lifecycle eight_hours_at_map_scale -- --ignored
+          cargo build --release --locked -p dayz-bootstrap --example server_load_bench
+          scripts/package-linux.sh

@@ -14,7 +14,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 dayz-session = { path = "../dayz-session" }
 dayz-transport = { path = "../dayz-transport" }
 dayz-query = { path = "../dayz-query" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

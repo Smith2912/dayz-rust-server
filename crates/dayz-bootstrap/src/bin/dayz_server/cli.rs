@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | import-vanilla <vanilla-storage-dir> <rust-storage-dir> | export-vanilla <rust-storage-dir> <vanilla-storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4|ipv6>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--steam-public] [--battleye-adapter=<absolute-dll-path>] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
+pub(super) const USAGE: &str = "usage: dayz-server --help | check <server-root> | observe <server-root> <seconds:1..300> <reviewed-query-info.bin> [new-private-report.jsonl] [--steam-auth] | export-json <storage-dir> <out-json> | import-json <in-json> <storage-dir> | import-vanilla <vanilla-storage-dir> <rust-storage-dir> | export-vanilla <rust-storage-dir> <vanilla-storage-dir> | run -config=<serverDZ.cfg> [-port=<1..65535>] [-profiles=<dir>] [-dologs] [-adminlog] [-netlog] [-freezecheck] [-mod=<a;b>] [-serverMod=<a;b>] [-limitFPS=<1..1000>] [-noFilePatching] [--bind-ip=<ipv4|ipv6>] [--query-port=<1..65535>] [--rcon-port=<1..65535>] [--rcon-password=<pwd>] [--metrics-port=<1..65535>] [--metrics-bind=<ipv4>] [--persistence-backups=<0..32>] [--steam-auth] [--steam-public] [--battleye-adapter=<absolute-library-path>] [--verify-signatures=<0|1|2>] [--max-players=<1..120>] [--synthetic-peers=<0..120>] [--persistence-dir=<dir>] [--world-size=<width>x<depth>] [--duration-seconds=<u64>] [server-root]\nobserve binds loopback UDP 29402/29416; requires a separately authorized runtime scenario and reviewed matching-build query fixture; admission_ready=false";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunCliArgs {
@@ -26,6 +26,7 @@ pub(super) struct RunCliArgs {
     pub persistence_backups: Option<usize>,
     pub metrics_bind: Option<Ipv4Addr>,
     pub metrics_port: Option<u16>,
+    pub world_size: Option<(u32, u32)>,
     pub duration_seconds: Option<u64>,
     pub dologs: bool,
     pub adminlog: bool,
@@ -58,6 +59,7 @@ impl Default for RunCliArgs {
             persistence_backups: None,
             metrics_bind: None,
             metrics_port: None,
+            world_size: None,
             duration_seconds: None,
             dologs: false,
             adminlog: false,
@@ -255,6 +257,17 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
                 return Err("--persistence-dir= must not be empty".to_owned());
             }
             parsed.persistence_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = s.strip_prefix("--world-size=") {
+            let error = "expected one --world-size=<width>x<depth> in positive whole meters";
+            let (w, d) = val.split_once('x').ok_or(error)?;
+            let meters = |s: &str| s.parse::<u32>().ok().filter(|v| *v > 0).ok_or(error);
+            if parsed
+                .world_size
+                .replace((meters(w)?, meters(d)?))
+                .is_some()
+            {
+                return Err(error.into());
+            }
         } else if let Some(val) = s.strip_prefix("--duration-seconds=") {
             let secs = val
                 .parse::<u64>()
@@ -359,6 +372,23 @@ fn parse_run(args: &[OsString]) -> Result<RunCliArgs, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_require_one_positive_width_and_depth() {
+        let parse = |value: &str| parse_run(&[".".into(), format!("--world-size={value}").into()]);
+        assert_eq!(parse("24000x4096").unwrap().world_size, Some((24000, 4096)));
+        for bad in ["0x1", "1x0", "inf", "1xNaN", "-2x3", "1x2x3"] {
+            assert!(parse(bad).is_err());
+        }
+        assert!(
+            parse_run(&[
+                ".".into(),
+                "--world-size=1x2".into(),
+                "--world-size=3x4".into()
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn public_listing_is_explicit_and_requires_authenticated_real_players() {

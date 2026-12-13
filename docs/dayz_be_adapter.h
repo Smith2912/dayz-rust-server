@@ -1,4 +1,4 @@
-/* Project-owned Windows x64 interface for a licensed adapter, not a vendor SDK.
+/* Project-owned x86_64 Windows and Linux interface for a licensed adapter.
  * Export these C names. All calls are synchronous on the game thread.
  * Pointers are borrowed only for the duration of each call. No exceptions
  * may cross the ABI. IPv4, ports and integers use host byte order. */

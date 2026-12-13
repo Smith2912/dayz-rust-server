@@ -1,6 +1,6 @@
 # Server Operational & Verification Scripts
 
-PowerShell scripts for launching, benchmarking, packaging, and running loopback verification suites against `dayz-server.exe`.
+See [Linux operations and simulated QA](../docs/LINUX_AND_SOAK.md) for the native server and the accelerated load benchmark. The PowerShell scripts below target Windows.
 
 ## Quick Start (LAN Playtest)
 
@@ -16,6 +16,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-lan-playtest
 ```
 
 ## Available Scripts
+
+- `package-linux.sh` packages the native release server, query tool, benchmark and smoke test for x86_64 Linux.
+- `linux-smoke.py` starts isolated Linux server processes with temporary missions, synthetic peers and loopback UDP and HTTP checks.
 
 - `start-lan-playtest.ps1` — Launches `dayz-server.exe` configured for local LAN/direct-connect testing.
 - `package-windows-dropin.ps1` — Packages a Windows server binary, scripts, and sample config into an output folder.

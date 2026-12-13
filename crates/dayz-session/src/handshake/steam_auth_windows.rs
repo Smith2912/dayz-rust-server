@@ -8,9 +8,19 @@ use core::ffi::{CStr, c_char, c_void};
 use core::fmt;
 use std::ffi::CString;
 use std::net::SocketAddrV4;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use libc::{dlclose as FreeLibrary, dlsym as GetProcAddress};
+
+#[cfg(target_os = "linux")]
+pub const STEAM_LIBRARY: &str = "libsteam_api.so";
+#[cfg(windows)]
+pub const STEAM_LIBRARY: &str = "steam_api64.dll";
+
+#[cfg(windows)]
 const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 const E_SERVER_MODE_AUTHENTICATION: i32 = 2;
 const QUERY_PORT_SHARED: u16 = 0xFFFF;
@@ -63,7 +73,7 @@ pub enum SteamAuthError {
     InvalidPath,
     InvalidVersionString,
     InvalidListing,
-    LoadLibraryFailed { win32_error: u32 },
+    LoadLibraryFailed { reason: String },
     MissingSymbol(&'static str),
     GameServerInitFailed,
     GameServerInterfaceUnavailable,
@@ -73,16 +83,16 @@ pub enum SteamAuthError {
 impl fmt::Display for SteamAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPath => write!(f, "invalid steam_api64.dll path"),
+            Self::InvalidPath => write!(f, "invalid Steam library path"),
             Self::InvalidListing => write!(
                 f,
                 "invalid Steam listing metadata or shared query configuration"
             ),
             Self::InvalidVersionString => write!(f, "invalid Steam GameServer version string"),
-            Self::LoadLibraryFailed { win32_error } => {
-                write!(f, "LoadLibraryExW failed with win32 error {win32_error}")
+            Self::LoadLibraryFailed { reason } => {
+                write!(f, "failed to load Steam library: {reason}")
             }
-            Self::MissingSymbol(sym) => write!(f, "missing steam_api64 export: {sym}"),
+            Self::MissingSymbol(sym) => write!(f, "missing Steam API export: {sym}"),
             Self::GameServerInitFailed => write!(f, "SteamInternal_GameServer_Init returned false"),
             Self::GameServerInterfaceUnavailable => {
                 write!(f, "SteamAPI_SteamGameServer_v015 returned null")
@@ -94,6 +104,7 @@ impl fmt::Display for SteamAuthError {
 
 impl std::error::Error for SteamAuthError {}
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryExW(
@@ -414,32 +425,38 @@ impl SteamGameServerAuth {
                 .map_err(|_| SteamAuthError::InvalidPath)?
                 .join(dll_path)
         };
-        let wide: Vec<u16> = abs_path
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        if wide.len() <= 1 || wide[..wide.len() - 1].contains(&0) {
-            return Err(SteamAuthError::InvalidPath);
-        }
         let version_c =
             CString::new(opts.version).map_err(|_| SteamAuthError::InvalidVersionString)?;
         let map_c = CString::new(opts.map_name).map_err(|_| SteamAuthError::InvalidListing)?;
         let name_c = CString::new(opts.server_name).map_err(|_| SteamAuthError::InvalidListing)?;
         let tags = listing_tags(opts.tags)?;
 
-        let handle = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                core::ptr::null_mut(),
-                LOAD_WITH_ALTERED_SEARCH_PATH,
-            )
+        #[cfg(target_os = "linux")]
+        let handle = unsafe { crate::linux_library::open(&abs_path) }.map_err(|e| {
+            SteamAuthError::LoadLibraryFailed {
+                reason: e.to_string(),
+            }
+        })?;
+        #[cfg(windows)]
+        let handle = {
+            let wide: Vec<u16> = abs_path.as_os_str().encode_wide().chain(Some(0)).collect();
+            if wide.len() <= 1 || wide[..wide.len() - 1].contains(&0) {
+                return Err(SteamAuthError::InvalidPath);
+            }
+            let handle = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    core::ptr::null_mut(),
+                    LOAD_WITH_ALTERED_SEARCH_PATH,
+                )
+            };
+            if handle.is_null() {
+                return Err(SteamAuthError::LoadLibraryFailed {
+                    reason: format!("Win32 error {}", unsafe { GetLastError() }),
+                });
+            }
+            handle
         };
-        if handle.is_null() {
-            return Err(SteamAuthError::LoadLibraryFailed {
-                win32_error: unsafe { GetLastError() },
-            });
-        }
         let module = LoadedModule(handle);
         let fns = unsafe { SteamApiFns::load(module.0)? };
         let eff_query_port = if opts.query_port != 0 {

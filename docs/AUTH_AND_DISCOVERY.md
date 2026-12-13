@@ -1,6 +1,8 @@
 # Authentication and Community discovery
 
-The Windows server uses Steam GameServer for ticket validation and optional public listing. It answers DayZ launcher queries on its own UDP socket. BattlEye RCON (BERCon), Steam secure status, built-in gameplay checks and the optional BattlEye server adapter have independent roles.
+The server on Windows and Linux uses Steam GameServer for ticket validation and optional public listing. It answers DayZ launcher queries on its own UDP socket. BattlEye RCON (BERCon), Steam secure status, built-in gameplay checks and the optional BattlEye server adapter have independent roles.
+
+The commands below use Windows PowerShell. For Linux, see [build and startup instructions](LINUX_AND_SOAK.md). Use the Linux executable names without the `.exe` suffix and absolute paths to the Linux libraries. Live Linux vendor integration still needs verification.
 
 ## Run a public server
 
@@ -21,7 +23,7 @@ IPv6 remains available for LAN and direct connections. Steam shared-port listing
 
 For the packaged watchdog, add `-SteamPublic` to its launch command. Keep the LAN playtest script private. Allow the configured game and query UDP ports through the host firewall and NAT with matching external ports. Allow Steamworks outbound connectivity. Keep administration and metrics endpoints on a trusted network.
 
-- The server loads `steam_api64.dll` from the selected server root. A required PBO/mod scan failure, empty catalog or missing trusted keys stops startup with signature verification enabled. Check the base and configured mod directories and their `keys` directories. A rejected PBO verdict prevents world entry.
+- The server loads `steam_api64.dll` on Windows or `libsteam_api.so` on Linux from the selected server root. A required PBO/mod scan failure, empty catalog or missing trusted keys stops startup with signature verification enabled. Check the base and configured mod directories and their `keys` directories. A rejected PBO verdict prevents world entry.
 - Steam verifies the ticket and the server checks access lists, including a banned Family Sharing owner. A later correlated rejection revokes the current session. Player spawn waits for PBO approval and any required provider approval.
 - Steamworks uses anonymous logon for app 221100. The server requests advertising only after Steam reports logon with a nonzero server ID. It disables advertising on loss of identity, reactivates it on recovery, and withdraws before shutdown. The SDK schedules heartbeats via `SetAdvertiseServerActive` or the older `EnableHeartbeats` export.
 - Rust owns UDP 27016 by default. Shared-port mode (`0xffff`) passes other traffic to Steamworks and drains its outgoing datagrams on the same socket. The server challenges public INFO and all RULES and PLAYER requests. Retries from the same IP can change port. Cookies expire after the current and following 30-second windows.
@@ -29,15 +31,15 @@ For the packaged watchdog, add `-SteamPublic` to its launch command. Keep the LA
 
 ## Licensed BattlEye integration
 
-The project supplies the **host interface** in [dayz_be_adapter.h](dayz_be_adapter.h). The DLL that implements it requires a licensed integration. The project does not distribute a vendor SDK, client driver or working vendor adapter. Do not point this option at a retail DLL. The specified code runs with the server process's privileges. Use a trusted, access-controlled installation directory.
+The project supplies the **host interface** in [dayz_be_adapter.h](dayz_be_adapter.h). The shared library that implements it requires a licensed integration. The project does not distribute a vendor SDK, client driver or working vendor adapter. Do not point this option at a retail library. The specified code runs with the server process's privileges. Use a trusted, access-controlled installation directory.
 
-1. Obtain the approved server SDK, permission to integrate it, the supported client build and the DayZ message framing contract from the vendor. Build a 64-bit Windows adapter that exports all seven C functions in the header. The adapter must initialize its vendor service and confirm operational health before returning success. On failure it must release partial state.
+1. Obtain the approved server SDK, permission to integrate it, the supported client build and the DayZ message framing contract from the vendor. Build an x86_64 adapter for the target platform that exports all seven C functions in the header. The adapter must initialize its vendor service and confirm operational health before returning success. On failure it must release partial state.
 2. Return the client message ID from `open`. The host passes one raw DayZ game message including the encoded ID to `receive`. The adapter must validate the vendor payload and supply complete outbound game messages for the reliable channel. The frame limit is 4,096 bytes. Confirm whether retail requires additional channels or batch framing before rollout. The host has no vendor-specific decoder.
 3. Register the authenticated Steam identity, address and length-delimited UTF-8 name on `add`. Correlate all events by the supplied opaque request ID. Purge pending work on `remove`. The ID is scoped to one process and login generation. Never correlate a delayed event by IP or player name.
 4. Pump the licensed service from `tick`. Return failure on service loss. Keep calls nonblocking and queue asynchronous callbacks inside the adapter. The host polls up to 256 events per game tick. Return a verified event only for a current positive vendor decision. Supply fresh proof within 30 seconds of registration and before each 30-second lease expires. These are host deadlines. Confirm compatibility with the licensed heartbeat cadence. A received client message alone never renews a lease.
 5. Return kicks promptly. A kick or expired lease removes the player. Initialization failure, a failed service tick or an invalid poll result stops the server. Unregister clients and release vendor resources before returning from `close`. Coordinate RCON ownership so a second service does not bind the same port.
 
-For private validation, set `DAYZ_BE_ADAPTER` to the trusted adapter's absolute DLL path. Use the arguments above without the public flag. The packaged watchdog accepts `-BattlEyeAdapter`.
+For private validation, set `DAYZ_BE_ADAPTER` to the trusted adapter's absolute library path. Use the arguments above without the public flag. The packaged watchdog accepts `-BattlEyeAdapter`.
 
 ```powershell
 & .\dayz-server.exe @serverArgs "--battleye-adapter=$env:DAYZ_BE_ADAPTER"
@@ -45,7 +47,7 @@ For private validation, set `DAYZ_BE_ADAPTER` to the trusted adapter's absolute 
 
 ## Acceptance checks
 
-Run the Windows tests with `cargo test --workspace --offline --locked`. The synthetic provider exercises approval, expiry, stale events and revocation. Vendor behavior and public discovery still need the following live checks.
+Run the automated tests with `cargo test --workspace --offline --locked`. The synthetic provider exercises approval, expiry, stale events and revocation. Vendor behavior and public discovery still need the following live checks.
 
 | Check | Evidence required |
 | --- | --- |

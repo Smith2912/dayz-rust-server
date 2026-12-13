@@ -38,7 +38,7 @@ use dayz_config::{
     beta_config::DedicatedServerConfig,
     economy_core::CeFileType,
     mission_economy::MissionEconomy,
-    spawn_points::{PlayerSpawnPointsConfig, SpawnSelectOptions, SpawnTerrainProbe},
+    spawn_points::{PlayerSpawnPointsConfig, SpawnBounds, SpawnSelectOptions, SpawnTerrainProbe},
     spawnable_types::SpawnableTypesConfig,
     weather_xml::WeatherConfig,
 };
@@ -150,12 +150,12 @@ use dayz_world::{
     traversal::Toss,
     AiBrainState, AiPlayerTarget, CeLootSpawner, CreatureAiEvent, CreatureAiWorld, CreatureKind,
     DetourNavMesh, MeleeHit, NetId, PlayerSpawnRequest, RayHit, StaticBuildingColliderIndex,
-    StaticBuildingDoorIndex, TerrainHeightfield, WorldReplicationRuntime,
-    resolve_nav_surface_y,
+    StaticBuildingDoorIndex, TerrainHeightfield, WorldBounds, WorldMapSpec,
+    WorldReplicationRuntime,
     bubble::DEFAULT_BUBBLE_RADIUS,
     closest_ray_entity_hit,
     entity::{EntityKind, MIN_SERVER_STATE_FOR_CREATE, NetworkObjectSpec},
-    has_line_of_sight_with_static, load_world_from_roots, query_melee_cone_into, WorldMapSpec,
+    has_line_of_sight_with_static, load_world_from_roots, query_melee_cone_into, resolve_nav_surface_y,
     replication_wire::{
         BacktrackingStateDayZPlayerMsg, BuildingDoorState, FireWeaponMsg, ImpactEffectsMsg,
         InteractBuildingMsg, InventoryCommandMsg, MSG_CREATE_DAYZ_CREATURE, MSG_CREATE_DAYZ_PLAYER,
@@ -546,7 +546,7 @@ pub(super) struct Stage4Coordinator {
     pub server_name: String,
     pub mission_name: String,
     pub world_name: String,
-    pub world_size_m: f32,
+    pub bounds: WorldBounds,
     pub has_disk_init_c: bool,
     pub client_mods: Vec<String>,
     pub server_mods: Vec<String>,
@@ -866,7 +866,10 @@ impl Stage4Coordinator {
             server_name: "DayZ Server".to_owned(),
             mission_name: "dayzOffline.chernarusplus".to_owned(),
             world_name: "ChernarusPlus".to_owned(),
-            world_size_m: 15_360.0,
+            bounds: terrain
+                .as_ref()
+                .map(TerrainHeightfield::world_bounds)
+                .unwrap_or_else(|| WorldMapSpec::chernarus_plus().expected_bounds().unwrap()),
             has_disk_init_c: false,
             client_mods: Vec::new(),
             server_mods: Vec::new(),
@@ -1070,7 +1073,9 @@ impl Stage4Coordinator {
             PlayersDbHandle::Sync(players_db),
             None,
             true,
+            None,
         )
+        .expect("test mission bounds")
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1085,7 +1090,9 @@ impl Stage4Coordinator {
             PlayersDbHandle::Async(players_db),
             None,
             true,
+            None,
         )
+        .expect("test mission bounds")
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1101,9 +1108,12 @@ impl Stage4Coordinator {
             PlayersDbHandle::Async(players_db),
             Some(world_store),
             true,
+            None,
         )
+        .expect("test mission bounds")
     }
 
+    #[cfg(test)]
     pub(super) fn from_dedicated_config_live(
         cfg: &DedicatedServerConfig,
         server_root: Option<&Path>,
@@ -1111,12 +1121,32 @@ impl Stage4Coordinator {
         world_store: AsyncWorldObjectStore,
         synthetic_props_enabled: bool,
     ) -> Self {
+        Self::try_from_dedicated_config(
+            cfg,
+            server_root,
+            players_db,
+            world_store,
+            synthetic_props_enabled,
+            None,
+        )
+        .expect("test mission bounds")
+    }
+
+    pub(super) fn try_from_dedicated_config(
+        cfg: &DedicatedServerConfig,
+        server_root: Option<&Path>,
+        players_db: AsyncFilePlayersDb,
+        world_store: AsyncWorldObjectStore,
+        synthetic_props_enabled: bool,
+        size: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
         Self::from_dedicated_config_with_db(
             cfg,
             server_root,
             PlayersDbHandle::Async(players_db),
             Some(world_store),
             synthetic_props_enabled,
+            size,
         )
     }
 
@@ -1126,7 +1156,8 @@ impl Stage4Coordinator {
         players_db: PlayersDbHandle,
         world_store: Option<AsyncWorldObjectStore>,
         synthetic_props_enabled: bool,
-    ) -> Self {
+        size: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
         let sig_ver = cfg.verify_signatures();
         let scan_res = match server_root {
             Some(root) => {
@@ -1136,12 +1167,42 @@ impl Stage4Coordinator {
         };
         let world_raw = super::dedicated::world_name_from_mission_template(cfg.mission_template());
         let world_spec = WorldMapSpec::from_world_name(&world_raw);
-        let terrain = server_root
-            .and_then(|root| load_world_from_roots(&world_spec.world_name, std::iter::once(root)).ok())
-            .map(|loaded| loaded.heightfield);
-        let (static_building_doors, static_building_colliders) = server_root
-            .and_then(|root| {
-                StaticBuildingDoorIndex::load_for_world_with_colliders(root, &world_spec.world_name)
+        let roots: Vec<&Path> = scan_res
+            .resolved_client_mod_paths
+            .iter()
+            .chain(&scan_res.resolved_server_mod_paths)
+            .map(|path| path.as_path())
+            .chain(server_root)
+            .collect();
+        let loaded = world_spec.load_from_roots(roots.iter().copied());
+        let (terrain, source) = match loaded {
+            Ok((loaded, path)) => (Some(loaded.heightfield), Some(path)),
+            Err(dayz_world::WrpLoadError::WrpMemberNotFound) => (None, None),
+            Err(e) => return Err(format!("loading {}: {e}", world_spec.world_name)),
+        };
+        let bounds = if let Some(tf) = &terrain {
+            let b = tf.world_bounds();
+            if size.is_some_and(|(w, d)| (w as f32, d as f32) != (b.width(), b.depth())) {
+                return Err("--world-size conflicts with loaded terrain".into());
+            }
+            b
+        } else {
+            let mut fallback = world_spec.clone();
+            if let Some((width, depth)) = size {
+                fallback = fallback.with_expected_size_m(width as f32, depth as f32);
+            }
+            fallback.expected_bounds().ok_or_else(|| format!(
+                "no readable {} in server or enabled mod paths, provide --world-size=<width>x<depth> for bounds-only operation",
+                world_spec.wrp_filename))?
+        };
+        let (static_building_doors, static_building_colliders) = source
+            .as_deref()
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
+            })
+            .and_then(|path| {
+                StaticBuildingDoorIndex::load_from_world_pbo(path, &world_spec.wrp_filename, &roots)
                     .ok()
             })
             .unwrap_or_else(|| {
@@ -1150,14 +1211,9 @@ impl Stage4Coordinator {
                     StaticBuildingColliderIndex::empty(),
                 )
             });
-        let world_size_m = terrain
-            .as_ref()
-            .map(|t| t.world_bounds().max_x.max(t.world_bounds().max_z))
-            .or_else(|| world_spec.expected_size_m.map(|(w, h)| w.max(h)))
-            .unwrap_or(15_360.0);
         let mut coord = Self::new(scan_res.engine, cfg.spawn_points().clone(), terrain.clone());
         coord.world_name = world_spec.world_name.clone();
-        coord.world_size_m = world_size_m;
+        coord.bounds = bounds;
         coord.static_building_doors = static_building_doors;
         coord.static_building_colliders = static_building_colliders;
         if !synthetic_props_enabled {
@@ -1208,13 +1264,15 @@ impl Stage4Coordinator {
         coord
             .creature_ai
             .set_static_colliders(coord.static_building_colliders.clone());
-        if let Some(root) = server_root
-            && let Ok(Some(nav)) = DetourNavMesh::open_from_server_root(
+        if let Some(nav) = roots.iter().find_map(|root| {
+            DetourNavMesh::open_from_server_root(
                 root,
                 &world_spec.world_name,
                 Some(cfg.persistence_dir()),
             )
-        {
+            .ok()
+            .flatten()
+        }) {
             coord.navmesh_loaded = true;
             coord.navmesh_tiles = nav.indexed_tile_count();
             coord.creature_ai.set_navmesh(nav);
@@ -1260,8 +1318,8 @@ impl Stage4Coordinator {
             kick_threshold: ac_cfg.kick_threshold,
             ..Default::default()
         };
-        ac_policy.world_bounds.max_x = coord.world_size_m + 250.0;
-        ac_policy.world_bounds.max_z = coord.world_size_m + 250.0;
+        ac_policy.world_bounds.max_x = coord.bounds.max_x + 250.0;
+        ac_policy.world_bounds.max_z = coord.bounds.max_z + 250.0;
         coord.anti_cheat_enabled = ac_cfg.enabled;
         coord.movement_validator = MovementValidator::new(ac_policy);
         coord.combat_validator = CombatValidator::new(CombatValidationPolicy {
@@ -1302,7 +1360,7 @@ impl Stage4Coordinator {
             !synthetic_props_enabled,
             !coord.static_building_doors.is_empty(),
             &coord.world_name,
-            coord.world_size_m,
+            coord.bounds,
             0,
         );
         coord.ce_loot_spawner = restore_res.ce_spawner;
@@ -1394,6 +1452,7 @@ impl Stage4Coordinator {
         let spawned_creatures = if synthetic_props_enabled || coord.zombie_zones.is_empty() {
             seed_creatures_into_world(
                 cfg,
+                coord.bounds,
                 coord.terrain.as_ref(),
                 &mut coord.creature_ai,
                 &mut coord.world_runtime,
@@ -1405,6 +1464,7 @@ impl Stage4Coordinator {
         } else {
             seed_wildlife_into_world(
                 cfg,
+                coord.bounds,
                 coord.terrain.as_ref(),
                 &mut coord.creature_ai,
                 &mut coord.world_runtime,
@@ -1427,7 +1487,7 @@ impl Stage4Coordinator {
             let (default_spawn, _) = coord.select_spawn_coords(1);
             coord.ensure_interactive_props_near(default_spawn);
         }
-        coord
+        Ok(coord)
     }
 
     fn init_modded_enforce_vm(
@@ -2293,7 +2353,15 @@ impl Stage4Coordinator {
     }
 
     fn select_spawn_coords(&self, steam_id: u64) -> ([f32; 3], f32) {
-        let options = SpawnSelectOptions::default();
+        let options = SpawnSelectOptions {
+            bounds: Some(SpawnBounds {
+                min_x: self.bounds.min_x,
+                min_z: self.bounds.min_z,
+                max_x: self.bounds.max_x,
+                max_z: self.bounds.max_z,
+            }),
+            ..Default::default()
+        };
         let selected = if let Some(terrain) = self.terrain.as_ref() {
             self.spawn_points
                 .select_fresh_spawn_with_terrain(steam_id, &options, |x, z| {
@@ -2315,7 +2383,14 @@ impl Stage4Coordinator {
                     .unwrap_or(pos.y);
                 (pos.x, y, pos.z)
             }
-            Err(_) => (13400.0, 6.5, 6200.0),
+            Err(_) => {
+                let [x, y, z] = self.snap_pos_to_terrain(
+                    self.bounds.width() * 0.5,
+                    6.5,
+                    self.bounds.depth() * 0.5,
+                );
+                (x, y, z)
+            }
         };
         let yaw = ((steam_id % 628) as f32 / 100.0) - core::f32::consts::PI;
         ([x, y, z], yaw)
@@ -2379,9 +2454,18 @@ impl Stage4Coordinator {
             (pos, yaw)
         };
 
-        let pos = if let Some(safe) =
-            self.dynamic_events
-                .safe_login(&self.mission_economy, pos, self.terrain.as_ref())
+        let (pos, yaw) =
+            if self.bounds.contains(pos[0], pos[2]) && pos[1].is_finite() && yaw.is_finite() {
+                (pos, yaw)
+            } else {
+                self.sync_mission_player_pose(uid, fallback_spawn.0, Some(fallback_spawn.1));
+                self.db_dirty = true;
+                fallback_spawn
+            };
+        let pos = if let Some(safe) = self
+            .dynamic_events
+            .safe_login(&self.mission_economy, pos, self.terrain.as_ref())
+            .filter(|p| self.bounds.contains(p[0], p[2]))
         {
             self.sync_mission_player_pose(uid, safe, Some(yaw));
             self.db_dirty = true;
@@ -8201,11 +8285,11 @@ impl Stage4Coordinator {
             .filter(|s| s.client_state >= 9)
             .map(|s| s.spawn_pos)
             .collect();
-        let changes = self.dynamic_events.tick(
+        let changes = self.dynamic_events.tick_in_bounds(
             &self.mission_economy,
             &mut self.world_runtime,
             self.terrain.as_ref(),
-            self.world_size_m,
+            self.bounds,
             &players,
             now_ms,
         );
@@ -13406,7 +13490,7 @@ impl Stage4Coordinator {
                     let window = super::input_window::InputWindow::new(
                         &input_msg, prev_input_ts, world_oid,
                     );
-                    let steps = input_window_steps(&window, prev_input_ts);
+                    let steps = input_window_steps(&window, prev_input_ts, self.bounds);
                     let newest_ts = steps.last().map(|(ts, _, _)| *ts);
 
                     if !steps.is_empty() {
@@ -13424,7 +13508,10 @@ impl Stage4Coordinator {
                         }
                         let last_frame = &steps.last().expect("non-empty steps").2;
                         let activity = activity_from_frame(last_frame);
-                        let decoded_latest_pose = newest_ts.and_then(|ts| window.pose(ts));
+                        let decoded_latest_pose =
+                            newest_ts.and_then(|ts| window.pose(ts)).filter(|(pos, _)| {
+                                super::stage5::is_valid_world_pos(*pos, self.bounds)
+                            });
                         let mut latest_move_pos = last_frame.latest_move_pos;
                         if !sess_client_sim_ready
                             && let Some(p) = latest_move_pos

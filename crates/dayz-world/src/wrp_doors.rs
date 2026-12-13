@@ -447,13 +447,7 @@ impl StaticBuildingDoorIndex {
         world_name: &str,
     ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
         let spec = crate::wrp_loader::WorldMapSpec::from_world_name(world_name);
-        let mut addon_dirs = Vec::new();
-        for rel in ["addons", "bliss/addons", "sakhal/addons", "dlc/bliss/addons"] {
-            let p = server_root.join(rel);
-            if p.is_dir() {
-                addon_dirs.push(p);
-            }
-        }
+        let addon_dirs: Vec<_> = crate::wrp_loader::addon_dirs(server_root).collect();
         if addon_dirs.is_empty() {
             return Ok((Self::empty(), StaticBuildingColliderIndex::empty()));
         }
@@ -472,6 +466,18 @@ impl StaticBuildingDoorIndex {
             return Ok((Self::empty(), StaticBuildingColliderIndex::empty()));
         };
 
+        Self::load_from_world_pbo(&wrp_pbo, &spec.wrp_filename, &[server_root])
+    }
+
+    pub fn load_from_world_pbo(
+        wrp_pbo: &Path,
+        wrp_filename: &str,
+        roots: &[&Path],
+    ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
+        let addon_dirs: Vec<_> = roots
+            .iter()
+            .flat_map(|root| crate::wrp_loader::addon_dirs(root))
+            .collect();
         let mut p3d_index: HashMap<String, PboMemberLoc> = HashMap::new();
         let mut cfg_classes: HashMap<String, CfgVehicleDoors> = HashMap::new();
 
@@ -519,7 +525,7 @@ impl StaticBuildingDoorIndex {
             }
         }
 
-        let wrp_entries = load_wrp_classified_buildings(&wrp_pbo)?;
+        let wrp_entries = load_wrp_classified_buildings(wrp_pbo, wrp_filename)?;
         if wrp_entries.is_empty() {
             return Ok((Self::empty(), StaticBuildingColliderIndex::empty()));
         }
@@ -1009,12 +1015,18 @@ fn find_wrp_classified_table_offset(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn load_wrp_classified_buildings(wrp_pbo: &Path) -> io::Result<Vec<WrpClassifiedRecord>> {
+fn load_wrp_classified_buildings(
+    wrp_pbo: &Path,
+    wrp_filename: &str,
+) -> io::Result<Vec<WrpClassifiedRecord>> {
     let members = read_pbo_directory(wrp_pbo)?;
-    let Some(wrp_member) = members
-        .into_iter()
-        .find(|m| m.packing == 0 && m.full_name.ends_with(".wrp"))
-    else {
+    let Some(wrp_member) = members.into_iter().find(|m| {
+        m.packing == 0
+            && m.full_name
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(wrp_filename))
+    }) else {
         return Ok(Vec::new());
     };
     let to_read = (wrp_member.data_size as usize).min(MAX_WRP_SCAN_BYTES);

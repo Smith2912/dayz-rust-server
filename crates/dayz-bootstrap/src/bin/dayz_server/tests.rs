@@ -1185,6 +1185,7 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
             persistence_backups: None,
             metrics_bind: None,
             metrics_port: None,
+            world_size: None,
             duration_seconds: Some(110),
             dologs: true,
             adminlog: true,
@@ -6796,6 +6797,7 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
             p95_tick_us: 420,
             p99_tick_us: 640,
             max_tick_us: 950,
+            synthetic_peers: 7,
             players_online: 2,
             players_spawned: 2,
             remote_players_replicated: 1,
@@ -14597,7 +14599,10 @@ Mission CreateCustomMission(string path) {
         false,
     );
     assert_eq!(coord.world_name, "Enoch");
-    assert!((coord.world_size_m - 12_800.0).abs() < 1.0);
+    assert_eq!(
+        (coord.bounds.width(), coord.bounds.depth()),
+        (12_800.0, 12_800.0)
+    );
 
     let journal = Rc::new(RefCell::new(Vec::new()));
     let (_srv, _input, _sp, _tx, peers) = spawn_paired_multi_peers(1, 38140, &mut coord, &journal);

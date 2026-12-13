@@ -30,38 +30,38 @@ pub mod state_one;
 pub mod state_session;
 pub mod state_two;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod state_one_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod state_two_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod receive_crypto_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod peer_keys_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod rsa_public_windows;
 
 // N10's frozen internal kernel has no supported selector/manager attachment yet.
 #[allow(dead_code)]
 mod key_table;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod receive;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod send;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod control_event_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use send::{RawSendError, RawSendOutcome};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use receive::{
     OBSERVED_RECEIVE_CAPACITY, ReceiveError, ReceiveOutcome, ReceivedDatagram, WindowsReceiver,
 };

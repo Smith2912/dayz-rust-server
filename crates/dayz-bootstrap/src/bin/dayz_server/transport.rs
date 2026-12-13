@@ -168,6 +168,12 @@ impl DatagramIo for Io {
                 Ok(ReceiveOutcome::ZeroLengthDatagram) => {
                     return Ok(DatagramPoll::ZeroLengthDatagram);
                 }
+                // Discard an oversized datagram, never parse a truncated prefix.
+                Err(ReceiveError::InvalidCount { count, capacity }) if count > capacity as i32 => {
+                    continue;
+                }
+                #[cfg(windows)]
+                Err(ReceiveError::Os(error)) if error.raw_os_error() == Some(10040) => continue,
                 Err(ReceiveError::Os(error)) if is_udp_conn_reset(&error) => {
                     return Ok(DatagramPoll::WouldBlock);
                 }
