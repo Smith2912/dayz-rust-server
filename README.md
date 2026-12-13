@@ -4,12 +4,68 @@
 
 # DayZ Rust Dedicated Server (`1.30.164446`)
 
-Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_x64.exe` / `DayZLauncher.exe`).
+Clean-room Rust server for **DayZ 1.30.164446**. The current alpha is for private playtests on Windows and Linux x86_64. It supports ChernarusPlus, Livonia (Enoch), Sakhal and custom Workshop terrains.
 
-- **Codebase:** 11 workspace crates · 251 `.rs` files · ~206,182 LOC · Rust `2024` edition
-- **Automated tests on Linux:** `1,181` passed · `0` failed · `71` ignored (`cargo test --workspace --offline --locked`)
-- **License:** Dual-licensed under [`MIT OR Apache-2.0`](LICENSE-MIT)
-- **Current Status:** Playable ChernarusPlus LAN / direct-connect server supporting real retail `DayZ_x64.exe` joins, Steam ticket verification, DayZ Launcher `A2S` discovery, player movement, inventory, building doors, Central Economy loot, Recast/Detour `.navmesh` infected AI, melee combat, HUD/survival vitals, BERCon, and binary persistence — actively progressing toward full vanilla production parity.
+## Test v0.1.0-alpha.3
+
+[Release notes and downloads](https://github.com/Smith2912/dayz-rust-server/releases/tag/v0.1.0-alpha.3) · [SHA-256 checksums](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.3/SHA256SUMS.txt) · [Report a test result](https://github.com/Smith2912/dayz-rust-server/issues/new)
+
+| Download | Start here |
+|---|---|
+| [Windows x86_64 ZIP](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.3/dayz-rust-server-v0.1.0-alpha.3-windows-x86_64.zip) | [Start a private server](#quick-start-windows-lan--direct-connect) with your matching Steam DayZ Server installation. |
+| [Linux x86_64 tarball](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.3/dayz-rust-server-v0.1.0-alpha.3-linux-x86_64.tar.gz) | [Run four simulated missions](#quick-start-on-linux) with Python 3, then try your own mission files. |
+
+**Protect your saves.** Extract into a new folder, use a fresh test profile and keep a separate persistence directory for each map. Back up existing data before experimenting. Both bundles include the server and a query probe. You supply game assets and any licensed libraries for retail play.
+
+**Known limits.** Linux Steam joins, licensed BattlEye integration and some retail terrain features still need live testing. The 12-player simulated soak and eight-hour economy test passed. A 120-player simulation missed 56 of 216,000 tick deadlines on a shared host. See the [performance report](docs/PERFORMANCE_HANDOFF.md) before sizing a server.
+
+## Quick start on Linux
+
+The archive targets Ubuntu 24.04 x86_64 with glibc and OpenSSL 3. In the download directory, compare the hash with the Linux entry in the release checksums, then run the smoke test.
+
+```sh
+sha256sum dayz-rust-server-v0.1.0-alpha.3-linux-x86_64.tar.gz
+tar -xzf dayz-rust-server-v0.1.0-alpha.3-linux-x86_64.tar.gz
+cd dayz-linux-x86_64
+python3 scripts/linux-smoke.py ./dayz-server
+```
+
+Expect four JSON lines for Enoch, Sakhal, a Workshop fixture and a custom map with explicit bounds. The script creates temporary missions, checks loopback UDP and metrics, and stops each server. It requires no game files. For a real mission, follow [Linux operations and map selection](docs/LINUX_AND_SOAK.md) and use `./dayz-server` in place of `target/release/dayz-server`.
+
+## Quick Start (Windows LAN / Direct Connect)
+
+Install **DayZ Server 1.30.164446** through Steam. In PowerShell, compare the ZIP hash with the Windows entry in the release checksums. Extract the archive and start a local test using the bundled launcher. Adjust `-ServerRoot` if Steam uses a different library.
+
+```powershell
+$zip = '.\dayz-rust-server-v0.1.0-alpha.3-windows-x86_64.zip'
+Get-FileHash $zip -Algorithm SHA256
+Expand-Archive -LiteralPath $zip -DestinationPath .\dayz-alpha3
+Set-Location .\dayz-alpha3
+Copy-Item .\serverDZ.sample.cfg .\serverDZ.cfg
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-rust-dayz-server.ps1 `
+  -ServerRoot "C:\Program Files (x86)\Steam\steamapps\common\DayZServer" `
+  -ConfigPath "$PWD\serverDZ.cfg" -BindIp 127.0.0.1 -MaxRestarts 1
+```
+
+In a second PowerShell window in the extracted folder, run `.\dayz-query-probe.exe 127.0.0.1:27016`. For the default private test, start the matching DayZ Launcher with BattlEye disabled and use **Direct Connect** at `127.0.0.1:2302`. For another machine on a trusted LAN, bind to the host's LAN IPv4 address and connect to that address instead. Allow inbound UDP on game port 2302 and query port 27016 for that LAN. See [authentication and discovery](docs/AUTH_AND_DISCOVERY.md) before enabling a public listing.
+
+## What to test
+
+1. Check map selection and spawn locations. Report missing heights or collision along with the startup fields `world`, `world_size_m` and `terrain_loaded`.
+2. Join with two clients. Compare movement and voice, open a gate, park a vehicle with cargo and reconnect after a restart. See the [world](docs/WORLD_COLLISION.md), [vehicle](docs/VEHICLES.md) and [wildlife](docs/CREATURE_PLAYTEST.md) checklists.
+3. [Open an issue](https://github.com/Smith2912/dayz-rust-server/issues/new) with the tag, OS, map, mods, player count, steps, expected result and observed result. Redact credentials and player identifiers. Report security problems through the [security policy](SECURITY.md).
+
+## Build from source
+
+Use stable Rust with the 2024 edition. Linux build dependencies are listed in the [operations guide](docs/LINUX_AND_SOAK.md#build-and-run). Prebuilt archives work without Rust.
+
+```sh
+cargo fetch --locked
+cargo test --workspace --offline --locked
+cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
+```
+
+The local Linux suite passed 1,181 tests with 71 ignored. [CI](.github/workflows/ci.yml) also checks Windows and the optional native Bullet collision backend. For the Windows source checkout, see [LAN playtest scripts](scripts/README.md).
 
 ---
 
@@ -17,7 +73,7 @@ Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_
 
 | Crate | Purpose |
 |---|---|
-| `crates/dayz-bootstrap` | Dedicated server binary (`dayz-server`), CLI parsing, stage4/stage5 gameplay runtime, 338-action dispatcher, 1 ms tick loop, and `/metrics` HTTP endpoint |
+| `crates/dayz-bootstrap` | Dedicated server binary (`dayz-server`), CLI parsing, stage4/stage5 gameplay runtime, 338-action dispatcher, configurable tick loop, and `/metrics` HTTP endpoint |
 | `crates/dayz-world` | `.423` wire codec, replication messages, NetSync encoders, `.agr` animation codecs, WRP32 terrain heightfield, static P3D doors/buildings, demand-paged Recast/Detour `.navmesh` loader & A* pathing, Central Economy (`ce_mapgroups`), spatial bubble, and creature AI |
 | `crates/dayz-session` | Session handshake (`START`/`START2`, `clientState 0..10`), reliable/unreliable channel framing & CRC-32, Steam GameServer auth (`steam_api64.dll` or `libsteam_api.so`), VoN relay, and BattlEye RCON (`UDP 2306`) |
 | `crates/dayz-transport` | Low-level `.423` UDP transport, RSA key exchange, XOR/key-table crypto, ACK/NACK bitmasks, and packet framing/split/reassembly |
@@ -28,45 +84,6 @@ Clean-room Rust dedicated server targeting retail **DayZ `1.30.164446`** (`DayZ_
 | `crates/dayz-audit` | Archive and content inspection/verification utilities |
 | `crates/dayz-platform` | OS/platform helpers and storage/cache locking primitives |
 | `crates/dayz-transport-probe` | Diagnostic UDP transport probing binary |
-
----
-
-## Quick start on Linux
-
-See [Linux operations and simulated QA](docs/LINUX_AND_SOAK.md) for dependencies, mission selection, UDP ports, persistence and test commands.
-
-```sh
-cargo build --release --locked -p dayz-bootstrap --bin dayz-server
-python3 scripts/linux-smoke.py target/release/dayz-server
-```
-
-## Quick Start (Windows LAN / Direct Connect)
-
-> **Download Prebuilt Binaries:** Early test builds (`dayz-server.exe` + `dayz-query-probe.exe`) are published on the [GitHub Releases](https://github.com/Smith2912/dayz-rust-server/releases) page.
-
-### Prerequisites
-- Rust toolchain supporting Rust `2024` edition
-- A legal local installation of Steam **DayZ Server** (`1.30.164446`, e.g. `C:\Program Files (x86)\Steam\steamapps\common\DayZServer`) for retail map/PBO/XML/navmesh assets and `steam_api64.dll` / `steamclient64.dll`
-
-### Build & Test
-```powershell
-# Build release server and query probe binaries
-cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
-
-# Run the full workspace test suite
-cargo test --workspace --offline --locked -- --quiet
-```
-
-### Launch & Connect on LAN
-```powershell
-# Start the LAN playtest server (creates/uses a local serverDZ.cfg and storage_1 directory)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-lan-playtest.ps1
-
-# Verify A2S_INFO on loopback
-.\target\release\dayz-query-probe.exe 127.0.0.1:27016
-```
-
-Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1:2302`) with BattlEye disabled for this LAN script. For public listing or licensed protection, see [Authentication and Community discovery](docs/AUTH_AND_DISCOVERY.md).
 
 ---
 
@@ -197,17 +214,18 @@ Connect from the **DayZ Launcher** (**LAN** tab or **Direct Connect** `127.0.0.1
 - ✅ **IMPLEMENTED** — Livonia/Enoch, Sakhal/Sakhalin and Workshop map selection, with independent X and Z bounds from WRP data or configured dimensions.
 - ✅ **IMPLEMENTED** — Linux x86_64 UDP, OpenSSL transport, native library loading and graceful SIGINT/SIGTERM shutdown. Live Steam authentication and licensed adapter integration on Linux remain unverified.
 - **SIMULATED QA** — [Results and commands](docs/LINUX_AND_SOAK.md#recorded-simulated-results) · [Performance agent handoff](docs/PERFORMANCE_HANDOFF.md). The 12-player soak and eight-hour economy test passed. At 120 players the simulation missed 56 of 216,000 tick deadlines without concurrent builds.
-- ✅ **DONE** — Windows x86_64 drop-in release packaging & GitHub Release workflow (`scripts/package-windows-dropin.ps1`, `.github/workflows/release.yml`)
+- ✅ **DONE** — [Release workflow](.github/workflows/release.yml) builds, tests and packages Windows and Linux x86_64 archives with SHA-256 checksums.
 
 ---
 
 ## Immediate Next Priorities
 
-1. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
-2. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
-3. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, and verify loot turnover and dynamic events during an extended retail session.
-4. **Live Modded Client Smoke-Test:** Run optional live retail `DayZ_x64.exe` modded loopback validation on Windows via `scripts/run-stage12-modded-loopback.ps1` (automated matched-PBO `@CF`/`@VPPAdminTools`, Enforce VM, and vanilla storage parity are complete).
-5. **Retail Linux verification** — Validate authorized Steam joins, DLC assets and Workshop terrain collisions with matching clients.
+1. **Replication latency** — Profile missed 30 Hz deadlines at 120 simulated players using the [performance handoff](docs/PERFORMANCE_HANDOFF.md).
+2. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
+3. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
+4. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, and verify loot turnover and dynamic events during an extended retail session.
+5. **Live Modded Client Smoke-Test:** Run optional live retail `DayZ_x64.exe` modded loopback validation on Windows via `scripts/run-stage12-modded-loopback.ps1` (automated matched-PBO `@CF`/`@VPPAdminTools`, Enforce VM, and vanilla storage parity are complete).
+6. **Retail Linux verification** — Validate authorized Steam joins, DLC assets and Workshop terrain collisions with matching clients.
 
 ---
 

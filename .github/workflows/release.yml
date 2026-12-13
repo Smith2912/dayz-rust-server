@@ -7,73 +7,105 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g., v0.1.0-alpha.1)"
+        description: "Release tag to build and publish (e.g., v0.1.0-alpha.3)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release-windows:
-    name: Build & Publish Release (Windows x86_64)
-    runs-on: windows-latest
+  build:
+    name: Test and package (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Determine release tag
-        id: meta
-        shell: pwsh
+      - uses: actions/checkout@v4
+      - name: Validate release tag
+        shell: bash
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { throw "Release tag cannot be empty" }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+      - uses: dtolnay/rust-toolchain@stable
       - name: Run workspace tests
         run: cargo test --workspace --locked -- --quiet
-
-      - name: Build release binaries
+      - name: Build server and query probe
         run: cargo build --release --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
 
-      - name: Package Windows x86_64 bundle
+      - name: Package Windows and check the extracted server
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $bundleName = "dayz-rust-server-$tag-windows-x86_64"
-          $bundleDir = "dist\$bundleName"
-          New-Item -Path "dist" -ItemType Directory -Force | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows-dropin.ps1 `
-            -OutputDir $bundleDir `
-            -Force
-          $zipPath = "dist\$bundleName.zip"
-          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
-          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash *$bundleName.zip" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          $name = "dayz-rust-server-$env:RELEASE_TAG-windows-x86_64"
+          $bundle = Join-Path $env:RUNNER_TEMP $name
+          & .\scripts\package-windows-dropin.ps1 -OutputDir $bundle
+          New-Item -Path dist -ItemType Directory -Force | Out-Null
+          Compress-Archive -Path "$bundle\*" -DestinationPath "dist\$name.zip" -CompressionLevel Optimal
+          $testDir = Join-Path $env:RUNNER_TEMP 'test-extract'
+          Expand-Archive -LiteralPath "dist\$name.zip" -DestinationPath $testDir
+          & "$testDir\dayz-server.exe" --help
 
-      - name: Publish GitHub Release
-        shell: pwsh
+      - name: Package Linux and test four synthetic missions from the archive
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p dayz-bootstrap --example server_load_bench
+          scripts/package-linux.sh
+          mkdir -p dist
+          archive="dist/dayz-rust-server-$RELEASE_TAG-linux-x86_64.tar.gz"
+          mv target/dayz-linux-x86_64.tar.gz "$archive"
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/dayz-linux-x86_64"
+          python3 scripts/linux-smoke.py ./dayz-server
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish both archives and SHA-256 checksums
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: dist
+      - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $bundleName = "dayz-rust-server-$tag-windows-x86_64"
-          $zipPath = "dist\$bundleName.zip"
-          gh release view $tag --repo ${{ github.repository }} *> $null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag already exists; skipping duplicate creation."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists. Leaving its assets unchanged."
             exit 0
-          }
-          $preArgs = @()
-          if ($tag -match '-') { $preArgs += '--prerelease' }
-          gh release create $tag $zipPath "dist\SHA256SUMS.txt" `
-            --repo ${{ github.repository }} `
-            --title "$tag — DayZ 1.30.164446 Rust Dedicated Server (Windows x86_64)" `
-            --generate-notes `
-            @preArgs
+          fi
+          notes="docs/releases/$RELEASE_TAG.md"
+          flags=(--target "$GITHUB_SHA")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then flags+=(--verify-tag); fi
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          if [[ -f "$notes" ]]; then flags+=(--notes-file "$GITHUB_WORKSPACE/$notes"); else flags+=(--generate-notes); fi
+          cd dist
+          files=("dayz-rust-server-$RELEASE_TAG-windows-x86_64.zip" "dayz-rust-server-$RELEASE_TAG-linux-x86_64.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$RELEASE_TAG — DayZ 1.30.164446 Rust Dedicated Server (Windows and Linux x86_64)" \
+            "${flags[@]}"
