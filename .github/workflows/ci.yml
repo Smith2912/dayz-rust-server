@@ -38,7 +38,8 @@ jobs:
         run: |
           cargo run --locked -p dayz-transport-probe -- --run-loopback
           cargo run --locked -p dayz-transport-probe -- --run-loopback-v6
-          python3 scripts/linux-smoke.py target/release/dayz-server
+          cargo build --release --locked -p dayz-bootstrap --example sim_session_client
+          python3 scripts/linux-smoke.py target/release/dayz-server --require-connected
 
       - name: Check eight simulated economy hours and package Linux tools
         if: runner.os == 'Linux'

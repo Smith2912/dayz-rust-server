@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g., v0.1.0-alpha.3)"
+        description: "Release tag to build and publish (e.g., v0.1.0-alpha.4)"
         required: true
         type: string
 
@@ -58,14 +58,14 @@ jobs:
       - name: Package Linux and test four synthetic missions from the archive
         if: runner.os == 'Linux'
         run: |
-          cargo build --release --locked -p dayz-bootstrap --example server_load_bench
+          cargo build --release --locked -p dayz-bootstrap --example server_load_bench --example sim_session_client
           scripts/package-linux.sh
           mkdir -p dist
           archive="dist/dayz-rust-server-$RELEASE_TAG-linux-x86_64.tar.gz"
           mv target/dayz-linux-x86_64.tar.gz "$archive"
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/dayz-linux-x86_64"
-          python3 scripts/linux-smoke.py ./dayz-server
+          python3 scripts/linux-smoke.py ./dayz-server --require-connected
 
       - uses: actions/upload-artifact@v4
         with:

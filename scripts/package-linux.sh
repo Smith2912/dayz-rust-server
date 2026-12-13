@@ -15,6 +15,9 @@ bundle="$staging/$name"
 mkdir -p "$bundle/docs" "$bundle/scripts"
 install -m 755 "$release/dayz-server" "$release/dayz-query-probe" \
     "$release/examples/server_load_bench" "$bundle/"
+if [[ -f "$release/examples/sim_session_client" ]]; then
+    install -m 755 "$release/examples/sim_session_client" "$bundle/"
+fi
 install -m 644 LICENSE-MIT LICENSE-APACHE "$bundle/"
 install -m 644 docs/{LINUX_AND_SOAK.md,AUTH_AND_DISCOVERY.md,dayz_be_adapter.h} "$bundle/docs/"
 install -m 644 scripts/linux-smoke.py "$bundle/scripts/"
