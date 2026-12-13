@@ -3,12 +3,20 @@
 //! Public import and bounded key-pair generation use explicit Rust ownership.
 //! Neither reproduces a native C++ pool/lifetime or implements a handshake.
 
+#[cfg(target_os = "linux")]
+#[path = "linux_rsa.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{AlgorithmHandle, BCRYPT_RSAPUBLIC_MAGIC, KeyHandle};
+
 use crate::rsa_public::{
     EXPORT_SCRATCH_BYTES, RsaPublicReplyError, RsaPublicSafetyError, export_rsa_public,
     local_rsa_public_reply,
 };
+#[cfg(windows)]
 use core::{ffi::c_void, ptr::NonNull};
 use std::{cell::Cell, rc::Rc};
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_OAEP_PADDING_INFO, BCRYPT_PAD_OAEP, BCRYPT_RSA_ALGORITHM, BCRYPT_RSAPUBLIC_BLOB,
     BCRYPT_RSAPUBLIC_MAGIC, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptDecrypt,
@@ -19,6 +27,7 @@ use windows_sys::Win32::Security::Cryptography::{
 // Wine 11 requires a valid label pointer even with cbLabel == 0. The
 // caller keeps storage live across the synchronous CNG call. The OAEP
 // label remains the empty byte string on both Windows and Wine.
+#[cfg(windows)]
 fn oaep_sha256(empty_label: &mut u8) -> BCRYPT_OAEP_PADDING_INFO {
     BCRYPT_OAEP_PADDING_INFO {
         pszAlgId: BCRYPT_SHA256_ALGORITHM,
@@ -47,8 +56,10 @@ pub enum RsaDecodeSafetyError {
     InvalidCapacity,
 }
 
+#[cfg(windows)]
 struct AlgorithmHandle(NonNull<c_void>);
 
+#[cfg(windows)]
 impl AlgorithmHandle {
     fn rsa() -> Result<Self, PublicKeyImportError> {
         let mut handle = core::ptr::null_mut();
@@ -71,6 +82,7 @@ impl AlgorithmHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for AlgorithmHandle {
     fn drop(&mut self) {
         // SAFETY: this handle came from our successful SDK open and is never
@@ -79,11 +91,13 @@ impl Drop for AlgorithmHandle {
     }
 }
 
+#[cfg(windows)]
 struct KeyHandle {
     key: NonNull<c_void>,
     _algorithm: Rc<AlgorithmHandle>,
 }
 
+#[cfg(windows)]
 impl KeyHandle {
     fn export(&self, scratch: &mut [u8; EXPORT_SCRATCH_BYTES], reported: &mut u32) -> i32 {
         // SAFETY: owned key and retained algorithm remain alive; exact SDK output
@@ -165,6 +179,7 @@ impl KeyHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for KeyHandle {
     fn drop(&mut self) {
         // SAFETY: successful import/generation gave this unique key owner. The
@@ -200,11 +215,18 @@ fn valid_public_input(blob: &[u8]) -> bool {
 }
 
 impl OwnedRsaPublicKey {
+    #[cfg(target_os = "linux")]
+    pub fn from_public_blob(blob: &[u8]) -> Result<Self, PublicKeyImportError> {
+        Ok(Self {
+            owned: KeyHandle::import(blob)?,
+        })
+    }
     /// Admit one complete bounded SDK RSA-public blob, with no private fields.
     ///
     /// Exact size, public magic, nonempty components and zero prime lengths are
     /// this Rust API's admission policy. The SDK validates the imported key.
     /// These checks are not attributed to the recovered native producer.
+    #[cfg(windows)]
     pub fn from_public_blob(blob: &[u8]) -> Result<Self, PublicKeyImportError> {
         if !valid_public_input(blob) {
             return Err(PublicKeyImportError::InvalidPublicBlob);
@@ -335,12 +357,22 @@ pub struct OwnedRsaKeyPair {
 }
 
 impl OwnedRsaKeyPair {
+    #[cfg(target_os = "linux")]
+    pub fn decode_local(
+        &self,
+        buffer: &mut [u8],
+        count: &mut u64,
+        capacity: u64,
+    ) -> Result<u32, RsaDecodeSafetyError> {
+        self.owned.apply(buffer, count, capacity, true)
+    }
     /// One in-place local RSA-OAEP/SHA256 decode with the retained status map.
     ///
     /// Input count and output capacity are separate bounded physical extents.
     /// The native ULONG narrowing is retained after Rust's physical admission.
     /// Only success publishes count. Failed SDK calls may have buffer effects;
     /// they are not rolled back. This is no packet or peer-key parser.
+    #[cfg(windows)]
     pub fn decode_local(
         &self,
         buffer: &mut [u8],
@@ -453,6 +485,18 @@ impl RsaBindingProvider {
         else {
             return Ok(4);
         };
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(owned) = KeyHandle::import(&blob[..length]) else {
+                return Ok(6);
+            };
+            *output = Some(OwnedBoundRsaPublicKey {
+                owned,
+                _reservation: reservation,
+            });
+        }
+        #[cfg(windows)]
+        {
         let mut handle = core::ptr::null_mut();
         // SAFETY: caller-bounded public blob and a live owned RSA provider;
         // wrapping key is null and flags remain zero, retaining SDK validation.
@@ -480,6 +524,7 @@ impl RsaBindingProvider {
             },
             _reservation: reservation,
         });
+        }
         Ok(0)
     }
 
@@ -530,6 +575,7 @@ impl RsaBindingProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use windows_sys::Win32::Security::Cryptography::{
         BCryptEncrypt, BCryptFinalizeKeyPair, BCryptGenerateKeyPair,
     };
@@ -631,15 +677,20 @@ mod tests {
             provider.import_components(&components[..len as usize], &mut output),
             Ok(0)
         );
-        let original = output.as_ref().unwrap().owned.key.as_ptr();
+        let exported = |key: &OwnedBoundRsaPublicKey| {
+            let mut blob = [0; EXPORT_SCRATCH_BYTES];
+            assert_eq!(key.owned.export(&mut blob, &mut 0), 0);
+            blob
+        };
+        let original = exported(output.as_ref().unwrap());
         assert_eq!(provider.import_components(&[], &mut output), Ok(4));
         assert_eq!(provider.live_records(), 1);
-        assert_eq!(output.as_ref().unwrap().owned.key.as_ptr(), original);
+        assert_eq!(exported(output.as_ref().unwrap()), original);
         // Parser admits this layout; CNG flags=0 rejects the invalid key.
         let sdk_invalid = [0, 0, 0, 0, 0, 0, 0, 1, 1];
         assert_eq!(provider.import_components(&sdk_invalid, &mut output), Ok(6));
         assert_eq!(provider.live_records(), 1);
-        assert_eq!(output.as_ref().unwrap().owned.key.as_ptr(), original);
+        assert_eq!(exported(output.as_ref().unwrap()), original);
         let mut other = None;
         assert_eq!(
             provider.import_components(&components[..len as usize], &mut other),
@@ -647,7 +698,7 @@ mod tests {
         );
         assert_eq!(provider.live_records(), 2);
         assert_eq!(provider.import_components(&[], &mut output), Ok(2));
-        assert_eq!(output.as_ref().unwrap().owned.key.as_ptr(), original);
+        assert_eq!(exported(output.as_ref().unwrap()), original);
         drop(other);
         assert_eq!(provider.live_records(), 1);
         drop(output);
@@ -655,6 +706,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn rsa_decoded_material_installs_actual_receive_key() {
         use crate::peer_keys_windows::{PeerKeyProvider, fixtures};
         use crate::receive_crypto_windows::HashMode;
@@ -720,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn generated_key_decodes_oaep_and_validates_local_type_two() {
         let provider = RsaBindingProvider::new(1).unwrap();
         let mut binding = RsaBindingContext::from_parts(0, None, None, None);
@@ -889,7 +942,17 @@ mod tests {
         assert!(left.is_none() && right.is_none());
     }
 
+    #[cfg(target_os = "linux")]
+    fn test_public_blob() -> ([u8; EXPORT_SCRATCH_BYTES], usize) {
+        let key = KeyHandle::generate(Rc::new(AlgorithmHandle)).unwrap();
+        let mut blob = [0; EXPORT_SCRATCH_BYTES];
+        let mut size = 0;
+        assert_eq!(key.export(&mut blob, &mut size), 0);
+        (blob, size as usize)
+    }
+
     // SDK-only disposable input. 2048 bits is a test choice, not a DayZ setting.
+    #[cfg(windows)]
     fn test_public_blob() -> ([u8; EXPORT_SCRATCH_BYTES], usize) {
         let algorithm = AlgorithmHandle::rsa().expect("open test RSA provider");
         let mut handle = core::ptr::null_mut();

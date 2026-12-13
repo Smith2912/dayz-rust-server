@@ -210,6 +210,28 @@ impl QpcBasis {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct QpcClock(Option<std::time::Instant>);
+#[cfg(target_os = "linux")]
+impl QpcClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+#[cfg(target_os = "linux")]
+impl PacketClock for QpcClock {
+    type Error = QpcClockError;
+    fn elapsed_micros(&mut self) -> Result<u64, Self::Error> {
+        self.0
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .map_err(|_| QpcClockError::OutOfRange)
+    }
+}
+
 /// Caller-owned, lazy Windows QPC clock. No API call occurs in `new`.
 #[cfg(windows)]
 pub struct QpcClock {

@@ -7,7 +7,7 @@ pub mod horticulture;
 pub mod lifespan;
 pub mod mod_loader;
 pub mod owned_lifecycle;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod server_runtime_windows;
 pub mod synthetic_pbo;
 use dayz_config::{ConfigPackage, DeclaredValue, QueryLimits};

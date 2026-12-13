@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod windows;
 
 fn main() -> ExitCode {
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run_requested_scenario(ip: IpAddr) -> (serde_json::Value, bool) {
     use std::time::Instant;
     let started = Instant::now();
@@ -51,7 +51,7 @@ fn run_requested_scenario(ip: IpAddr) -> (serde_json::Value, bool) {
     (
         serde_json::json!({
             "schema": "dayz-transport-probe.v1",
-            "scope": if ip.is_ipv6() { "Windows IPv6 loopback receive adapter only" } else { "Windows IPv4 loopback receive adapter only" },
+            "scope": if ip.is_ipv6() { "IPv6 loopback receive adapter only" } else { "IPv4 loopback receive adapter only" },
             "status": if passed { "passed" } else { "failed" },
             "run_requested": true,
             "polling_deadline_seconds": 5,
@@ -66,13 +66,13 @@ fn run_requested_scenario(ip: IpAddr) -> (serde_json::Value, bool) {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run_requested_scenario(_ip: IpAddr) -> (serde_json::Value, bool) {
     (
         serde_json::json!({
             "schema": "dayz-transport-probe.v1",
             "status": "unsupported",
-            "reason": "The real N6 adapter is Windows-only; no socket operations attempted",
+            "reason": "This OS is unsupported; no socket operations attempted",
             "run_requested": true,
             "dayz_compatibility_proven": false
         }),

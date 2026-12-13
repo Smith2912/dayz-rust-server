@@ -317,3 +317,35 @@ fn custom_world_map_specs_validate_dimensions_and_load_from_roots() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dlc_aliases_and_rectangular_workshop_terrain_use_matching_members() {
+    let root = temp_test_dir("dlc");
+    let wrp = build_synthetic_wrp32(4, 2, 8, 4, 100.0, &[12.; 32]);
+    for (alias, world, dir) in [
+        ("Livonia", "Enoch", "bliss/addons"),
+        ("Sakhalin", "Sakhal", "sakhal/addons"),
+        ("Island", "Island", "!Workshop/@Island/Addons"),
+    ] {
+        let spec = WorldMapSpec::from_world_name(alias);
+        assert_eq!(spec.world_name, world);
+        let folder = root.join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        let pbo = build_synthetic_pbo(&[
+            ("other.wrp", 0, &[0; 16]),
+            (&format!("map/{world}.WRP"), 0, &wrp),
+        ]);
+        let file = folder.join("MixedCase.PBO");
+        std::fs::write(&file, pbo).unwrap();
+        let workshop = root.join("!Workshop/@Island");
+        let (loaded, source) = spec
+            .load_from_roots([workshop.as_path(), root.as_path()])
+            .unwrap();
+        assert_eq!(source, file);
+        let bounds = loaded.heightfield.world_bounds();
+        assert_eq!((bounds.width(), bounds.depth()), (400., 200.));
+        assert!(bounds.contains(399., 199.));
+        assert!(!bounds.contains(199., 399.));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

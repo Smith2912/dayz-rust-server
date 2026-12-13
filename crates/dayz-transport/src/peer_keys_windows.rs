@@ -12,15 +12,19 @@ use crate::{
     receive_transform::{ReceiveTransformError, ReceiveTransformParameters},
     send_transform::SendTransformError,
 };
+#[cfg(windows)]
 use core::{ffi::c_void, ptr::NonNull};
 use std::{cell::Cell, rc::Rc};
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_RNG_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptGenRandom,
     BCryptOpenAlgorithmProvider, MS_PRIMITIVE_PROVIDER,
 };
 
+#[cfg(windows)]
 struct Rng(NonNull<c_void>);
 
+#[cfg(windows)]
 impl Rng {
     fn open() -> Result<Self, ReceiveCryptoSetupError> {
         let mut handle = core::ptr::null_mut();
@@ -43,6 +47,7 @@ impl Rng {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Rng {
     fn drop(&mut self) {
         // SAFETY: uniquely owned successful provider open, never exposed/adopted.
@@ -206,6 +211,7 @@ impl OwnedPeerKey {
 /// Rust policies, not native pool/refcount/lifetime proof. Provider destruction
 /// does not invalidate previously returned keys; they retain their own resources.
 pub struct PeerKeyProvider {
+    #[cfg(windows)]
     rng: Rng,
     budget: Rc<Budget>,
     mode: HashMode,
@@ -214,6 +220,7 @@ pub struct PeerKeyProvider {
 impl PeerKeyProvider {
     pub fn new(capacity: usize, mode: HashMode) -> Result<Self, ReceiveCryptoSetupError> {
         Ok(Self {
+            #[cfg(windows)]
             rng: Rng::open()?,
             budget: Rc::new(Budget {
                 capacity,
@@ -242,6 +249,7 @@ impl PeerKeyProvider {
 impl PeerMaterialFactory for PeerKeyProvider {
     type Key = OwnedPeerKey;
 
+    #[cfg(windows)]
     fn random(&mut self, output: &mut [u8]) -> i32 {
         let Ok(count) = u32::try_from(output.len()) else {
             return i32::MIN;
@@ -249,6 +257,11 @@ impl PeerMaterialFactory for PeerKeyProvider {
         // SAFETY: live owned RNG, exact writable byte extent, flags0. Core calls
         // request only8 or72 bytes; no system-preferred or guessed provider flag.
         unsafe { BCryptGenRandom(self.rng.0.as_ptr(), output.as_mut_ptr(), count, 0) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn random(&mut self, output: &mut [u8]) -> i32 {
+        openssl::rand::rand_bytes(output).map_or(-1, |_| 0)
     }
 
     fn create(

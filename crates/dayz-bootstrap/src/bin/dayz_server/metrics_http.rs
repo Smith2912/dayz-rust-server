@@ -22,6 +22,7 @@ pub(super) struct LiveMetricsSnapshot {
     pub p95_tick_us: u64,
     pub p99_tick_us: u64,
     pub max_tick_us: u64,
+    pub synthetic_peers: usize,
     pub players_online: usize,
     pub players_spawned: u64,
     pub remote_players_replicated: u64,
@@ -277,10 +278,12 @@ fn handle_connection(
                 }
             }
         }
-        "/metrics/prometheus" => {
+        "/metrics" | "/metrics/prometheus" => {
             let text_opt = snapshot.read().ok().map(|s| {
                 format!(
                     "# TYPE dayz_players_online gauge\ndayz_players_online {}\n\
+                     # TYPE dayz_synthetic_peers gauge\ndayz_synthetic_peers {}\n\
+                     # TYPE dayz_tick_p99_us gauge\ndayz_tick_p99_us {}\n\
                      # TYPE dayz_ticks_total counter\ndayz_ticks_total {}\n\
                      # TYPE dayz_tick_p95_us gauge\ndayz_tick_p95_us {}\n\
                      # TYPE dayz_creatures_spawned gauge\ndayz_creatures_spawned {}\n\
@@ -293,6 +296,8 @@ fn handle_connection(
                      # TYPE dayz_rcon_commands_total counter\ndayz_rcon_commands_total {}\n\
                      # TYPE dayz_anticheat_violations_total counter\ndayz_anticheat_violations_total {}\n",
                     s.players_online,
+                    s.synthetic_peers,
+                    s.p99_tick_us,
                     s.ticks,
                     s.p95_tick_us,
                     s.creatures_spawned,

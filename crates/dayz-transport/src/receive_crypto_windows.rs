@@ -3,8 +3,9 @@
 //! Key material and record selection are explicit inputs, not a recovered peer
 //! key exchange, packet format, replay policy or authenticated session service.
 
+#[cfg(windows)]
+use crate::hash_output::{HashOutputBackend, output_hash};
 use crate::{
-    hash_output::{HashOutputBackend, output_hash},
     local_receive::{LocalReceiveError, ReceiveSelection, process_local_receive_with_postprocess},
     receive_transform::{
         CryptoResult, ReceiveCryptoBackend, ReceiveTransformError, ReceiveTransformParameters,
@@ -12,8 +13,11 @@ use crate::{
     },
     send_transform::{SendCryptoBackend, SendTransformError, transform_send},
 };
+#[cfg(windows)]
 use core::{ffi::c_void, ptr::NonNull};
+#[cfg(windows)]
 use std::rc::Rc;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
 /// Rust admission/setup failures, distinct from the recovered local statuses.
@@ -36,8 +40,10 @@ pub enum HashMode {
     Reusable,
 }
 
+#[cfg(windows)]
 struct Algorithm(NonNull<c_void>);
 
+#[cfg(windows)]
 impl Algorithm {
     fn open(name: *const u16, flags: u32) -> Result<Self, ReceiveCryptoSetupError> {
         let mut handle = core::ptr::null_mut();
@@ -59,6 +65,7 @@ impl Algorithm {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Algorithm {
     fn drop(&mut self) {
         // SAFETY: unique SDK provider; all child owners retain it until destroyed.
@@ -66,11 +73,13 @@ impl Drop for Algorithm {
     }
 }
 
+#[cfg(windows)]
 struct AesKey {
     handle: NonNull<c_void>,
     _algorithm: Algorithm,
 }
 
+#[cfg(windows)]
 impl AesKey {
     fn import(secret: &[u8]) -> Result<Self, ReceiveCryptoSetupError> {
         // Explicit exact AES material admission avoids SDK truncation. These
@@ -125,6 +134,7 @@ impl AesKey {
     }
 }
 
+#[cfg(windows)]
 impl Drop for AesKey {
     fn drop(&mut self) {
         // SAFETY: unique generated SDK key; its algorithm field drops afterwards.
@@ -145,11 +155,13 @@ impl Drop for Secret32 {
     }
 }
 
+#[cfg(windows)]
 struct HashHandle {
     handle: NonNull<c_void>,
     _algorithm: Rc<Algorithm>,
 }
 
+#[cfg(windows)]
 impl HashHandle {
     fn create(
         algorithm: Rc<Algorithm>,
@@ -223,6 +235,7 @@ impl HashHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for HashHandle {
     fn drop(&mut self) {
         // SAFETY: unique SDK hash and retained algorithm lifetime.
@@ -230,6 +243,7 @@ impl Drop for HashHandle {
     }
 }
 
+#[cfg(windows)]
 impl HashOutputBackend for HashHandle {
     fn length(&mut self, bytes: &mut u32, reported: &mut u32) -> i32 {
         // SAFETY: owned live hash; separate initialized exact ULONG outputs.
@@ -257,6 +271,7 @@ impl HashOutputBackend for HashHandle {
     }
 }
 
+#[cfg(windows)]
 enum HashPolicy {
     Ephemeral {
         algorithm: Rc<Algorithm>,
@@ -267,6 +282,7 @@ enum HashPolicy {
 
 // A defensive Rust failure marker, not a captured/native NTSTATUS. The core
 // maps it to local6 like any unsuccessful backend operation.
+#[cfg(windows)]
 fn safety_failure() -> CryptoResult {
     CryptoResult {
         status: i32::MIN,
@@ -280,6 +296,7 @@ fn safety_failure() -> CryptoResult {
 /// record parameters. This supplies no missing key exchange, replay policy,
 /// native record layout or automatic peer/session admission. SDK destructor
 /// statuses are unobserved; no zero-handle census or native lifetime is claimed.
+#[cfg(windows)]
 pub struct OwnedReceiveCrypto {
     aes: AesKey,
     hash: HashPolicy,
@@ -287,6 +304,7 @@ pub struct OwnedReceiveCrypto {
 
 impl OwnedReceiveCrypto {
     /// Bounded CNG export for the recovered local material serializer.
+    #[cfg(windows)]
     pub(crate) fn export_key_data(&self, scratch: &mut [u8; 128], reported: &mut u32) -> i32 {
         // SAFETY: owned key/provider, exact128-byte output and separate ULONG.
         // This uses the observed KeyDataBlob, NULL wrapping key and flags0.
@@ -303,6 +321,7 @@ impl OwnedReceiveCrypto {
         }
     }
 
+    #[cfg(windows)]
     pub fn from_material(
         aes: &[u8],
         hmac: &[u8; 32],
@@ -367,6 +386,7 @@ impl OwnedReceiveCrypto {
     }
 }
 
+#[cfg(windows)]
 impl ReceiveCryptoBackend for OwnedReceiveCrypto {
     fn digest(&mut self, input: &[u8], output: &mut [u8; 32]) -> CryptoResult {
         match &mut self.hash {
@@ -405,6 +425,7 @@ impl ReceiveCryptoBackend for OwnedReceiveCrypto {
     }
 }
 
+#[cfg(windows)]
 impl SendCryptoBackend for OwnedReceiveCrypto {
     fn output_mac(&mut self, input: &[u8], output: &mut [u8; 32], count: &mut u64) -> u8 {
         match &mut self.hash {
@@ -418,6 +439,12 @@ impl SendCryptoBackend for OwnedReceiveCrypto {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "linux_crypto.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::OwnedReceiveCrypto;
 
 #[cfg(test)]
 mod tests {

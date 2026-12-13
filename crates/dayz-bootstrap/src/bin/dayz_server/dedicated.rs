@@ -158,23 +158,59 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+extern "C" fn shutdown_signal(_: libc::c_int) {
+    CTRL_C_REQUESTED.store(true, Ordering::SeqCst);
+}
+
 pub(super) struct CtrlHandlerGuard {
+    #[cfg(target_os = "linux")]
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+    #[cfg(windows)]
     installed: bool,
 }
 
 impl CtrlHandlerGuard {
-    pub(super) fn install() -> Self {
+    pub(super) fn install() -> std::io::Result<Self> {
         CTRL_C_REQUESTED.store(false, Ordering::SeqCst);
         #[cfg(windows)]
         let installed = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) != 0 };
-        #[cfg(not(windows))]
-        let installed = false;
-        Self { installed }
+        #[cfg(windows)]
+        return Ok(Self { installed });
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = Self {
+                previous: Vec::with_capacity(2),
+            };
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                // SAFETY: initialized mask, process-lifetime handler performing
+                // only an atomic store. Drop restores even a partial installation.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = shutdown_signal as *const () as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old = std::mem::zeroed();
+                    if libc::sigaction(signal, &action, &mut old) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    guard.previous.push((signal, old));
+                }
+            }
+            Ok(guard)
+        }
     }
 }
 
 impl Drop for CtrlHandlerGuard {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        for (signal, old) in &self.previous {
+            // SAFETY: restore the action captured by install for this signal.
+            unsafe {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+        }
         #[cfg(windows)]
         if self.installed {
             unsafe {
@@ -191,16 +227,10 @@ pub(super) fn ctrl_c_requested() -> bool {
 
 pub(super) fn world_name_from_mission_template(template: &str) -> String {
     let trimmed = template.trim();
-    let raw = trimmed
-        .rsplit('.')
-        .next()
-        .map(str::trim)
-        .unwrap_or("");
-    if raw.is_empty() {
-        "chernarusplus".to_owned()
-    } else {
-        raw.to_ascii_lowercase()
-    }
+    let raw = trimmed.rsplit('.').next().map(str::trim).unwrap_or("");
+    dayz_world::WorldMapSpec::from_world_name(raw)
+        .world_name
+        .to_ascii_lowercase()
 }
 
 pub(super) fn listing_tags(
@@ -544,7 +574,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     if args.steam_auth {
         ensure_steam_app_id_env();
     }
-    let _ctrl_guard = CtrlHandlerGuard::install();
+    let _ctrl_guard = CtrlHandlerGuard::install()?;
     let start = Instant::now();
     let server_root = resolve_server_root(&args);
     let cli_args = DedicatedCliArgs {
@@ -629,7 +659,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         let dll_path = server_root
             .as_ref()
             .ok_or("missing server root")?
-            .join("steam_api64.dll");
+            .join(dayz_session::handshake::steam_auth_windows::STEAM_LIBRARY);
         let world_map = world_name_from_mission_template(cfg.mission_template());
         let gs = SteamGameServerAuth::init_with_options(
             &dll_path,
@@ -731,13 +761,14 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             return Err("controlled mission attachment refused".into());
         }
     };
-    let mut stage4 = Stage4Coordinator::from_dedicated_config_live(
+    let mut stage4 = Stage4Coordinator::try_from_dedicated_config(
         &cfg,
         server_root.as_deref(),
         players_db,
         world_store,
         args.synthetic_peers > 0,
-    );
+        args.world_size,
+    )?;
     stage4.set_synthetic_peers(usize::from(args.synthetic_peers));
     if cfg.verify_signatures() > 0
         && stage4.pbo_engine.as_ref().is_none_or(|engine| {
@@ -800,6 +831,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             p95_tick_us: 0,
             p99_tick_us: 0,
             max_tick_us: 0,
+            synthetic_peers: stage4.synthetic_peers.len(),
             players_online: usize::from(stage4.active_player_count()),
             players_spawned: stage4.players_spawned,
             remote_players_replicated: stage4.remote_players_replicated,
@@ -860,6 +892,9 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
 
     emit(&diagnostic_record(&serde_json::json!({
         "mode": "dedicated_run",
+        "world": stage4.world_name,
+        "world_size_m": [stage4.bounds.width(), stage4.bounds.depth()],
+        "terrain_loaded": stage4.terrain.is_some(),
         "server_ready": true,
         "hostname": cfg.hostname(),
         "game": game_addr.to_string(),
@@ -875,7 +910,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         "steam_auth": cfg.steam_auth(),
         "steam_public_requested": args.steam_public,
         "battleye_adapter_active": battleye,
-        "synthetic_peers": args.synthetic_peers,
+        "synthetic_peers": stage4.synthetic_peers.len(),
         "disable_von": cfg.disable_von(),
         "von_codec_quality": cfg.von_codec_quality(),
         "persistence_dir": cfg.persistence_dir(),
@@ -1311,6 +1346,10 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         "anticheat_violations": stage4.total_anticheat_violations(),
     });
     if let Some(obj) = stopped_value.as_object_mut() {
+        obj.insert(
+            "synthetic_peers".to_owned(),
+            stage4.synthetic_peers.len().into(),
+        );
         obj.insert("central_economy".to_owned(), serde_json::json!({
             "ce_active_loot": stage4.ce_loot_spawner.as_ref().map_or(0, |s| s.active_item_count()) as u64,
             "ce_expired_total": stage4.ce_expired_total,

@@ -163,7 +163,11 @@ fn synthetic_world_loads_gate_proxy_tree_rock_and_rotated_ladder() {
     ));
     let dir = root.join("addons");
     std::fs::create_dir_all(&dir).unwrap();
-    archive(dir.join("worlds_chernarusplus.pbo"), &[("test.wrp", wrp())]);
+    // Resolve the requested terrain even when another WRP precedes it.
+    archive(
+        dir.join("worlds_chernarusplus.pbo"),
+        &[("test.wrp", vec![0; 64]), ("maps/ChernarusPlus.wrp", wrp())],
+    );
     archive(
         dir.join("structures_test.pbo"),
         &[

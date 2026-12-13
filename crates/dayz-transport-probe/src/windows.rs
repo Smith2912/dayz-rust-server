@@ -155,6 +155,12 @@ fn wait_for_result(
                 }
                 return Ok(json!({"outcome": "ZeroLengthDatagram", "attempts": attempt}));
             }
+            #[cfg(target_os = "linux")]
+            Err(ReceiveError::InvalidCount { count, capacity })
+                if matches!(expected, Expected::Oversize) && count as usize > capacity =>
+            {
+                return Ok(json!({"outcome": "Oversize", "attempts": attempt}));
+            }
             Err(ReceiveError::Os(error)) => {
                 if !matches!(expected, Expected::Oversize)
                     || error.raw_os_error() != Some(OVERSIZE_ERROR)

@@ -1,14 +1,14 @@
 //! Bounded pre-admission diagnostic and dedicated server entrypoint.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("dayz-server currently requires Windows");
+    eprintln!("dayz-server currently requires Windows or Linux");
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod dayz_server;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() -> std::process::ExitCode {
     match dayz_server::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -19,29 +19,29 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-// The action wire codec and resolver do not depend on the Windows transport.
-#[cfg(all(test, not(windows)))]
+// Test the portable modules separately where the dedicated runtime is unavailable.
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 #[allow(dead_code)]
 #[path = "dayz_server/action_manager.rs"]
 mod action_manager;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 #[path = "dayz_server/field_rules.rs"]
 mod field_rules;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 #[path = "dayz_server/vehicle_world.rs"]
 mod vehicle_world;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 #[path = "dayz_server/door_storage.rs"]
 mod door_storage;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 #[path = "dayz_server/input_window.rs"]
 mod input_window;
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 #[allow(dead_code)]
 #[path = "dayz_server/cli.rs"]
 mod cli;

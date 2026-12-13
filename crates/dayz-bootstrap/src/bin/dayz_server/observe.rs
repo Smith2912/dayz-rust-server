@@ -49,7 +49,7 @@ pub(super) fn observe(
     report: &mut Option<File>,
     steam_auth_enabled: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let _ctrl_guard = CtrlHandlerGuard::install();
+    let _ctrl_guard = CtrlHandlerGuard::install()?;
     let mut mission = MissionGuard(Some(mission));
     let mut events = Vec::new();
     events.try_reserve_exact(EVENT_LIMIT)?;
@@ -57,7 +57,7 @@ pub(super) fn observe(
     let mut steam_auth = if steam_auth_enabled {
         ensure_steam_app_id_env();
         let gs = SteamGameServerAuth::init(
-            &server_root.join("steam_api64.dll"),
+            &server_root.join(dayz_session::handshake::steam_auth_windows::STEAM_LIBRARY),
             GAME_PORT,
             "1.30.164446",
         )?;

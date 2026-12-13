@@ -1,4 +1,4 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use dayz_session::{SessionId, SessionRegistry};
 use dayz_world::{

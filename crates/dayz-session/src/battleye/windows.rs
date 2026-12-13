@@ -1,18 +1,17 @@
 //! Loader for the project ABI in docs/dayz_be_adapter.h. Never call private
 //! vendor exports. The operator explicitly selects trusted native code.
 use super::{Event, FRAME_LIMIT, Protection, Provider};
-use std::{
-    ffi::{c_char, c_void},
-    io,
-    net::SocketAddrV4,
-    os::windows::ffi::OsStrExt,
-    path::Path,
-};
+use std::{ffi::c_void, io, net::SocketAddrV4, path::Path};
 
+#[cfg(target_os = "linux")]
+use libc::{dlclose as FreeLibrary, dlsym as GetProcAddress};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
 }
 
@@ -45,21 +44,25 @@ pub struct Adapter {
 
 impl Adapter {
     /// # Safety
-    /// The selected DLL must be trusted, implement the documented C ABI,
+    /// The selected library must be trusted, implement the documented C ABI,
     /// and have exclusive ownership of its SDK instance on this thread.
     pub unsafe fn load(path: &Path, game: u16, query: u16) -> io::Result<Protection> {
         if !path.is_absolute()
             || !path
                 .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                .is_some_and(|e| e.eq_ignore_ascii_case(std::env::consts::DLL_EXTENSION))
         {
             return Err(io::Error::other(
-                "expected an absolute BattlEye adapter DLL path",
+                "expected an absolute BattlEye adapter library path",
             ));
         }
         let path = path.canonicalize()?;
+        #[cfg(target_os = "linux")]
+        let raw = unsafe { crate::linux_library::open(&path) }?;
+        #[cfg(windows)]
         let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Restrict dependency search to the adapter directory and System32.
+        #[cfg(windows)]
         let raw = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x100 | 0x800) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());

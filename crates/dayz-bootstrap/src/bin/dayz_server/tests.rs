@@ -1185,6 +1185,7 @@ fn run_cli_parses_bohemia_and_beta_flags_and_rejects_invalid_bounds() {
             persistence_backups: None,
             metrics_bind: None,
             metrics_port: None,
+            world_size: None,
             duration_seconds: Some(110),
             dologs: true,
             adminlog: true,
@@ -6796,6 +6797,7 @@ fn multiclient_wave13_metrics_http_bercon_backup_rotation_and_json_roundtrip() {
             p95_tick_us: 420,
             p99_tick_us: 640,
             max_tick_us: 950,
+            synthetic_peers: 7,
             players_online: 2,
             players_spawned: 2,
             remote_players_replicated: 1,
@@ -14690,7 +14692,10 @@ Mission CreateCustomMission(string path) {
         false,
     );
     assert_eq!(coord.world_name, "Enoch");
-    assert!((coord.world_size_m - 12_800.0).abs() < 1.0);
+    assert_eq!(
+        (coord.bounds.width(), coord.bounds.depth()),
+        (12_800.0, 12_800.0)
+    );
 
     let journal = Rc::new(RefCell::new(Vec::new()));
     let (_srv, _input, _sp, _tx, peers) = spawn_paired_multi_peers(1, 38140, &mut coord, &journal);
@@ -17546,10 +17551,12 @@ fn stage4_per_session_lod_override_on_second_peer_and_catchup_ticks() {
         }
     }
     let tx_catchup = tx_log.borrow().len();
-    coord.started_at -= std::time::Duration::from_millis(120);
-    coord.tick_world(&mut input, 10, &journal);
-    coord.started_at -= std::time::Duration::from_millis(10);
-    coord.tick_world(&mut input, 10, &journal);
+    // Start the stall at the last scheduled AI tick. Real time spent setting up
+    // peers and decrypting can otherwise push the gap past the 200 ms reset.
+    let last = coord.last_ai_tick_ms;
+    coord.tick_world_at(&mut input, 10, &journal, last + 120);
+    coord.tick_world_at(&mut input, 10, &journal, last + 130);
+    assert_eq!(coord.last_ai_tick_ms, last + 100);
     let mut catchup_chunks = 0usize;
     for (dest, wire) in &tx_log.borrow()[tx_catchup..] {
         if *dest != peers[0].source {

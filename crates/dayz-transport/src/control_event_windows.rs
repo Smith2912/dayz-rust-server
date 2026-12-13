@@ -1,6 +1,8 @@
 //! Anonymous, actually owned Windows control event for an independent Rust host.
 //! Reset mode and initial state are explicit policy, not recovered native setup.
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{GetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject},
@@ -32,11 +34,13 @@ pub enum EventWait {
     Timeout,
 }
 
+#[cfg(windows)]
 #[derive(Debug)]
 pub struct OwnedControlEvent {
     handle: OwnedHandle,
 }
 
+#[cfg(windows)]
 fn last_error(operation: EventOperation) -> ControlEventError {
     // SAFETY: GetLastError is called immediately on this thread's failed API.
     ControlEventError::Os {
@@ -45,6 +49,7 @@ fn last_error(operation: EventOperation) -> ControlEventError {
     }
 }
 
+#[cfg(windows)]
 impl OwnedControlEvent {
     /// No name, inheritable security attributes or raw-handle adoption is exposed.
     pub fn new(manual_reset: bool, initially_signaled: bool) -> Result<Self, ControlEventError> {
@@ -95,6 +100,58 @@ impl OwnedControlEvent {
             WAIT_FAILED => Err(last_error(EventOperation::Wait)),
             value => Err(ControlEventError::UnexpectedWait { value }),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct OwnedControlEvent {
+    manual: bool,
+    signaled: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnedControlEvent {
+    pub fn new(manual: bool, initial: bool) -> Result<Self, ControlEventError> {
+        Ok(Self {
+            manual,
+            signaled: std::sync::Mutex::new(initial),
+            wake: std::sync::Condvar::new(),
+        })
+    }
+    pub fn signal(&self) -> Result<(), ControlEventError> {
+        *self.signaled.lock().unwrap() = true;
+        if self.manual {
+            self.wake.notify_all()
+        } else {
+            self.wake.notify_one()
+        }
+        Ok(())
+    }
+    pub fn reset(&self) -> Result<(), ControlEventError> {
+        *self.signaled.lock().unwrap() = false;
+        Ok(())
+    }
+    pub fn wait_millis(&self, timeout: u32) -> Result<EventWait, ControlEventError> {
+        if timeout == u32::MAX {
+            return Err(ControlEventError::InvalidTimeout);
+        }
+        let (mut ready, _) = self
+            .wake
+            .wait_timeout_while(
+                self.signaled.lock().unwrap(),
+                std::time::Duration::from_millis(timeout.into()),
+                |ready| !*ready,
+            )
+            .unwrap();
+        if !*ready {
+            return Ok(EventWait::Timeout);
+        }
+        if !self.manual {
+            *ready = false
+        }
+        Ok(EventWait::Signaled)
     }
 }
 

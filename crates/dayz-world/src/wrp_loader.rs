@@ -6,7 +6,7 @@ use crate::wrp32::{self, DecodeError, HeightCandidate, Limits};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 /// Maximum prefix read from a `.wrp` file/member (`96 MiB`, matching `wrp32::Limits::default().max_scan_bytes`).
@@ -320,11 +320,12 @@ impl WorldMapSpec {
             .next()
             .unwrap_or("")
             .trim();
-        let stem = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".wrp") {
-            &base[..base.len() - 4]
-        } else {
-            base
-        };
+        let stem =
+            if base.len() > 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".wrp") {
+                &base[..base.len() - 4]
+            } else {
+                base
+            };
         let lower = stem.to_ascii_lowercase();
         match lower.as_str() {
             "" | "chernarus" | "chernarusplus" => Self::chernarus_plus(),
@@ -338,7 +339,7 @@ impl WorldMapSpec {
                 expected_size_m: Some((12_800.0, 12_800.0)),
                 sea_level_m: 0.0,
             },
-            "sakhal" => Self {
+            "sakhal" | "sakhalin" => Self {
                 world_name: "Sakhal".to_owned(),
                 wrp_filename: "sakhal.wrp".to_owned(),
                 pbo_hints: vec!["worlds_sakhal.pbo".to_owned()],
@@ -442,53 +443,91 @@ where
     P: AsRef<Path> + 'a + ?Sized,
 {
     let spec = WorldMapSpec::from_world_name(world_name);
-    let is_default_chernarus = spec.world_name.eq_ignore_ascii_case("ChernarusPlus");
+    spec.load_from_roots(search_roots.into_iter().map(AsRef::as_ref))
+        .map(|(loaded, _)| loaded)
+}
 
-    for root_ref in search_roots {
-        let root = root_ref.as_ref();
-        if is_default_chernarus && let Ok(loaded) = load_chernarus_from_server_root(root) {
-            return Ok(loaded);
-        }
+/// Search only the selected server and enabled mod directories.
+pub(crate) fn addon_dirs(root: &Path) -> impl Iterator<Item = PathBuf> {
+    [
+        "addons",
+        "Addons",
+        "bliss/addons",
+        "sakhal/addons",
+        "dlc/bliss/addons",
+        "dlc/sakhal/addons",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .filter(|p| p.is_dir())
+}
 
-        for hint in &spec.pbo_hints {
-            for candidate_dir in [root.join("addons"), root.to_path_buf()] {
-                let pbo = candidate_dir.join(hint);
-                if pbo.is_file()
-                    && let Ok(loaded) = load_wrp_from_pbo(&pbo, Some(&spec.wrp_filename))
+impl WorldMapSpec {
+    /// Return the actual container along with the heightfield so collision and
+    /// door data can use exactly the same map even in a multi-world Workshop PBO.
+    pub fn load_from_roots<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<(LoadedWrp, PathBuf), WrpLoadError> {
+        for root in roots {
+            let mut files = Vec::new();
+            for dir in addon_dirs(root).chain(std::iter::once(root.to_owned())) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let rank = if name.eq_ignore_ascii_case(&self.wrp_filename) {
+                        self.pbo_hints.len()
+                    } else if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
+                    {
+                        self.pbo_hints
+                            .iter()
+                            .position(|h| name.eq_ignore_ascii_case(h))
+                            .unwrap_or(self.pbo_hints.len() + 1)
+                    } else {
+                        continue;
+                    };
+                    files.push((rank, path));
+                }
+            }
+            files.sort();
+            for (_, path) in files {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wrp"))
                 {
-                    return Ok(loaded);
+                    return load_wrp_from_file(&path).map(|loaded| (loaded, path));
+                }
+                if let Ok(loaded) = load_wrp_from_pbo(&path, Some(&self.wrp_filename)) {
+                    return Ok((loaded, path));
                 }
             }
         }
-
-        let loose = root.join(&spec.wrp_filename);
-        if loose.is_file() {
-            return load_wrp_from_file(&loose);
-        }
-
-        for scan_dir in [root.join("addons"), root.to_path_buf()] {
-            if let Ok(entries) = std::fs::read_dir(&scan_dir) {
-                let mut pbos: Vec<_> = entries
-                    .filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
-                    })
-                    .collect();
-                pbos.sort();
-                for pbo in pbos {
-                    if let Ok(loaded) = load_wrp_from_pbo(&pbo, Some(&spec.wrp_filename)) {
-                        return Ok(loaded);
-                    }
-                }
-            }
-        }
+        Err(WrpLoadError::WrpMemberNotFound)
     }
 
-    Err(WrpLoadError::WrpMemberNotFound)
+    /// Fallback when a heightfield isn't available (e.g. encrypted DLC).
+    pub fn expected_bounds(&self) -> Option<WorldBounds> {
+        let (max_x, max_z) = self.expected_size_m?;
+        if !max_x.is_finite() || !max_z.is_finite() || max_x <= 0.0 || max_z <= 0.0 {
+            return None;
+        }
+        Some(WorldBounds {
+            min_x: 0.0,
+            min_z: 0.0,
+            max_x,
+            max_z,
+            // There is no sample grid for a bounds-only map.
+            cell_size: 0.0,
+            columns: 0,
+            rows: 0,
+        })
+    }
 }
 
 fn read_pbo_cstring<R: Read>(

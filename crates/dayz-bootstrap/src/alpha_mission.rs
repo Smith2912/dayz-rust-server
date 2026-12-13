@@ -324,7 +324,60 @@ fn open_custodied(path: &Path) -> Result<(File, Vec<File>), StartError> {
     }
     Ok((file, guards))
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn open_custodied(path: &Path) -> Result<(File, Vec<File>), StartError> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+    // Resolve each component against a pinned directory descriptor. Renames
+    // cannot redirect an open descriptor. capture_owned authenticates the
+    // entire snapshot since Linux permits writes through unrelated handles.
+    let absolute = std::path::absolute(path).map_err(|e| err("path", e))?;
+    let mut dir = File::open("/").map_err(|e| err("ancestor", e))?;
+    let mut guards = Vec::new();
+    let mut components = absolute.components().skip(1).peekable();
+    while let Some(part) = components.next() {
+        let Component::Normal(name) = part else {
+            return Err(err("path", "parent traversal rejected"));
+        };
+        let name = CString::new(name.as_bytes()).map_err(|e| err("path", e))?;
+        let last = components.peek().is_none();
+        let flags = libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if last {
+                libc::O_RDONLY | libc::O_NONBLOCK
+            } else {
+                libc::O_PATH | libc::O_DIRECTORY
+            };
+        // SAFETY: live directory descriptor and NUL-terminated single component.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(err("world custody", std::io::Error::last_os_error()));
+        }
+        // SAFETY: sole owner of the descriptor returned by openat.
+        let file = unsafe { File::from_raw_fd(fd) };
+        guards.push(dir);
+        if last {
+            if !file
+                .metadata()
+                .map_err(|e| err("world metadata", e))?
+                .is_file()
+            {
+                return Err(err("world custody", "non-file"));
+            }
+            return Ok((file, guards));
+        }
+        dir = file;
+    }
+    Err(err("world custody", "missing file"))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn open_custodied(_path: &Path) -> Result<(File, Vec<File>), StartError> {
     Err(err("world custody", "unsupported platform"))
 }
@@ -701,7 +754,22 @@ mod tests {
         let bad = source_fixture(format!("{class}{factory}}}").as_bytes());
         assert!(mission_definition(&bad).is_err());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_custody_rejects_symlinks_and_parent_traversal() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = std::env::temp_dir().join(format!("custody-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("world"), b"owned").unwrap();
+        symlink(dir.join("world"), dir.join("link")).unwrap();
+        symlink(&dir, dir.join("alias")).unwrap();
+        assert!(open_custodied(&dir.join("world")).is_ok());
+        for name in ["alias/world", "link", "alias/../world", ".."] {
+            assert!(open_custodied(&dir.join(name)).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn unsupported_platform_fails_closed() {
         assert!(open_custodied(Path::new("unused")).is_err());

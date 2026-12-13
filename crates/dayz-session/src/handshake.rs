@@ -24,36 +24,36 @@ pub use start_two::{NewStateTwo, StartStateTwoError, StartedStateTwo};
 mod control;
 pub use control::{ControlUpdate, ControlUpdateError};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod server_input_windows;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod steam_listing;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod steam_auth_windows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod input_driver_windows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod manager_windows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod service_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod materializing_service_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod matched_service_windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod dispatch_windows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use dispatch_windows::{
     HandshakeInputRequest, InputContinuation, InputError, InputOutcome, PendingAdmission,
     PendingDispatchError, PendingDispatchOutcome, WindowsHandshakeCrypto,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod windows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use windows::MigrationCryptoError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +97,11 @@ struct Entry<K> {
     peer: HandshakePeer,
     pending: PendingSelector,
     record: HandshakeRecord<K>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     join_challenge: Option<(std::num::NonZeroU32, std::time::Instant)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     last_accepted_join_challenge: Option<(std::num::NonZeroU32, u32)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pending_player: Option<manager_windows::PendingPlayer>,
     // Explicit independent Rust initialization; native C+80 provenance unknown.
     control_word: u64,
@@ -272,11 +272,11 @@ impl<K> HandshakeOwner<K> {
             peer,
             pending,
             record,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             join_challenge: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             last_accepted_join_challenge: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             pending_player: None,
             control_word: 0,
         };
@@ -353,7 +353,7 @@ impl<K> HandshakeOwner<K> {
         self.sessions.get(id)?;
         self.bindings.pending.retain(|row| row.id != id);
         self.bindings.established.retain(|row| row.id != id);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let entry = self.sessions.get_mut(id)?;
             entry.join_challenge = None;
