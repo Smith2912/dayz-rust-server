@@ -8,9 +8,10 @@ use super::{
         RequestedClothing, SeedPolicy, SpawnLoadout,
     },
 };
+use crate::fast_hash::{FxBuildHasher, FxHashMap};
 use crate::player_sim::PlayerEntityState;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 const MAX_UID_LEN: usize = 128;
 
@@ -301,6 +302,7 @@ pub(crate) struct PlayerEntry {
     pub(crate) record: CharacterRecord,
     pub(crate) rng: DeterministicRng,
     pub(crate) sim: PlayerEntityState,
+    pub(crate) sched_pos: usize,
 }
 
 /// Pure-Rust vanilla ChernarusPlus 1.30 `MissionServer` implementation.
@@ -319,11 +321,13 @@ pub struct VanillaChernarusMission {
     world_secs_accum: f64,
     pub(crate) next_entity_id: u64,
     rng_call_nonce: u64,
-    pub(crate) players: HashMap<String, PlayerEntry>,
-    pub(crate) scheduler_order: Vec<String>,
+    pub(crate) player_slots: Vec<PlayerEntry>,
+    pub(crate) uid_to_slot: FxHashMap<Box<str>, u32>,
+    last_slot: u32,
+    pub(crate) scheduler_order: Vec<u32>,
     scheduler_cursor: usize,
-    disconnecting_count: usize,
-    pub(crate) respawn_timers_pending: bool,
+    disconnecting_slots: Vec<u32>,
+    respawn_slots: Vec<u32>,
     total_characters_created: u64,
     total_loadouts_equipped: u64,
     total_clients_ready: u64,
@@ -335,6 +339,15 @@ pub struct VanillaChernarusMission {
     total_elapsed_secs: f64,
     total_scheduler_player_ticks: u64,
     pub(crate) last_spawned_uid: Option<String>,
+}
+
+#[inline(always)]
+fn eq_uid_fast(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len()
+        && (ab.is_empty() || ab[ab.len() - 1] == bb[bb.len() - 1])
+        && ab == bb
 }
 
 impl Default for VanillaChernarusMission {
@@ -365,6 +378,7 @@ impl VanillaChernarusMission {
         config.validate()?;
         loadout_table.validate(&validator)?;
         let initial_date = config.time.default_date;
+        let prealloc = config.max_players.min(256);
         Ok(Self {
             config,
             loadout_table,
@@ -379,11 +393,13 @@ impl VanillaChernarusMission {
             world_secs_accum: 0.0,
             next_entity_id: 1,
             rng_call_nonce: 0,
-            players: HashMap::new(),
-            scheduler_order: Vec::new(),
+            player_slots: Vec::with_capacity(prealloc),
+            uid_to_slot: FxHashMap::with_capacity_and_hasher(prealloc, FxBuildHasher::default()),
+            last_slot: 0,
+            scheduler_order: Vec::with_capacity(prealloc),
             scheduler_cursor: 0,
-            disconnecting_count: 0,
-            respawn_timers_pending: false,
+            disconnecting_slots: Vec::new(),
+            respawn_slots: Vec::new(),
             total_characters_created: 0,
             total_loadouts_equipped: 0,
             total_clients_ready: 0,
@@ -398,6 +414,67 @@ impl VanillaChernarusMission {
         })
     }
 
+    #[inline]
+    pub(crate) fn player_entry(&self, uid: &str) -> Option<&PlayerEntry> {
+        let len = self.player_slots.len();
+        let last = self.last_slot as usize;
+        if last < len && eq_uid_fast(&self.player_slots[last].record.uid, uid) {
+            return Some(&self.player_slots[last]);
+        }
+        let next = last + 1;
+        if next < len && eq_uid_fast(&self.player_slots[next].record.uid, uid) {
+            return Some(&self.player_slots[next]);
+        }
+        let &slot = self.uid_to_slot.get(uid)?;
+        self.player_slots.get(slot as usize)
+    }
+
+    #[inline]
+    pub(crate) fn player_entry_mut(&mut self, uid: &str) -> Option<&mut PlayerEntry> {
+        let len = self.player_slots.len();
+        let last = self.last_slot as usize;
+        if last < len && eq_uid_fast(&self.player_slots[last].record.uid, uid) {
+            return Some(&mut self.player_slots[last]);
+        }
+        let next = last + 1;
+        if next < len && eq_uid_fast(&self.player_slots[next].record.uid, uid) {
+            self.last_slot = next as u32;
+            return Some(&mut self.player_slots[next]);
+        }
+        let &slot = self.uid_to_slot.get(uid)?;
+        self.last_slot = slot;
+        self.player_slots.get_mut(slot as usize)
+    }
+
+    #[inline]
+    pub(crate) fn insert_player_entry(
+        &mut self,
+        record: CharacterRecord,
+        rng: DeterministicRng,
+        sim: PlayerEntityState,
+    ) {
+        let slot = self.player_slots.len() as u32;
+        let sched_pos = self.scheduler_order.len();
+        self.uid_to_slot
+            .insert(record.uid.as_str().into(), slot);
+        self.scheduler_order.push(slot);
+        self.player_slots.push(PlayerEntry {
+            record,
+            rng,
+            sim,
+            sched_pos,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn track_respawn_timer(&mut self, uid: &str) {
+        if let Some(&slot) = self.uid_to_slot.get(uid)
+            && !self.respawn_slots.contains(&slot)
+        {
+            self.respawn_slots.push(slot);
+        }
+    }
+
     pub fn config(&self) -> &WorldInitConfig {
         &self.config
     }
@@ -410,16 +487,18 @@ impl VanillaChernarusMission {
         &self.validator
     }
 
+    #[inline]
     pub fn player(&self, uid: &str) -> Option<&CharacterRecord> {
-        self.players.get(uid).map(|p| &p.record)
+        self.player_entry(uid).map(|p| &p.record)
     }
 
+    #[inline]
     pub fn player_mut(&mut self, uid: &str) -> Option<&mut CharacterRecord> {
-        self.players.get_mut(uid).map(|p| &mut p.record)
+        self.player_entry_mut(uid).map(|p| &mut p.record)
     }
 
     pub fn active_player_uids(&self) -> Vec<String> {
-        let mut uids = Vec::with_capacity(self.players.len());
+        let mut uids = Vec::with_capacity(self.player_slots.len());
         self.active_player_uids_into(&mut uids);
         uids.sort();
         uids
@@ -428,15 +507,15 @@ impl VanillaChernarusMission {
     /// Fills `out` with active player UIDs, reusing `out`'s existing capacity.
     pub fn active_player_uids_into(&self, out: &mut Vec<String>) {
         out.clear();
-        out.extend(self.players.keys().cloned());
+        out.extend(self.player_slots.iter().map(|e| e.record.uid.clone()));
     }
 
     /// Zero-allocation iterator over all active `(uid, CharacterRecord)` pairs.
     #[inline]
     pub fn iter_players(&self) -> impl Iterator<Item = (&str, &CharacterRecord)> {
-        self.players
+        self.player_slots
             .iter()
-            .map(|(uid, entry)| (uid.as_str(), &entry.record))
+            .map(|entry| (entry.record.uid.as_str(), &entry.record))
     }
 
     /// Zero-allocation iterator over all active `(uid, CharacterRecord, PlayerEntityState)` tuples.
@@ -444,15 +523,15 @@ impl VanillaChernarusMission {
     pub fn iter_player_sims(
         &self,
     ) -> impl Iterator<Item = (&str, &CharacterRecord, &PlayerEntityState)> {
-        self.players
+        self.player_slots
             .iter()
-            .map(|(uid, entry)| (uid.as_str(), &entry.record, &entry.sim))
+            .map(|entry| (entry.record.uid.as_str(), &entry.record, &entry.sim))
     }
 
     /// Number of players currently in `PlayerLifecycleState::Disconnecting`.
     #[inline]
     pub fn disconnecting_count(&self) -> usize {
-        self.disconnecting_count
+        self.disconnecting_slots.len()
     }
 
     /// Cancels a queued logout timer (`LogoutCancelEventTypeID` in `missionServer.c`).
@@ -460,16 +539,18 @@ impl VanillaChernarusMission {
         if !self.initialized {
             return Err(MissionError::NotInitialized);
         }
-        let entry = self
-            .players
-            .get_mut(uid)
-            .ok_or_else(|| MissionError::PlayerNotFound {
+        let Some(&slot) = self.uid_to_slot.get(uid) else {
+            return Err(MissionError::PlayerNotFound {
                 uid: uid.to_string(),
-            })?;
+            });
+        };
+        let entry = &mut self.player_slots[slot as usize];
         if matches!(entry.record.state, PlayerLifecycleState::Disconnecting { .. }) {
             entry.record.state = PlayerLifecycleState::Ready;
             entry.sim.logout_remaining_secs = None;
-            self.disconnecting_count = self.disconnecting_count.saturating_sub(1);
+            if let Some(pos) = self.disconnecting_slots.iter().position(|&s| s == slot) {
+                self.disconnecting_slots.swap_remove(pos);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -480,7 +561,7 @@ impl VanillaChernarusMission {
     pub fn telemetry(&self) -> MissionTelemetry {
         let mut ready_players = 0usize;
         let mut disconnecting_players = 0usize;
-        for entry in self.players.values() {
+        for entry in &self.player_slots {
             match entry.record.state {
                 PlayerLifecycleState::Created => {}
                 PlayerLifecycleState::Ready => ready_players += 1,
@@ -497,7 +578,7 @@ impl VanillaChernarusMission {
             weather_overcast: self.config.weather.overcast,
             weather_fog: self.config.weather.fog,
             weather_rain: self.config.weather.rain,
-            active_players: self.players.len(),
+            active_players: self.player_slots.len(),
             ready_players,
             disconnecting_players,
             total_characters_created: self.total_characters_created,
@@ -529,23 +610,53 @@ impl VanillaChernarusMission {
     }
 
     fn remove_player(&mut self, uid: &str) {
-        if let Some(removed) = self.players.remove(uid)
-            && matches!(
-                removed.record.state,
-                PlayerLifecycleState::Disconnecting { .. }
-            )
-        {
-            self.disconnecting_count = self.disconnecting_count.saturating_sub(1);
+        let Some(slot_u32) = self.uid_to_slot.remove(uid) else {
+            return;
+        };
+        let slot = slot_u32 as usize;
+        let old_last = (self.player_slots.len() - 1) as u32;
+        let removed = self.player_slots.swap_remove(slot);
+
+        // Remove `slot_u32` from active timer lists first (before remapping `old_last -> slot_u32`).
+        if let Some(pos) = self.disconnecting_slots.iter().position(|&s| s == slot_u32) {
+            self.disconnecting_slots.swap_remove(pos);
         }
-        if let Some(pos) = self.scheduler_order.iter().position(|u| u == uid) {
-            self.scheduler_order.remove(pos);
-            if self.scheduler_order.is_empty() {
-                self.scheduler_cursor = 0;
-            } else if pos < self.scheduler_cursor {
-                self.scheduler_cursor -= 1;
-            } else if self.scheduler_cursor >= self.scheduler_order.len() {
-                self.scheduler_cursor = 0;
+        if let Some(pos) = self.respawn_slots.iter().position(|&s| s == slot_u32) {
+            self.respawn_slots.swap_remove(pos);
+        }
+
+        // If `swap_remove` moved `old_last` into `slot`, update all slot references to `old_last`.
+        if slot < self.player_slots.len() {
+            let moved_uid = self.player_slots[slot].record.uid.as_str();
+            if let Some(slot_ref) = self.uid_to_slot.get_mut(moved_uid) {
+                *slot_ref = slot_u32;
             }
+            let moved_sched_pos = self.player_slots[slot].sched_pos;
+            self.scheduler_order[moved_sched_pos] = slot_u32;
+            for s in &mut self.disconnecting_slots {
+                if *s == old_last {
+                    *s = slot_u32;
+                }
+            }
+            for s in &mut self.respawn_slots {
+                if *s == old_last {
+                    *s = slot_u32;
+                }
+            }
+        }
+
+        // Remove `removed.sched_pos` from `scheduler_order` (memmove of 4B u32s) preserving round-robin order.
+        let pos = removed.sched_pos;
+        self.scheduler_order.remove(pos);
+        for &s in &self.scheduler_order[pos..] {
+            self.player_slots[s as usize].sched_pos -= 1;
+        }
+        if self.scheduler_order.is_empty() {
+            self.scheduler_cursor = 0;
+        } else if pos < self.scheduler_cursor {
+            self.scheduler_cursor -= 1;
+        } else if self.scheduler_cursor >= self.scheduler_order.len() {
+            self.scheduler_cursor = 0;
         }
     }
 }
@@ -620,12 +731,12 @@ impl MissionLifecycle for VanillaChernarusMission {
         if !request.position.is_finite() || !request.yaw.is_finite() {
             return Err(MissionError::InvalidPosition);
         }
-        if self.players.contains_key(&request.identity.uid) {
+        if self.uid_to_slot.contains_key(request.identity.uid.as_str()) {
             return Err(MissionError::PlayerAlreadyActive {
                 uid: request.identity.uid,
             });
         }
-        if self.players.len() >= self.config.max_players {
+        if self.player_slots.len() >= self.config.max_players {
             return Err(MissionError::ServerFull {
                 max_players: self.config.max_players,
             });
@@ -676,7 +787,7 @@ impl MissionLifecycle for VanillaChernarusMission {
 
         let record = CharacterRecord {
             entity_id,
-            uid: request.identity.uid.clone(),
+            uid: request.identity.uid,
             network_id: request.identity.network_id,
             name: request.identity.name,
             character_type,
@@ -696,17 +807,10 @@ impl MissionLifecycle for VanillaChernarusMission {
         };
 
         let sim = PlayerEntityState::from_character_record(&record);
-        self.scheduler_order.push(record.uid.clone());
-        self.players.insert(
-            record.uid.clone(),
-            PlayerEntry {
-                record: record.clone(),
-                rng,
-                sim,
-            },
-        );
-        self.total_characters_created += 1;
         self.last_spawned_uid = Some(record.uid.clone());
+        let stored_record = record.clone();
+        self.insert_player_entry(stored_record, rng, sim);
+        self.total_characters_created += 1;
 
         Ok(record)
     }
@@ -719,63 +823,63 @@ impl MissionLifecycle for VanillaChernarusMission {
         if !self.initialized {
             return Err(MissionError::NotInitialized);
         }
-        let entry = self
-            .players
-            .get_mut(uid)
-            .ok_or_else(|| MissionError::PlayerNotFound {
+        let Some(&slot) = self.uid_to_slot.get(uid) else {
+            return Err(MissionError::PlayerNotFound {
                 uid: uid.to_string(),
-            })?;
+            });
+        };
+        let entry = &mut self.player_slots[slot as usize];
 
         let hmin = self.loadout_table.health_min;
         let hmax = self.loadout_table.health_max;
         let rng = &mut entry.rng;
 
         // Vanilla `init.c`: Body and Legs receive SetRandomHealth(0.45, 0.65); Feet stays full (1.0).
-        let shirt_name = entry.record.selected_shirt.clone();
-        self.validator.validate(ItemSlot::Body, &shirt_name)?;
+        self.validator
+            .validate(ItemSlot::Body, &entry.record.selected_shirt)?;
         let shirt = LoadoutItem {
             slot: ItemSlot::Body,
-            classname: shirt_name,
+            classname: entry.record.selected_shirt.clone(),
             health01: rng.next_range_f32(hmin, hmax),
             quickbar_slot: None,
         };
 
-        let pants_name = entry.record.selected_pants.clone();
-        self.validator.validate(ItemSlot::Legs, &pants_name)?;
+        self.validator
+            .validate(ItemSlot::Legs, &entry.record.selected_pants)?;
         let pants = LoadoutItem {
             slot: ItemSlot::Legs,
-            classname: pants_name,
+            classname: entry.record.selected_pants.clone(),
             health01: rng.next_range_f32(hmin, hmax),
             quickbar_slot: None,
         };
 
-        let shoes_name = entry.record.selected_shoes.clone();
-        self.validator.validate(ItemSlot::Feet, &shoes_name)?;
+        self.validator
+            .validate(ItemSlot::Feet, &entry.record.selected_shoes)?;
         let shoes = LoadoutItem {
             slot: ItemSlot::Feet,
-            classname: shoes_name,
+            classname: entry.record.selected_shoes.clone(),
             health01: 1.0,
             quickbar_slot: None,
         };
 
         // Vanilla `init.c`: BandageDressing (quickbar slot 2, full health).
         let bandage_idx = rng.choose_index(self.loadout_table.bandages.len());
-        let bandage_name = self.loadout_table.bandages[bandage_idx].clone();
-        self.validator.validate(ItemSlot::Bandage, &bandage_name)?;
+        let bandage_str = self.loadout_table.bandages[bandage_idx].as_str();
+        self.validator.validate(ItemSlot::Bandage, bandage_str)?;
         let bandage = LoadoutItem {
             slot: ItemSlot::Bandage,
-            classname: bandage_name,
+            classname: bandage_str.to_owned(),
             health01: 1.0,
             quickbar_slot: Some(2),
         };
 
         // Vanilla `init.c`: Chemlight (quickbar slot 1, random health).
         let light_idx = rng.choose_index(self.loadout_table.lights.len());
-        let light_name = self.loadout_table.lights[light_idx].clone();
-        self.validator.validate(ItemSlot::Light, &light_name)?;
+        let light_str = self.loadout_table.lights[light_idx].as_str();
+        self.validator.validate(ItemSlot::Light, light_str)?;
         let light = LoadoutItem {
             slot: ItemSlot::Light,
-            classname: light_name,
+            classname: light_str.to_owned(),
             health01: rng.next_range_f32(hmin, hmax),
             quickbar_slot: Some(1),
         };
@@ -793,11 +897,11 @@ impl MissionLifecycle for VanillaChernarusMission {
         // Optional drink slot (None by default in vanilla 1.30 ChernarusPlus `init.c`).
         let drink = if !self.loadout_table.drinks.is_empty() {
             let drink_idx = rng.choose_index(self.loadout_table.drinks.len());
-            let drink_name = self.loadout_table.drinks[drink_idx].clone();
-            self.validator.validate(ItemSlot::Drink, &drink_name)?;
+            let drink_str = self.loadout_table.drinks[drink_idx].as_str();
+            self.validator.validate(ItemSlot::Drink, drink_str)?;
             Some(LoadoutItem {
                 slot: ItemSlot::Drink,
-                classname: drink_name,
+                classname: drink_str.to_owned(),
                 health01: rng.next_range_f32(hmin, hmax),
                 quickbar_slot: None,
             })
@@ -815,8 +919,8 @@ impl MissionLifecycle for VanillaChernarusMission {
             light,
             bandage,
         };
-        entry.record.loadout = Some(loadout.clone());
         entry.sim.sync_from_loadout(&loadout);
+        entry.record.loadout = Some(loadout.clone());
         self.total_loadouts_equipped += 1;
 
         Ok(loadout)
@@ -830,12 +934,12 @@ impl MissionLifecycle for VanillaChernarusMission {
             return Err(MissionError::NotInitialized);
         }
         validate_uid(&identity.uid)?;
-        let entry = self
-            .players
-            .get_mut(&identity.uid)
-            .ok_or_else(|| MissionError::PlayerNotFound {
+        let Some(&slot) = self.uid_to_slot.get(identity.uid.as_str()) else {
+            return Err(MissionError::PlayerNotFound {
                 uid: identity.uid.clone(),
-            })?;
+            });
+        };
+        let entry = &mut self.player_slots[slot as usize];
         if entry.record.network_id != identity.network_id {
             return Err(MissionError::IdentityMismatch {
                 uid: identity.uid.clone(),
@@ -850,15 +954,18 @@ impl MissionLifecycle for VanillaChernarusMission {
         entry.record.state = PlayerLifecycleState::Ready;
         entry.record.personal_light_enabled = !self.config.disable_personal_light;
         entry.record.lighting_config = self.config.lighting_config;
+        let personal_light_enabled = entry.record.personal_light_enabled;
+        let lighting_config = entry.record.lighting_config;
+        let uid = entry.record.uid.clone();
 
         self.total_clients_ready += 1;
 
         Ok(ClientReadyInfo {
-            uid: entry.record.uid.clone(),
-            personal_light_enabled: entry.record.personal_light_enabled,
-            lighting_config: entry.record.lighting_config,
+            uid,
+            personal_light_enabled,
+            lighting_config,
             respawn_mode: u32::from(self.config.disable_respawn_dialog),
-            player_list_count: self.players.len(),
+            player_list_count: self.player_slots.len(),
         })
     }
 
@@ -870,12 +977,12 @@ impl MissionLifecycle for VanillaChernarusMission {
             return Err(MissionError::NotInitialized);
         }
         validate_uid(&request.identity.uid)?;
-        let entry = self
-            .players
-            .get_mut(&request.identity.uid)
-            .ok_or_else(|| MissionError::PlayerNotFound {
+        let Some(&slot) = self.uid_to_slot.get(request.identity.uid.as_str()) else {
+            return Err(MissionError::PlayerNotFound {
                 uid: request.identity.uid.clone(),
-            })?;
+            });
+        };
+        let entry = &mut self.player_slots[slot as usize];
         if entry.record.network_id != request.identity.network_id {
             return Err(MissionError::IdentityMismatch {
                 uid: request.identity.uid.clone(),
@@ -903,7 +1010,7 @@ impl MissionLifecycle for VanillaChernarusMission {
                 kick_reason: request.kick_reason,
             };
             entry.sim.logout_remaining_secs = Some(logout_secs as f32);
-            self.disconnecting_count += 1;
+            self.disconnecting_slots.push(slot);
             return Ok(DisconnectOutcome::QueuedLogout {
                 uid: request.identity.uid,
                 logout_time_secs: logout_secs,
@@ -938,33 +1045,46 @@ impl MissionLifecycle for VanillaChernarusMission {
         self.total_updates += 1;
         self.total_elapsed_secs += f64::from(timeslice_secs);
 
-        // Vanilla `TickScheduler`: round-robin up to `SCHEDULER_PLAYERS_PER_TICK` players.
-        let mut scheduler_players_ticked = 0usize;
+        // Vanilla `TickScheduler`: round-robin up to `SCHEDULER_PLAYERS_PER_TICK` players
+        // via direct O(1) dense slot indexing (zero hashing or string lookups).
         let active_len = self.scheduler_order.len();
         let to_tick = active_len.min(self.config.scheduler_players_per_tick);
+        let mut cursor = self.scheduler_cursor;
         for _ in 0..to_tick {
-            if self.scheduler_cursor >= self.scheduler_order.len() {
-                self.scheduler_cursor = 0;
+            if cursor >= active_len {
+                cursor = 0;
             }
-            let uid = &self.scheduler_order[self.scheduler_cursor];
-            if let Some(entry) = self.players.get_mut(uid) {
-                entry.record.ticks_processed += 1;
-                scheduler_players_ticked += 1;
-                self.total_scheduler_player_ticks += 1;
+            let slot = self.scheduler_order[cursor] as usize;
+            self.player_slots[slot].record.ticks_processed += 1;
+            cursor += 1;
+        }
+        self.scheduler_cursor = cursor;
+        self.total_scheduler_player_ticks += to_tick as u64;
+
+        // Tick active respawn cooldowns in O(active_respawns).
+        if !self.respawn_slots.is_empty() {
+            let mut i = self.respawn_slots.len();
+            while i > 0 {
+                i -= 1;
+                let slot = self.respawn_slots[i] as usize;
+                let sim = &mut self.player_slots[slot].sim;
+                if sim.respawn_cooldown_secs > 0.0 {
+                    sim.respawn_cooldown_secs = (sim.respawn_cooldown_secs - timeslice_secs).max(0.0);
+                }
+                if sim.respawn_cooldown_secs <= 0.0 {
+                    self.respawn_slots.swap_remove(i);
+                }
             }
-            self.scheduler_cursor += 1;
         }
 
-        // Vanilla `UpdateLogoutPlayers`: decrement logout timers and finalize expired ones.
-        // Fast-skip scanning all players when no timers are active.
+        // Vanilla `UpdateLogoutPlayers`: decrement active logout timers in O(active_logouts).
         let mut completed_logouts = Vec::new();
-        if self.disconnecting_count > 0 || self.respawn_timers_pending {
+        if !self.disconnecting_slots.is_empty() {
             let mut finished: Vec<(String, KickReason)> = Vec::new();
-            let mut any_respawn_pending = false;
-            for (uid, entry) in &mut self.players {
-                entry.sim.tick(timeslice_secs);
-                if entry.sim.respawn_cooldown_secs > 0.0 {
-                    any_respawn_pending = true;
+            for &slot in &self.disconnecting_slots {
+                let entry = &mut self.player_slots[slot as usize];
+                if let Some(rem) = &mut entry.sim.logout_remaining_secs {
+                    *rem = (*rem - timeslice_secs).max(0.0);
                 }
                 if let PlayerLifecycleState::Disconnecting {
                     remaining_secs,
@@ -973,13 +1093,12 @@ impl MissionLifecycle for VanillaChernarusMission {
                 {
                     *remaining_secs -= timeslice_secs;
                     if *remaining_secs <= 0.0 {
-                        finished.push((uid.clone(), *kick_reason));
+                        finished.push((entry.record.uid.clone(), *kick_reason));
                     }
                 }
             }
-            self.respawn_timers_pending = any_respawn_pending;
             for (uid, kick_reason) in finished {
-                if let Some(entry) = self.players.get(&uid) {
+                if let Some(entry) = self.player_entry(&uid) {
                     if should_player_be_killed(&entry.record, kick_reason) {
                         self.total_killed_on_disconnect += 1;
                     } else {
@@ -1010,7 +1129,7 @@ impl MissionLifecycle for VanillaChernarusMission {
             delta_secs: timeslice_secs,
             total_elapsed_secs: self.total_elapsed_secs,
             tick_count: self.total_updates,
-            scheduler_players_ticked,
+            scheduler_players_ticked: to_tick,
             completed_logouts,
             world_date: self.current_date,
             overcast: self.config.weather.overcast,

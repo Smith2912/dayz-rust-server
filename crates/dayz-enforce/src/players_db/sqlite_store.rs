@@ -8,6 +8,7 @@
 //! record serial types `0..=9`, `12+2N` BLOB, `13+2N` TEXT, and overflow chains
 //! for character BLOBs up to `MAX_CHARACTER_BLOB_BYTES`).
 
+use crate::fast_hash::{FxHashMap, FxHashSet, fx_hash_map_with_capacity};
 use crate::players_db::{
     BatchApplyReport, CharacterBlobV2, DB_FILE_NAME, DB_VERSION_ID, DB_VERSION_STRUCTURE,
     DbBatchCommand, LoadBlobOutcome, LookupOutcome, MAX_CHARACTER_BLOB_BYTES, MAX_UID_CHARS,
@@ -18,7 +19,6 @@ use crate::storage_file::{
     write_atomic_bytes_with_backups,
 };
 use std::{
-    collections::{HashMap, HashSet},
     fmt, fs,
     path::{Path, PathBuf},
     sync::{
@@ -144,11 +144,11 @@ pub struct SqlitePlayersDb {
     dirty: bool,
     max_backups: usize,
     next_id: i64,
-    rows: HashMap<i64, PlayerDbRow>,
+    rows: FxHashMap<i64, PlayerDbRow>,
     /// Exact raw UID -> row ID index (preserves legacy Base64 UIDs before migration).
-    uid_index: HashMap<String, i64>,
+    uid_index: FxHashMap<String, i64>,
     /// Normalized Base64-URL UID -> row ID index for fast lookup.
-    norm_uid_index: HashMap<String, i64>,
+    norm_uid_index: FxHashMap<String, i64>,
     scratch_buf: Vec<u8>,
 }
 
@@ -203,9 +203,9 @@ impl SqlitePlayersDb {
             dirty: false,
             max_backups: DEFAULT_MAX_PERSISTENCE_BACKUPS,
             next_id: 1,
-            rows: HashMap::new(),
-            uid_index: HashMap::new(),
-            norm_uid_index: HashMap::new(),
+            rows: FxHashMap::default(),
+            uid_index: FxHashMap::default(),
+            norm_uid_index: FxHashMap::default(),
             scratch_buf: Vec::new(),
         })
     }
@@ -217,9 +217,9 @@ impl SqlitePlayersDb {
 
     fn from_sqlite_bytes(path: PathBuf, bytes: &[u8]) -> Result<Self, SqliteStorageError> {
         let snap = read_sqlite_players_db(bytes)?;
-        let mut rows = HashMap::with_capacity(snap.rows.len());
-        let mut uid_index = HashMap::with_capacity(snap.rows.len());
-        let mut norm_uid_index = HashMap::with_capacity(snap.rows.len());
+        let mut rows = fx_hash_map_with_capacity(snap.rows.len());
+        let mut uid_index = fx_hash_map_with_capacity(snap.rows.len());
+        let mut norm_uid_index = fx_hash_map_with_capacity(snap.rows.len());
         let mut max_id = 0i64;
 
         for row in snap.rows {
@@ -356,9 +356,9 @@ impl SqlitePlayersDb {
                 max: MAX_SQLITE_ROWS,
             });
         }
-        let mut rows = HashMap::with_capacity(new_rows.len());
-        let mut uid_index = HashMap::with_capacity(new_rows.len());
-        let mut norm_uid_index = HashMap::with_capacity(new_rows.len());
+        let mut rows = fx_hash_map_with_capacity(new_rows.len());
+        let mut uid_index = fx_hash_map_with_capacity(new_rows.len());
+        let mut norm_uid_index = fx_hash_map_with_capacity(new_rows.len());
         let mut max_id = 0i64;
         for row in new_rows {
             if row.id <= 0 {
@@ -409,7 +409,7 @@ impl SqlitePlayersDb {
         ids.sort_unstable();
 
         // Validate up front so collisions fail atomically without partially mutating state.
-        let mut normalized_map: HashMap<String, i64> = HashMap::with_capacity(self.rows.len());
+        let mut normalized_map: FxHashMap<String, i64> = fx_hash_map_with_capacity(self.rows.len());
         let mut updates: Vec<(i64, String)> = Vec::new();
         for &id in &ids {
             let row = self
@@ -631,7 +631,12 @@ impl PlayersDbBackend for SqlitePlayersDb {
             .get_mut(&id)
             .ok_or(PlayersDbError::PlayerIdNotFound { id })?;
         row.alive = true;
-        row.data = Some(data.to_vec());
+        if let Some(existing) = &mut row.data {
+            existing.clear();
+            existing.extend_from_slice(data);
+        } else {
+            row.data = Some(data.to_vec());
+        }
         self.maybe_flush()
     }
 
@@ -687,7 +692,12 @@ impl PlayersDbBackend for SqlitePlayersDb {
                         .get_mut(&i64::from(*player_id))
                         .expect("validated row exists");
                     row.alive = true;
-                    row.data = Some(data.clone());
+                    if let Some(existing) = &mut row.data {
+                        existing.clear();
+                        existing.extend_from_slice(data);
+                    } else {
+                        row.data = Some(data.clone());
+                    }
                     report.saved_count += 1;
                 }
                 DbBatchCommand::Kill { player_id } => {
@@ -1857,7 +1867,7 @@ impl<'a> SqliteReader<'a> {
         root_page: u32,
         max_rows: usize,
     ) -> Result<Vec<(i64, Vec<OwnedSqliteValue>)>, SqliteStorageError> {
-        let mut visited_pages = HashSet::new();
+        let mut visited_pages = FxHashSet::default();
         let mut out = Vec::new();
         self.walk_table_page(root_page, 0, max_rows, &mut visited_pages, &mut out)?;
         Ok(out)
@@ -1868,7 +1878,7 @@ impl<'a> SqliteReader<'a> {
         page_no: u32,
         depth: usize,
         max_rows: usize,
-        visited_pages: &mut HashSet<u32>,
+        visited_pages: &mut FxHashSet<u32>,
         out: &mut Vec<(i64, Vec<OwnedSqliteValue>)>,
     ) -> Result<(), SqliteStorageError> {
         if depth > MAX_SQLITE_BTREE_DEPTH {
@@ -1970,7 +1980,7 @@ impl<'a> SqliteReader<'a> {
         page_no: u32,
         page: &[u8],
         cell_off: usize,
-        visited_pages: &mut HashSet<u32>,
+        visited_pages: &mut FxHashSet<u32>,
     ) -> Result<(i64, Vec<u8>), SqliteStorageError> {
         let usable = &page[..self.usable_size];
         let mut pos = cell_off;
@@ -2915,9 +2925,9 @@ mod tests {
             dirty: false,
             max_backups: 0,
             next_id: 1,
-            rows: HashMap::new(),
-            uid_index: HashMap::new(),
-            norm_uid_index: HashMap::new(),
+            rows: FxHashMap::default(),
+            uid_index: FxHashMap::default(),
+            norm_uid_index: FxHashMap::default(),
             scratch_buf: Vec::new(),
         };
 

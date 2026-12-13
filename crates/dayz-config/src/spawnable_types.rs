@@ -1,9 +1,9 @@
 //! Pure-Rust streaming `cfgspawnabletypes.xml` parser and overlay merger.
 
+use crate::fast_hash::{FxBuildHasher, FxHashMap};
 use crate::xml::{
     Cursor, MAX_XML_BYTES, XmlError, unescape_entities, unescape_entities_into, validate_entities,
 };
-use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub struct SpawnableTypeDef {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpawnableTypesConfig {
     entries: Vec<SpawnableTypeDef>,
-    index: HashMap<String, usize>,
+    index: FxHashMap<String, usize>,
 }
 
 impl SpawnableTypesConfig {
@@ -115,7 +115,13 @@ impl SpawnableTypesConfig {
 
         let mut seen_attrs = Vec::with_capacity(8);
         let (root_name, root_self_closing) =
-            cursor.parse_open_tag_with(&mut seen_attrs, |_, raw| validate_entities(raw))?;
+            cursor.parse_open_tag_with_amp(&mut seen_attrs, |_, raw, has_amp| {
+                if has_amp {
+                    validate_entities(raw)
+                } else {
+                    Ok(())
+                }
+            })?;
         if root_name != "spawnabletypes" {
             return Err(SpawnableTypesXmlError::WrongRoot {
                 found: root_name.to_owned(),
@@ -124,7 +130,7 @@ impl SpawnableTypesConfig {
 
         let estimated = (trimmed_bom.len() / 256).clamp(8, 8192);
         let mut entries = Vec::with_capacity(estimated);
-        let mut index = HashMap::with_capacity(estimated);
+        let mut index = FxHashMap::with_capacity_and_hasher(estimated, FxBuildHasher::default());
         let mut scratch = String::with_capacity(64);
 
         if !root_self_closing {
@@ -180,7 +186,6 @@ impl SpawnableTypesConfig {
         for entry in &entries {
             validate_damage(entry)?;
         }
-        entries.shrink_to_fit();
         Ok(Self { entries, index })
     }
 

@@ -1256,7 +1256,7 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
             }
         }
         INPUT_UDT_STANDARD_ACTION_END_REQUEST
-            if parse_action_end_request_command_id(entry).is_some() =>
+            if rd.is_empty() || (rd.read_int().is_ok() && rd.is_empty()) =>
         {
             DecodedUdt::StandardActionEndRequest
         }
@@ -1277,23 +1277,41 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
             }
         }
         INPUT_UDT_MELEE_TARGET => {
-            if let Some(melee) = parse_melee_target_params(entry) {
-                let has_vec = {
-                    let mut check = ParamsReader::new(entry);
-                    let _ = check.read_int();
-                    let _ = check.read_network_id();
-                    check.read_vec3().is_ok()
+            let Ok(target_oid) = rd.read_network_id() else {
+                return invalid();
+            };
+            let before_vec = rd.clone();
+            if let Ok(hit_pos) = rd.read_vec3() {
+                let (Ok(hit_zone_idx), Ok(finisher_type)) = (rd.read_int(), rd.read_int()) else {
+                    return invalid();
                 };
+                if !rd.is_empty() || !hit_pos.iter().all(|v| v.is_finite()) {
+                    return invalid();
+                }
                 DecodedUdt::MeleeTarget {
-                    target_oid: melee.target_oid,
-                    component_idx: melee.hit_zone_idx,
-                    hit_pos: has_vec.then_some(melee.hit_pos),
-                    hit_zone_idx: melee.hit_zone_idx,
-                    finisher_type: melee.finisher_type,
+                    target_oid,
+                    component_idx: hit_zone_idx,
+                    hit_pos: Some(hit_pos),
+                    hit_zone_idx,
+                    finisher_type,
                     raw_len: entry.len(),
                 }
             } else {
-                invalid()
+                let mut rd_legacy = before_vec;
+                let Ok(hit_zone_idx) = rd_legacy.read_int() else {
+                    return invalid();
+                };
+                if !rd_legacy.is_empty() {
+                    return invalid();
+                }
+                DecodedUdt::MeleeTarget {
+                    target_oid,
+                    component_idx: hit_zone_idx,
+                    hit_pos: None,
+                    hit_zone_idx,
+                    finisher_type: -1,
+                    raw_len: entry.len(),
+                }
             }
         }
         INPUT_UDT_WEAPON_ACTION => {
@@ -1412,30 +1430,71 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
     }
 }
 
+#[inline]
+pub(super) fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if h.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let mut i = 0;
+    let limit = h.len() - n;
+    while i <= limit {
+        if h[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < n && h[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j == n {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+pub(super) fn starts_with_ascii_icase(haystack: &str, prefix_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    h.len() >= prefix_lower.len()
+        && h[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
+}
+
 /// Infer consumable effect from an item classname or action category.
 pub(super) fn consumable_from_classname(classname: &str) -> Option<ConsumableEffect> {
-    let low = classname.trim().to_ascii_lowercase();
-    if low.contains("seed") || opened_food_classname(classname).is_some() {
+    let s = classname.trim();
+    if contains_ascii_icase(s, b"seed") || opened_food_classname(classname).is_some() {
         return None;
     }
-    if low.contains("bandage") || low == "rag" || low.starts_with("rag_") || low.contains("sewing")
+    if contains_ascii_icase(s, b"bandage")
+        || s.eq_ignore_ascii_case("rag")
+        || starts_with_ascii_icase(s, b"rag_")
+        || contains_ascii_icase(s, b"sewing")
     {
         return Some(ConsumableEffect::medical_bandage());
     }
-    if matches!(low.as_str(), "pot" | "waterbottle" | "canteen" | "vodka")
-        || low.starts_with("sodacan_")
+    if s.eq_ignore_ascii_case("pot")
+        || s.eq_ignore_ascii_case("waterbottle")
+        || s.eq_ignore_ascii_case("canteen")
+        || s.eq_ignore_ascii_case("vodka")
+        || starts_with_ascii_icase(s, b"sodacan_")
     {
         return Some(ConsumableEffect::water_canteen());
     }
-    if low.contains("apple")
-        || low.contains("pear")
-        || low.contains("plum")
-        || low.contains("tomato")
-        || low.contains("zucchini")
-        || low.contains("pepper")
-        || low.contains("potato")
-        || low.contains("mushroom")
-        || low.contains("berries")
+    if contains_ascii_icase(s, b"apple")
+        || contains_ascii_icase(s, b"pear")
+        || contains_ascii_icase(s, b"plum")
+        || contains_ascii_icase(s, b"tomato")
+        || contains_ascii_icase(s, b"zucchini")
+        || contains_ascii_icase(s, b"pepper")
+        || contains_ascii_icase(s, b"potato")
+        || contains_ascii_icase(s, b"mushroom")
+        || contains_ascii_icase(s, b"berries")
     {
         return Some(ConsumableEffect::Eat {
             energy: 180.0,
@@ -1443,44 +1502,41 @@ pub(super) fn consumable_from_classname(classname: &str) -> Option<ConsumableEff
             blood: 10.0,
         });
     }
-    if low.contains("meat")
-        || matches!(
-            low.as_str(),
-            "pumpkin"
-                | "slicedpumpkin"
-                | "lard"
-                | "honey"
-                | "marmalade"
-                | "crackers"
-                | "chips"
-                | "saltysticks"
-                | "guts"
-                | "smallguts"
-        )
-        || low.starts_with("zagorky")
-        || low.contains("can_opened")
-        || low.contains("bacon")
-        || low.contains("beans")
-        || low.contains("peaches")
-        || low.contains("tuna")
-        || low.contains("sardines")
-        || low.contains("cereal")
-        || low.contains("rice")
-        || low.contains("steak")
-        || low.contains("fillet")
-        || low.contains("powderedmilk")
-        || low.contains("snack")
-        || low.contains("brisket")
-        || low.contains("pate")
-        || low.contains("pajka")
-        || low.contains("lunchmeat")
-        || low.contains("pork")
-        || low.contains("crab")
-        || low.contains("halva")
-        || low.contains("sarma")
-        || low.contains("dogfood")
-        || low.contains("catfood")
-        || low.contains("unknownfood")
+    if contains_ascii_icase(s, b"meat")
+        || s.eq_ignore_ascii_case("pumpkin")
+        || s.eq_ignore_ascii_case("slicedpumpkin")
+        || s.eq_ignore_ascii_case("lard")
+        || s.eq_ignore_ascii_case("honey")
+        || s.eq_ignore_ascii_case("marmalade")
+        || s.eq_ignore_ascii_case("crackers")
+        || s.eq_ignore_ascii_case("chips")
+        || s.eq_ignore_ascii_case("saltysticks")
+        || s.eq_ignore_ascii_case("guts")
+        || s.eq_ignore_ascii_case("smallguts")
+        || starts_with_ascii_icase(s, b"zagorky")
+        || contains_ascii_icase(s, b"can_opened")
+        || contains_ascii_icase(s, b"bacon")
+        || contains_ascii_icase(s, b"beans")
+        || contains_ascii_icase(s, b"peaches")
+        || contains_ascii_icase(s, b"tuna")
+        || contains_ascii_icase(s, b"sardines")
+        || contains_ascii_icase(s, b"cereal")
+        || contains_ascii_icase(s, b"rice")
+        || contains_ascii_icase(s, b"steak")
+        || contains_ascii_icase(s, b"fillet")
+        || contains_ascii_icase(s, b"powderedmilk")
+        || contains_ascii_icase(s, b"snack")
+        || contains_ascii_icase(s, b"brisket")
+        || contains_ascii_icase(s, b"pate")
+        || contains_ascii_icase(s, b"pajka")
+        || contains_ascii_icase(s, b"lunchmeat")
+        || contains_ascii_icase(s, b"pork")
+        || contains_ascii_icase(s, b"crab")
+        || contains_ascii_icase(s, b"halva")
+        || contains_ascii_icase(s, b"sarma")
+        || contains_ascii_icase(s, b"dogfood")
+        || contains_ascii_icase(s, b"catfood")
+        || contains_ascii_icase(s, b"unknownfood")
     {
         return Some(ConsumableEffect::canned_food());
     }
@@ -1489,24 +1545,24 @@ pub(super) fn consumable_from_classname(classname: &str) -> Option<ConsumableEff
 
 /// Map an unopened canned food classname (e.g. `BrisketSpread`, `BakedBeansCan`) to its retail `_Opened` subclass.
 pub(super) fn opened_food_classname(classname: &str) -> Option<&'static str> {
-    match classname.to_ascii_lowercase().as_str() {
-        "bakedbeanscan" => Some("BakedBeansCan_Opened"),
-        "peachescan" => Some("PeachesCan_Opened"),
-        "spaghettican" => Some("SpaghettiCan_Opened"),
-        "tacticalbaconcan" => Some("TacticalBaconCan_Opened"),
-        "sardinescan" => Some("SardinesCan_Opened"),
-        "tunacan" => Some("TunaCan_Opened"),
-        "unknownfoodcan" => Some("UnknownFoodCan_Opened"),
-        "pate" => Some("Pate_Opened"),
-        "pajka" => Some("Pajka_Opened"),
-        "lunchmeat" => Some("Lunchmeat_Opened"),
-        "brisketspread" => Some("BrisketSpread_Opened"),
-        "porkcan" => Some("PorkCan_Opened"),
-        "dogfoodcan" => Some("DogFoodCan_Opened"),
-        "catfoodcan" => Some("CatFoodCan_Opened"),
-        "crabcan" => Some("CrabCan_Opened"),
-        "halvacan" => Some("HalvaCan_Opened"),
-        "sarmacan" => Some("SarmaCan_Opened"),
+    match classname.len() {
+        4 if classname.eq_ignore_ascii_case("pate") => Some("Pate_Opened"),
+        5 if classname.eq_ignore_ascii_case("pajka") => Some("Pajka_Opened"),
+        7 if classname.eq_ignore_ascii_case("tunacan") => Some("TunaCan_Opened"),
+        7 if classname.eq_ignore_ascii_case("porkcan") => Some("PorkCan_Opened"),
+        7 if classname.eq_ignore_ascii_case("crabcan") => Some("CrabCan_Opened"),
+        8 if classname.eq_ignore_ascii_case("halvacan") => Some("HalvaCan_Opened"),
+        8 if classname.eq_ignore_ascii_case("sarmacan") => Some("SarmaCan_Opened"),
+        9 if classname.eq_ignore_ascii_case("lunchmeat") => Some("Lunchmeat_Opened"),
+        10 if classname.eq_ignore_ascii_case("peachescan") => Some("PeachesCan_Opened"),
+        10 if classname.eq_ignore_ascii_case("dogfoodcan") => Some("DogFoodCan_Opened"),
+        10 if classname.eq_ignore_ascii_case("catfoodcan") => Some("CatFoodCan_Opened"),
+        11 if classname.eq_ignore_ascii_case("sardinescan") => Some("SardinesCan_Opened"),
+        12 if classname.eq_ignore_ascii_case("spaghettican") => Some("SpaghettiCan_Opened"),
+        13 if classname.eq_ignore_ascii_case("bakedbeanscan") => Some("BakedBeansCan_Opened"),
+        13 if classname.eq_ignore_ascii_case("brisketspread") => Some("BrisketSpread_Opened"),
+        14 if classname.eq_ignore_ascii_case("unknownfoodcan") => Some("UnknownFoodCan_Opened"),
+        16 if classname.eq_ignore_ascii_case("tacticalbaconcan") => Some("TacticalBaconCan_Opened"),
         _ => None,
     }
 }
@@ -1626,7 +1682,7 @@ impl PlayerActionState {
         let static_target = is_static_wrp_bit63(target_oid);
 
         let fire_target = target_classname.is_some_and(|c| {
-            c.eq_ignore_ascii_case("Fireplace") || c.to_ascii_lowercase().starts_with("barrelholes_")
+            c.eq_ignore_ascii_case("Fireplace") || starts_with_ascii_icase(c, b"barrelholes_")
         });
         let kind = match category {
             Some(ActionCategory::GenericSingleUse)

@@ -129,30 +129,53 @@ impl std::error::Error for PlayersDbError {}
 /// Normalizes a DayZ Bohemia/Steam UID from Base64 to Base64-URL (`+` -> `-`, `/` -> `_`),
 /// matching `0x1408F8220` (`REPLACE(REPLACE(UID,'+','-'),'/','_')`) and enforcing `CHAR(64)`.
 pub fn normalize_uid(uid: &str) -> Result<String, PlayersDbError> {
-    if uid.is_empty() {
+    with_normalized_uid(uid, str::to_owned)
+}
+
+/// Zero-allocation stack-buffered UID normalizer (`<= MAX_UID_CHARS = 64` bytes).
+#[inline]
+pub(crate) fn with_normalized_uid<R>(
+    uid: &str,
+    f: impl FnOnce(&str) -> R,
+) -> Result<R, PlayersDbError> {
+    let bytes = uid.as_bytes();
+    if bytes.is_empty() {
         return Err(PlayersDbError::InvalidUid {
             reason: "must not be empty",
         });
     }
-    if uid.len() > MAX_UID_CHARS {
+    if bytes.len() > MAX_UID_CHARS {
         return Err(PlayersDbError::InvalidUid {
             reason: "exceeds CHAR(64) limit",
         });
     }
-    if uid.bytes().any(|b| b.is_ascii_control()) {
-        return Err(PlayersDbError::InvalidUid {
-            reason: "contains control characters",
-        });
-    }
-    let mut out = String::with_capacity(uid.len());
-    for ch in uid.chars() {
-        match ch {
-            '+' => out.push('-'),
-            '/' => out.push('_'),
-            other => out.push(other),
+    let mut buf = [0u8; MAX_UID_CHARS];
+    let mut changed = false;
+    for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+        if b.is_ascii_control() {
+            return Err(PlayersDbError::InvalidUid {
+                reason: "contains control characters",
+            });
         }
+        *dst = match b {
+            b'+' => {
+                changed = true;
+                b'-'
+            }
+            b'/' => {
+                changed = true;
+                b'_'
+            }
+            other => other,
+        };
     }
-    Ok(out)
+    if !changed {
+        return Ok(f(uid));
+    }
+    let norm = std::str::from_utf8(&buf[..bytes.len()]).map_err(|_| PlayersDbError::InvalidUid {
+        reason: "invalid UTF-8 uid",
+    })?;
+    Ok(f(norm))
 }
 
 /// Exact `.423` `LookupByUid` (`0x1408F7F10`) status outcome.
@@ -592,8 +615,9 @@ impl InMemoryPlayersDb {
     }
 
     pub fn row_by_uid(&self, uid: &str) -> Result<Option<&PlayerDbRow>, PlayersDbError> {
-        let norm = normalize_uid(uid)?;
-        Ok(self.uid_index.get(&norm).and_then(|id| self.rows.get(id)))
+        with_normalized_uid(uid, |norm| {
+            self.uid_index.get(norm).and_then(|id| self.rows.get(id))
+        })
     }
 
     pub fn row_count(&self) -> usize {
@@ -708,7 +732,12 @@ impl PlayersDbBackend for InMemoryPlayersDb {
             .get_mut(&id)
             .ok_or(PlayersDbError::PlayerIdNotFound { id })?;
         row.alive = true;
-        row.data = Some(data.to_vec());
+        if let Some(existing) = &mut row.data {
+            existing.clear();
+            existing.extend_from_slice(data);
+        } else {
+            row.data = Some(data.to_vec());
+        }
         Ok(())
     }
 

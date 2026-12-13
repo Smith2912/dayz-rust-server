@@ -2,7 +2,7 @@
 //! Rules are byte strings, not necessarily UTF-8. They are never instructions.
 use crate::{MAX_DATAGRAM, MAX_STRING};
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt};
+use std::fmt;
 
 pub const MAX_RULES: usize = 1024;
 /// Maximum browser-v2 rule chunks allowed by `SteamLayerWrap.dll` (64 slots, signed `int8` keys).
@@ -192,7 +192,7 @@ pub fn decode_rules(bytes: &[u8]) -> Result<Rules, Error> {
     Ok(Rules { entries })
 }
 
-pub fn encode_rules(rules: &Rules) -> Result<Vec<u8>, Error> {
+pub fn encode_rules_into(rules: &Rules, out: &mut Vec<u8>) -> Result<(), Error> {
     if rules.entries.len() > MAX_RULES {
         return Err(Error {
             layer: "rules",
@@ -200,7 +200,18 @@ pub fn encode_rules(rules: &Rules) -> Result<Vec<u8>, Error> {
             kind: ErrorKind::TooManyRules,
         });
     }
-    let mut out = b"\xff\xff\xff\xffE".to_vec();
+    let est_len = rules
+        .entries
+        .iter()
+        .fold(7usize, |acc, r| {
+            acc.saturating_add(r.key.len())
+                .saturating_add(r.value.len())
+                .saturating_add(2)
+        })
+        .min(MAX_DATAGRAM);
+    out.clear();
+    out.reserve(est_len);
+    out.extend_from_slice(b"\xff\xff\xff\xffE");
     out.extend_from_slice(&(rules.entries.len() as u16).to_le_bytes());
     for rule in &rules.entries {
         for field in [&rule.key, &rule.value] {
@@ -229,6 +240,12 @@ pub fn encode_rules(rules: &Rules) -> Result<Vec<u8>, Error> {
             out.push(0);
         }
     }
+    Ok(())
+}
+
+pub fn encode_rules(rules: &Rules) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    encode_rules_into(rules, &mut out)?;
     Ok(out)
 }
 
@@ -272,7 +289,7 @@ pub fn decode_dayz_v2(rules: &Rules) -> Result<DayzMetadata, Error> {
     if count > MAX_RULES_PAGES {
         return Err(page_error(ErrorKind::PageMetadata));
     }
-    let mut pages = BTreeMap::new();
+    let mut pages: [Option<&[u8]>; MAX_RULES_PAGES as usize] = [None; MAX_RULES_PAGES as usize];
     for rule in &rules.entries {
         if rule.key.len() != 2 {
             continue;
@@ -281,45 +298,59 @@ pub fn decode_dayz_v2(rules: &Rules) -> Result<DayzMetadata, Error> {
         if index == 0 || index > count || rule.key[1] != count {
             return Err(page_error(ErrorKind::PageMetadata));
         }
-        if let Some(previous) = pages.insert(index, &rule.value)
-            && previous != &rule.value
+        let slot = &mut pages[(index - 1) as usize];
+        if let Some(previous) = *slot
+            && previous != rule.value.as_slice()
         {
             return Err(page_error(ErrorKind::ConflictingPage(index)));
         }
+        *slot = Some(rule.value.as_slice());
     }
-    let mut encoded = Vec::new();
+    let mut total_encoded_len = 0usize;
     for index in 1..=count {
-        let page = pages
-            .get(&index)
+        let page = pages[(index - 1) as usize]
             .ok_or_else(|| page_error(ErrorKind::MissingPage(index)))?;
-        if encoded.len() + page.len() > MAX_DATAGRAM {
+        total_encoded_len += page.len();
+        if total_encoded_len > MAX_DATAGRAM {
             return Err(page_error(ErrorKind::TooLarge));
         }
-        encoded.extend_from_slice(page);
     }
-    let mut payload = Vec::with_capacity(encoded.len());
-    let mut pos = 0;
-    while pos < encoded.len() {
-        let byte = encoded[pos];
-        pos += 1;
-        if byte == 1 {
-            let replacement = match encoded.get(pos) {
-                Some(1) => 1,
-                Some(2) => 0,
-                Some(3) => 255,
-                _ => {
-                    return Err(Error {
-                        layer: "pages",
-                        offset: pos - 1,
-                        kind: ErrorKind::BadEscape,
-                    });
-                }
-            };
-            payload.push(replacement);
-            pos += 1;
-        } else {
-            payload.push(byte);
+    // Single-pass unescaping across ordered page slices, handling escapes split across pages.
+    let mut payload = Vec::with_capacity(total_encoded_len);
+    let mut pending_escape = false;
+    let mut offset = 0usize;
+    for page in &pages[..usize::from(count)] {
+        let page = page.unwrap();
+        for &byte in page {
+            if pending_escape {
+                let replacement = match byte {
+                    1 => 1,
+                    2 => 0,
+                    3 => 255,
+                    _ => {
+                        return Err(Error {
+                            layer: "pages",
+                            offset: offset - 1,
+                            kind: ErrorKind::BadEscape,
+                        });
+                    }
+                };
+                payload.push(replacement);
+                pending_escape = false;
+            } else if byte == 1 {
+                pending_escape = true;
+            } else {
+                payload.push(byte);
+            }
+            offset += 1;
         }
+    }
+    if pending_escape {
+        return Err(Error {
+            layer: "pages",
+            offset: offset - 1,
+            kind: ErrorKind::BadEscape,
+        });
     }
     let mut c = Cursor {
         bytes: &payload,

@@ -10,6 +10,7 @@ pub mod beta_config;
 pub mod cli_compat;
 pub mod economy_core;
 pub mod events_xml;
+mod fast_hash;
 pub mod messages_xml;
 pub mod mission_economy;
 pub mod profile;

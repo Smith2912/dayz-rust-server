@@ -76,6 +76,7 @@ impl PlayerStance {
         }
     }
 
+    #[inline]
     pub fn speed_multiplier(self) -> f32 {
         match self {
             Self::Erect => 1.0,
@@ -86,6 +87,7 @@ impl PlayerStance {
         }
     }
 
+    #[inline]
     pub const fn is_raised(self) -> bool {
         matches!(
             self,
@@ -138,6 +140,7 @@ impl Default for PlayerVitals {
 }
 
 impl PlayerVitals {
+    #[inline]
     pub fn is_alive(self) -> bool {
         self.health > 0.0 && self.blood > 0.0
     }
@@ -470,6 +473,7 @@ impl PlayerEntityState {
             .collect();
     }
 
+    #[inline]
     pub fn is_alive(&self) -> bool {
         self.vitals.is_alive()
     }
@@ -562,19 +566,19 @@ impl PlayerEntityState {
     }
 
     /// Applies an input frame (`UpdateNetworkInputActions(9)`), clamping speeds and validating movement.
+    #[inline]
     pub fn apply_input(
         &mut self,
         input: &PlayerInputFrame,
         dt_secs: f32,
     ) -> Result<InputApplyOutcome, PlayerSimError> {
-        if !dt_secs.is_finite() || dt_secs < 0.0 {
-            return Err(PlayerSimError::InvalidInput("dt_secs must be finite >= 0"));
-        }
-        if !input.forward.is_finite()
-            || !input.strafe.is_finite()
-            || !input.turn_yaw_delta.is_finite()
-        {
-            return Err(PlayerSimError::InvalidInput("non-finite movement axis"));
+        let dt_bits = dt_secs.to_bits();
+        let valid_axes = ((dt_bits < 0x7f80_0000) | (dt_bits == 0x8000_0000))
+            & ((input.forward.to_bits() & 0x7fff_ffff) < 0x7f80_0000)
+            & ((input.strafe.to_bits() & 0x7fff_ffff) < 0x7f80_0000)
+            & ((input.turn_yaw_delta.to_bits() & 0x7fff_ffff) < 0x7f80_0000);
+        if !valid_axes {
+            return Err(apply_input_invalid_err(dt_secs));
         }
         if let Some(pos) = input.latest_move_pos
             && !pos.is_finite()
@@ -621,41 +625,43 @@ impl PlayerEntityState {
 
         let fwd = input.forward.clamp(-1.0, 1.0);
         let strf = input.strafe.clamp(-1.0, 1.0);
-        let mag = (fwd * fwd + strf * strf).sqrt();
-        let (nx, nz) = if mag > 1.0 {
-            (strf / mag, fwd / mag)
-        } else {
-            (strf, fwd)
-        };
+        let mag_sq = fwd * fwd + strf * strf;
+        let (world_vx, world_vz) = if mag_sq > 0.0 {
+            let (nx, nz) = if mag_sq > 1.0 {
+                let inv_mag = mag_sq.sqrt().recip();
+                (strf * inv_mag, fwd * inv_mag)
+            } else {
+                (strf, fwd)
+            };
 
-        let base_speed = if input.sprint {
-            MAX_SPRINT_SPEED_MPS
-        } else if input.walk {
-            2.0
+            let base_speed = if input.sprint {
+                MAX_SPRINT_SPEED_MPS
+            } else if input.walk {
+                2.0
+            } else {
+                4.2
+            };
+            let speed = (base_speed * self.stance.speed_multiplier()).min(
+                self.medical
+                    .movement_limit()
+                    .unwrap_or(MAX_SPRINT_SPEED_MPS),
+            );
+            let (sin_y, cos_y) = self.yaw.sin_cos();
+            ((nx * cos_y + nz * sin_y) * speed, (-nx * sin_y + nz * cos_y) * speed)
         } else {
-            4.2
+            (0.0, 0.0)
         };
-        let speed = (base_speed * self.stance.speed_multiplier()).min(
-            self.medical
-                .movement_limit()
-                .unwrap_or(MAX_SPRINT_SPEED_MPS),
-        );
-        let sin_y = self.yaw.sin();
-        let cos_y = self.yaw.cos();
-        let world_vx = (nx * cos_y + nz * sin_y) * speed;
-        let world_vz = (-nx * sin_y + nz * cos_y) * speed;
         self.velocity = Vec3::new(world_vx, 0.0, world_vz);
 
         let mut accepted_latest_move = false;
         if let Some(target_pos) = input.latest_move_pos {
             let dx = target_pos.x - self.position.x;
             let dz = target_pos.z - self.position.z;
-            let dist = (dx * dx + dz * dz).sqrt();
             let max_step = self.medical.movement_limit().map_or(
                 MAX_SPRINT_SPEED_MPS * dt_secs + MAX_STEP_TOLERANCE_M,
                 |limit| limit * dt_secs,
             );
-            if dist > max_step {
+            if dx * dx + dz * dz > max_step * max_step {
                 return Err(PlayerSimError::TeleportRejected);
             }
             self.position = target_pos;
@@ -738,12 +744,16 @@ impl PlayerEntityState {
             {
                 if base.accepted_latest_move {
                     (self.position.y - prev_pos.y).abs() <= 4.5 + dt_secs * 6.0
-                } else if (self.position.x - prev_pos.x).hypot(self.position.z - prev_pos.z) < 0.01 {
-                    true
                 } else {
-                    sample_terrain(prev_pos.x, prev_pos.z).is_some_and(|prev_s| {
-                        prev_s.height.is_finite() && prev_pos.y >= prev_s.height + 0.5
-                    })
+                    let dx = self.position.x - prev_pos.x;
+                    let dz = self.position.z - prev_pos.z;
+                    if dx * dx + dz * dz < 0.0001 {
+                        true
+                    } else {
+                        sample_terrain(prev_pos.x, prev_pos.z).is_some_and(|prev_s| {
+                            prev_s.height.is_finite() && prev_pos.y >= prev_s.height + 0.5
+                        })
+                    }
                 }
             } else {
                 false
@@ -1168,14 +1178,59 @@ impl PlayerEntityState {
 
     /// Serializes `PlayerEntityState` into a `.423` `CharacterBlobV2` (`version=2`, 14B header, `scriptVersion` in `0x64..=0x6A`).
     pub fn to_blob_v2(&self, script_version: u32) -> Result<CharacterBlobV2, PlayerSimError> {
+        let mut payload = Vec::with_capacity(self.estimated_blob_v2_payload_len());
+        self.encode_blob_v2_payload_into(&mut payload)?;
+        Ok(CharacterBlobV2::new(script_version, payload)?)
+    }
+
+    /// Serializes `PlayerEntityState` directly into a complete `.423` `CharacterBlobV2` wire
+    /// buffer (`version=2` + 12B `engine_header` + 4B `scriptVersion` + payload) in a single pass
+    /// with zero intermediate `Vec` allocation.
+    pub fn encode_blob_v2_into(
+        &self,
+        script_version: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PlayerSimError> {
+        use crate::players_db::{
+            BLOB_VERSION_V2, MAX_CHARACTER_BLOB_BYTES, SCRIPT_VERSION_MAX, SCRIPT_VERSION_MIN,
+        };
+        if !(SCRIPT_VERSION_MIN..=SCRIPT_VERSION_MAX).contains(&script_version) {
+            return Err(PlayersDbError::ScriptVersionOutOfRange { script_version }.into());
+        }
+        out.clear();
+        let est = CharacterBlobV2::MIN_ENCODED_LEN + self.estimated_blob_v2_payload_len();
+        if out.capacity() < est {
+            out.reserve(est - out.capacity());
+        }
+        out.extend_from_slice(&BLOB_VERSION_V2.to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(&script_version.to_le_bytes());
+        self.encode_blob_v2_payload_into(out)?;
+        if out.len() > MAX_CHARACTER_BLOB_BYTES {
+            return Err(PlayersDbError::BlobTooLarge {
+                len: out.len(),
+                max: MAX_CHARACTER_BLOB_BYTES,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn estimated_blob_v2_payload_len(&self) -> usize {
+        160 + self.character_type.len()
+            + self.inventory.len() * 44
+            + self.persisted_inventory.len() * 48
+    }
+
+    fn encode_blob_v2_payload_into(&self, payload: &mut Vec<u8>) -> Result<(), PlayerSimError> {
         if self.inventory.len() > MAX_INVENTORY_ITEMS {
             return Err(PlayerSimError::InventoryFull {
                 max: MAX_INVENTORY_ITEMS,
             });
         }
-        let mut payload = Vec::with_capacity(128);
         payload.extend_from_slice(&BLOB_PAYLOAD_MAGIC);
-        write_str(&mut payload, &self.character_type)?;
+        write_str(payload, &self.character_type)?;
         payload.extend_from_slice(&self.position.x.to_le_bytes());
         payload.extend_from_slice(&self.position.y.to_le_bytes());
         payload.extend_from_slice(&self.position.z.to_le_bytes());
@@ -1193,7 +1248,7 @@ impl PlayerEntityState {
         payload.extend_from_slice(&(self.inventory.len() as u16).to_le_bytes());
         for item in &self.inventory {
             payload.push(slot_to_u8(item.slot));
-            write_str(&mut payload, &item.classname)?;
+            write_str(payload, &item.classname)?;
             payload.extend_from_slice(&item.health01.to_le_bytes());
             payload.push(item.quickbar_slot.unwrap_or(u8::MAX));
         }
@@ -1217,7 +1272,7 @@ impl PlayerEntityState {
         payload.push(self.medical.broken_legs_state);
         payload.extend_from_slice(&self.medical.splint_recovery_secs.to_le_bytes());
         write_str(
-            &mut payload,
+            payload,
             self.medical.restraint_classname.as_deref().unwrap_or(""),
         )?;
         payload.extend_from_slice(&self.medical.clothing_wetness01.to_le_bytes());
@@ -1256,7 +1311,7 @@ impl PlayerEntityState {
             for item in &self.persisted_inventory {
                 payload.extend_from_slice(&item.local_id.to_le_bytes());
                 payload.extend_from_slice(&item.parent_local_id.unwrap_or(0).to_le_bytes());
-                write_str(&mut payload, &item.classname)?;
+                write_str(payload, &item.classname)?;
                 match item.location {
                     PersistedItemLocation::Attachment { slot_id } => {
                         payload.push(0);
@@ -1313,7 +1368,7 @@ impl PlayerEntityState {
                 }
             }
         }
-        Ok(CharacterBlobV2::new(script_version, payload)?)
+        Ok(())
     }
 
     /// Reconstructs `PlayerEntityState` from a persisted `.423` `CharacterBlobV2`.
@@ -1506,16 +1561,19 @@ pub enum DbLoadPlayerResult {
 
 impl VanillaChernarusMission {
     /// Returns the authoritative simulation state for an active player, if present.
+    #[inline]
     pub fn player_sim(&self, uid: &str) -> Option<&PlayerEntityState> {
-        self.players.get(uid).map(|p| &p.sim)
+        self.player_entry(uid).map(|p| &p.sim)
     }
 
     /// Mutable access to an active player's simulation state.
+    #[inline]
     pub fn player_sim_mut(&mut self, uid: &str) -> Option<&mut PlayerEntityState> {
-        self.players.get_mut(uid).map(|p| &mut p.sim)
+        self.player_entry_mut(uid).map(|p| &mut p.sim)
     }
 
     /// Applies an authoritative client input frame and syncs `CharacterRecord` pose.
+    #[inline]
     pub fn apply_player_input(
         &mut self,
         uid: &str,
@@ -1526,8 +1584,7 @@ impl VanillaChernarusMission {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
         let entry = self
-            .players
-            .get_mut(uid)
+            .player_entry_mut(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1549,8 +1606,7 @@ impl VanillaChernarusMission {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
         let entry = self
-            .players
-            .get_mut(uid)
+            .player_entry_mut(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1577,8 +1633,7 @@ impl VanillaChernarusMission {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
         let entry = self
-            .players
-            .get_mut(uid)
+            .player_entry_mut(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1603,13 +1658,14 @@ impl VanillaChernarusMission {
         if !self.initialized {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
-        let validator = &self.validator;
-        let entry = self
-            .players
-            .get_mut(uid)
-            .ok_or_else(|| MissionError::PlayerNotFound {
+        let Some(&slot) = self.uid_to_slot.get(uid) else {
+            return Err(MissionError::PlayerNotFound {
                 uid: uid.to_string(),
-            })?;
+            }
+            .into());
+        };
+        let validator = &self.validator;
+        let entry = &mut self.player_slots[slot as usize];
         entry.sim.apply_inventory_command(cmd, validator)
     }
 
@@ -1623,8 +1679,7 @@ impl VanillaChernarusMission {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
         let entry = self
-            .players
-            .get_mut(uid)
+            .player_entry_mut(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1632,7 +1687,7 @@ impl VanillaChernarusMission {
         entry.record.is_alive = entry.sim.is_alive();
         entry.record.is_unconscious = entry.sim.is_unconscious;
         if cooldown_secs > 0.0 {
-            self.respawn_timers_pending = true;
+            self.track_respawn_timer(uid);
         }
         Ok(())
     }
@@ -1648,8 +1703,7 @@ impl VanillaChernarusMission {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
         let entry = self
-            .players
-            .get_mut(uid)
+            .player_entry_mut(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1662,8 +1716,8 @@ impl VanillaChernarusMission {
             }
         };
         if entry.sim.is_alive() {
-            let blob = entry.sim.to_blob_v2(script_version)?;
-            let bytes = blob.to_bytes()?;
+            let mut bytes = Vec::new();
+            entry.sim.encode_blob_v2_into(script_version, &mut bytes)?;
             db.save_player(db_id, &bytes)?;
         } else {
             db.kill_player(db_id)?;
@@ -1680,7 +1734,7 @@ impl VanillaChernarusMission {
         if !self.initialized {
             return Err(PlayerSimError::Mission(MissionError::NotInitialized));
         }
-        if self.players.contains_key(&identity.uid) {
+        if self.uid_to_slot.contains_key(identity.uid.as_str()) {
             return Err(PlayerSimError::Mission(MissionError::PlayerAlreadyActive {
                 uid: identity.uid,
             }));
@@ -1724,7 +1778,7 @@ impl VanillaChernarusMission {
 
         let record = CharacterRecord {
             entity_id,
-            uid: identity.uid.clone(),
+            uid: identity.uid,
             network_id: identity.network_id,
             name: identity.name,
             character_type: sim.character_type.clone(),
@@ -1744,16 +1798,8 @@ impl VanillaChernarusMission {
         };
 
         let rng = self.make_player_rng(&record.uid, None);
-        self.scheduler_order.push(record.uid.clone());
-        self.players.insert(
-            record.uid.clone(),
-            crate::mission_server::lifecycle::PlayerEntry {
-                record: record.clone(),
-                rng,
-                sim: sim.clone(),
-            },
-        );
         self.last_spawned_uid = Some(record.uid.clone());
+        self.insert_player_entry(record.clone(), rng, sim.clone());
 
         Ok(DbLoadPlayerResult::LoadedExisting {
             db_id,
@@ -1770,8 +1816,9 @@ impl VanillaChernarusMission {
         db: &mut dyn PlayersDbBackend,
         script_version: u32,
     ) -> Result<DisconnectOutcome, PlayerSimError> {
-        let uid = request.identity.uid.clone();
-        let pre_snapshot = self.players.get(&uid).map(|p| p.sim.clone());
+        let pre_snapshot = self
+            .player_entry(&request.identity.uid)
+            .map(|p| p.sim.clone());
         let outcome = self.on_client_disconnected(request)?;
 
         if let DisconnectOutcome::ImmediateDisconnect {
@@ -1790,7 +1837,8 @@ impl VanillaChernarusMission {
                 db.kill_player(db_id)?;
             } else {
                 sim.db_player_id = Some(db_id);
-                let blob = sim.to_blob_v2(script_version)?.to_bytes()?;
+                let mut blob = Vec::new();
+                sim.encode_blob_v2_into(script_version, &mut blob)?;
                 db.save_player(db_id, &blob)?;
             }
         }
@@ -1804,8 +1852,7 @@ impl VanillaChernarusMission {
         script_version: u32,
     ) -> Result<DbBatchCommand, PlayerSimError> {
         let entry = self
-            .players
-            .get(uid)
+            .player_entry(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1816,7 +1863,8 @@ impl VanillaChernarusMission {
         let player_id = i32::try_from(db_id)
             .map_err(|_| PlayersDbError::InvalidPlayerId { id: db_id })?;
         if entry.sim.is_alive() && !entry.record.is_unconscious && !entry.record.is_restrained {
-            let data = entry.sim.to_blob_v2(script_version)?.to_bytes()?;
+            let mut data = Vec::new();
+            entry.sim.encode_blob_v2_into(script_version, &mut data)?;
             Ok(DbBatchCommand::Save { player_id, data })
         } else {
             Ok(DbBatchCommand::Kill { player_id })
@@ -1830,8 +1878,7 @@ impl VanillaChernarusMission {
         script_version: u32,
     ) -> Result<DbBatchCommand, PlayerSimError> {
         let entry = self
-            .players
-            .get(uid)
+            .player_entry(uid)
             .ok_or_else(|| MissionError::PlayerNotFound {
                 uid: uid.to_string(),
             })?;
@@ -1842,7 +1889,8 @@ impl VanillaChernarusMission {
         let player_id = i32::try_from(db_id)
             .map_err(|_| PlayersDbError::InvalidPlayerId { id: db_id })?;
         if entry.sim.is_alive() {
-            let data = entry.sim.to_blob_v2(script_version)?.to_bytes()?;
+            let mut data = Vec::new();
+            entry.sim.encode_blob_v2_into(script_version, &mut data)?;
             Ok(DbBatchCommand::Save { player_id, data })
         } else {
             Ok(DbBatchCommand::Kill { player_id })
@@ -1850,15 +1898,43 @@ impl VanillaChernarusMission {
     }
 }
 
-fn normalize_yaw(yaw: f32) -> f32 {
+#[cold]
+#[inline(never)]
+fn apply_input_invalid_err(dt_secs: f32) -> PlayerSimError {
+    if !dt_secs.is_finite() || dt_secs < 0.0 {
+        PlayerSimError::InvalidInput("dt_secs must be finite >= 0")
+    } else {
+        PlayerSimError::InvalidInput("non-finite movement axis")
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn normalize_yaw_slow(yaw: f32) -> f32 {
+    const TAU: f32 = 2.0 * PI;
     if !yaw.is_finite() {
         return 0.0;
     }
-    let mut y = (yaw + PI).rem_euclid(2.0 * PI) - PI;
+    let mut y = (yaw + PI).rem_euclid(TAU) - PI;
     if y <= -PI {
-        y += 2.0 * PI;
+        y += TAU;
     }
     y
+}
+
+#[inline]
+fn normalize_yaw(yaw: f32) -> f32 {
+    const TAU: f32 = 2.0 * PI;
+    if yaw > -PI && yaw <= PI {
+        return yaw;
+    }
+    if yaw > PI && yaw <= 3.0 * PI {
+        return yaw - TAU;
+    }
+    if yaw > -3.0 * PI && yaw <= -PI {
+        return yaw + TAU;
+    }
+    normalize_yaw_slow(yaw)
 }
 
 fn slot_to_u8(slot: ItemSlot) -> u8 {

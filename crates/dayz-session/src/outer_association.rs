@@ -1,6 +1,7 @@
 //! Bounded owned representation of the two ordered outer association stores.
 //!
 //! Bounds, duplicate handling and allocation are Rust policies, not native ABI.
+use crate::peer_index::FixedPeerIndex;
 use dayz_transport::handshake_record::HandshakePeer;
 
 /// An indexed publication, retaining all eight peer bytes and full metadata.
@@ -35,6 +36,7 @@ pub enum OuterRegistrationError {
 pub struct OuterAssociations {
     indexed: Vec<Option<OuterAssociationRow>>,
     peers: Vec<(HandshakePeer, u32)>,
+    peer_index: FixedPeerIndex,
     map_capacity: usize,
     indexed_len: usize,
 }
@@ -53,9 +55,12 @@ impl OuterAssociations {
         peers
             .try_reserve_exact(map_capacity)
             .map_err(|_| OuterCreateError::AllocationFailed)?;
+        let peer_index = FixedPeerIndex::try_with_max_entries(map_capacity)
+            .map_err(|_| OuterCreateError::AllocationFailed)?;
         Ok(Self {
             indexed,
             peers,
+            peer_index,
             map_capacity,
             indexed_len: 0,
         })
@@ -85,9 +90,9 @@ impl OuterAssociations {
             present: 1,
         });
         if self
-            .peers
-            .iter()
-            .any(|(existing, _)| existing.same_identity(peer))
+            .peer_index
+            .get(peer, |i| self.peers[i].0)
+            .is_some()
         {
             return Err(OuterRegistrationError::AfterSlot(
                 OuterInsertCause::PeerInUse,
@@ -101,7 +106,9 @@ impl OuterAssociations {
         if self.peers.len() == self.map_capacity {
             return Err(OuterRegistrationError::AfterSlot(OuterInsertCause::Full));
         }
+        let vec_idx = self.peers.len();
         self.peers.push((peer, metadata));
+        self.peer_index.insert(peer, vec_idx);
         Ok(())
     }
 
@@ -109,11 +116,10 @@ impl OuterAssociations {
         self.indexed.get(usize::from(index)).copied().flatten()
     }
 
+    #[inline]
     pub fn by_peer(&self, peer: HandshakePeer) -> Option<u32> {
-        self.peers
-            .iter()
-            .find(|(existing, _)| existing.same_identity(peer))
-            .map(|(_, metadata)| *metadata)
+        let idx = self.peer_index.get(peer, |i| self.peers[i].0)?;
+        Some(self.peers[idx].1)
     }
 
     pub fn len(&self) -> usize {
@@ -139,11 +145,18 @@ impl OuterAssociations {
             removed = true;
         }
         if let Some(index) = self
-            .peers
-            .iter()
-            .position(|(existing, value)| *value == metadata && existing.same_identity(peer))
+            .peer_index
+            .get(peer, |i| self.peers[i].0)
+            .filter(|&i| self.peers[i].1 == metadata)
         {
+            let peers = &self.peers;
+            self.peer_index.remove_entry(peer, index, |i| peers[i].0);
+            let last = self.peers.len() - 1;
             self.peers.swap_remove(index);
+            if index != last {
+                let moved_peer = self.peers[index].0;
+                self.peer_index.update_index(moved_peer, last, index);
+            }
             removed = true;
         }
         removed

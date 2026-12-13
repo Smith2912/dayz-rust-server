@@ -27,6 +27,7 @@ impl WorldDate {
     }
 
     /// Checks whether the date components fall within valid Gregorian calendar ranges.
+    #[inline]
     pub fn is_valid(self) -> bool {
         if !(1..=12).contains(&self.month)
             || !(0..=23).contains(&self.hour)
@@ -39,6 +40,7 @@ impl WorldDate {
     }
 
     /// Returns `true` when the hour is in ChernarusPlus daytime (06:00..20:00).
+    #[inline]
     pub fn is_daytime(self) -> bool {
         (6..20).contains(&self.hour)
     }

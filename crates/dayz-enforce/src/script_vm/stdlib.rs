@@ -5,9 +5,9 @@
 use super::{
     ast::parse_vector_literal,
     runtime::{
-        BuiltinRef, ClassId, GameEntityKind, GameEntityObj, HeapObject, IdentityObj, LValue,
-        MAX_CONTAINER_LEN, MAX_STRING_LEN, MapKey, ObjId, RegisteredRpc, RuntimeProgram,
-        ScheduledCall, Val, VmCore, default_val_for_type,
+        BuiltinRef, ClassId, FrameEnv, GameEntityKind, GameEntityObj, HeapObject, IdentityObj,
+        LValue, MAX_CONTAINER_LEN, MAX_STRING_LEN, MapKey, ObjId, RExpr, RegisteredRpc,
+        RuntimeProgram, ScheduledCall, Val, VmCore, default_val_for_type, infer_expr_type,
     },
 };
 use crate::{
@@ -19,22 +19,445 @@ use crate::{
 };
 use std::cmp::Ordering;
 
+/// Pre-bound global built-in function identifier indexed directly by [`StrId`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlobalBuiltinKind {
+    None = 0,
+    GetGame,
+    GetHive,
+    GetCeApi,
+    GetRpcManager,
+    Vector,
+    StringFn,
+    Print,
+    PrintFormat,
+    CastTo,
+    SendRpc,
+    Typename,
+}
+
+impl GlobalBuiltinKind {
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name {
+            "GetGame" => Self::GetGame,
+            "CreateHive" | "GetHive" => Self::GetHive,
+            "GetCEApi" => Self::GetCeApi,
+            "GetRPCManager" => Self::GetRpcManager,
+            "Vector" => Self::Vector,
+            "String" => Self::StringFn,
+            "Print" => Self::Print,
+            "PrintFormat" => Self::PrintFormat,
+            "CastTo" => Self::CastTo,
+            "SendRPC" => Self::SendRpc,
+            "typename" => Self::Typename,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Pre-bound static property / Param field identifier indexed directly by [`StrId`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaticPropKind {
+    None = 0,
+    Pi,
+    Pi2,
+    PiHalf,
+    Deg2Rad,
+    Rad2Deg,
+    Zero,
+    Up,
+    Forward,
+    Aside,
+    Param1,
+    Param2,
+    Param3,
+    Param4,
+}
+
+impl StaticPropKind {
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name {
+            "PI" => Self::Pi,
+            "PI2" => Self::Pi2,
+            "PI_HALF" => Self::PiHalf,
+            "DEG2RAD" => Self::Deg2Rad,
+            "RAD2DEG" => Self::Rad2Deg,
+            "Zero" => Self::Zero,
+            "Up" => Self::Up,
+            "Forward" => Self::Forward,
+            "Aside" => Self::Aside,
+            "param1" => Self::Param1,
+            "param2" => Self::Param2,
+            "param3" => Self::Param3,
+            "param4" => Self::Param4,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn param_slot(self) -> Option<usize> {
+        match self {
+            Self::Param1 => Some(0),
+            Self::Param2 => Some(1),
+            Self::Param3 => Some(2),
+            Self::Param4 => Some(3),
+            _ => None,
+        }
+    }
+}
+
+/// Pre-bound stdlib / engine method identifier indexed directly by [`StrId`].
+///
+/// Universal reflection variants (`Type`, `IsInherited`, `IsKindOf`) occupy `1..=3`
+/// so the fast path tests all three in a single range check.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MethodBuiltinKind {
+    None = 0,
+    // Universal reflection (1..=3)
+    Type = 1,
+    IsInherited = 2,
+    IsKindOf = 3,
+    // Class / Reflection / General
+    ToString,
+    CastTo,
+    Cast,
+    Spawn,
+    Format,
+    // Containers (array / map / set) & CallQueue shared names
+    Insert,
+    InsertAt,
+    InsertArray,
+    Count,
+    Get,
+    Set,
+    Remove,
+    RemoveOrdered,
+    RemoveItem,
+    Find,
+    Contains,
+    Clear,
+    GetRandomIndex,
+    GetRandomElement,
+    Sort,
+    Invert,
+    Resize,
+    Copy,
+    RemoveElement,
+    GetKey,
+    GetElement,
+    GetKeyArray,
+    GetValueArray,
+    // String
+    Length,
+    Substring,
+    IndexOf,
+    IndexOfFrom,
+    LastIndexOf,
+    ToLower,
+    ToUpper,
+    Trim,
+    Split,
+    Replace,
+    ToInt,
+    ToFloat,
+    ToVector,
+    ToType,
+    // Math
+    RandomInt,
+    RandomIntInclusive,
+    RandomFloat,
+    RandomFloatInclusive,
+    RandomFloat01,
+    AbsInt,
+    AbsFloat,
+    Min,
+    Max,
+    Clamp,
+    Floor,
+    Ceil,
+    Round,
+    Sqrt,
+    Pow,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Lerp,
+    // Vector
+    Distance,
+    DistanceSq,
+    Distance2D,
+    Dot,
+    LengthSq,
+    Normalized,
+    Normalize,
+    // CGame
+    GetWorld,
+    GetCallQueue,
+    GetMission,
+    GetTime,
+    GetTickTime,
+    IsServer,
+    IsDedicatedServer,
+    IsMultiplayer,
+    IsClient,
+    CreateRandomPlayer,
+    GetWorldName,
+    CreatePlayer,
+    SelectPlayer,
+    CreateObject,
+    CreateObjectEx,
+    ObjectDelete,
+    GetPlayers,
+    ConfigIsExisting,
+    ConfigGetInt,
+    ConfigGetText,
+    // World
+    GetDate,
+    SetDate,
+    // Hive
+    InitOffline,
+    InitOnline,
+    InitSandbox,
+    // CEApi
+    CountTotal,
+    ExportProxyData,
+    ExportClusterData,
+    AvoidPlayer,
+    RadiusLifetimeReset,
+    // RPCManager
+    AddRpc,
+    SendRpc,
+    // CallQueue
+    CallLater,
+    CallLaterByName,
+    RemoveByName,
+    // Inventory / Player / Item / GameEntity
+    GetInventory,
+    CreateInInventory,
+    CreateAttachment,
+    FindAttachmentBySlotName,
+    RemoveAllItems,
+    SetHealth,
+    SetHealth01,
+    GetHealth,
+    GetHealth01,
+    SetPosition,
+    GetPosition,
+    SetOrientation,
+    GetOrientation,
+    SetQuickBarEntityShortcut,
+    GetIdentity,
+    MessageStatus,
+    MessageAction,
+    MessageFriendly,
+    MessageImportant,
+    GetType,
+    IsAlive,
+    SetAllowDamage,
+    GetAllowDamage,
+    // Identity
+    GetId,
+    GetPlainId,
+    GetName,
+    GetPlayerId,
+    // ParamsReadContext
+    Read,
+}
+
+impl MethodBuiltinKind {
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name {
+            "Type" => Self::Type,
+            "IsInherited" => Self::IsInherited,
+            "IsKindOf" => Self::IsKindOf,
+            "ToString" => Self::ToString,
+            "CastTo" => Self::CastTo,
+            "Cast" => Self::Cast,
+            "Spawn" => Self::Spawn,
+            "Format" => Self::Format,
+            "Insert" => Self::Insert,
+            "InsertAt" => Self::InsertAt,
+            "InsertArray" => Self::InsertArray,
+            "Count" => Self::Count,
+            "Get" => Self::Get,
+            "Set" => Self::Set,
+            "Remove" => Self::Remove,
+            "RemoveOrdered" => Self::RemoveOrdered,
+            "RemoveItem" => Self::RemoveItem,
+            "Find" => Self::Find,
+            "Contains" => Self::Contains,
+            "Clear" => Self::Clear,
+            "GetRandomIndex" => Self::GetRandomIndex,
+            "GetRandomElement" => Self::GetRandomElement,
+            "Sort" => Self::Sort,
+            "Invert" => Self::Invert,
+            "Resize" => Self::Resize,
+            "Copy" => Self::Copy,
+            "RemoveElement" => Self::RemoveElement,
+            "GetKey" => Self::GetKey,
+            "GetElement" => Self::GetElement,
+            "GetKeyArray" => Self::GetKeyArray,
+            "GetValueArray" => Self::GetValueArray,
+            "Length" => Self::Length,
+            "Substring" => Self::Substring,
+            "IndexOf" => Self::IndexOf,
+            "IndexOfFrom" => Self::IndexOfFrom,
+            "LastIndexOf" => Self::LastIndexOf,
+            "ToLower" => Self::ToLower,
+            "ToUpper" => Self::ToUpper,
+            "Trim" => Self::Trim,
+            "Split" => Self::Split,
+            "Replace" => Self::Replace,
+            "ToInt" => Self::ToInt,
+            "ToFloat" => Self::ToFloat,
+            "ToVector" => Self::ToVector,
+            "ToType" => Self::ToType,
+            "RandomInt" => Self::RandomInt,
+            "RandomIntInclusive" => Self::RandomIntInclusive,
+            "RandomFloat" => Self::RandomFloat,
+            "RandomFloatInclusive" => Self::RandomFloatInclusive,
+            "RandomFloat01" => Self::RandomFloat01,
+            "AbsInt" => Self::AbsInt,
+            "AbsFloat" => Self::AbsFloat,
+            "Min" => Self::Min,
+            "Max" => Self::Max,
+            "Clamp" => Self::Clamp,
+            "Floor" => Self::Floor,
+            "Ceil" => Self::Ceil,
+            "Round" => Self::Round,
+            "Sqrt" => Self::Sqrt,
+            "Pow" => Self::Pow,
+            "Sin" => Self::Sin,
+            "Cos" => Self::Cos,
+            "Tan" => Self::Tan,
+            "Asin" => Self::Asin,
+            "Acos" => Self::Acos,
+            "Atan" => Self::Atan,
+            "Atan2" => Self::Atan2,
+            "Lerp" => Self::Lerp,
+            "Distance" => Self::Distance,
+            "DistanceSq" => Self::DistanceSq,
+            "Distance2D" => Self::Distance2D,
+            "Dot" => Self::Dot,
+            "LengthSq" => Self::LengthSq,
+            "Normalized" => Self::Normalized,
+            "Normalize" => Self::Normalize,
+            "GetWorld" => Self::GetWorld,
+            "GetCallQueue" => Self::GetCallQueue,
+            "GetMission" => Self::GetMission,
+            "GetTime" => Self::GetTime,
+            "GetTickTime" => Self::GetTickTime,
+            "IsServer" => Self::IsServer,
+            "IsDedicatedServer" => Self::IsDedicatedServer,
+            "IsMultiplayer" => Self::IsMultiplayer,
+            "IsClient" => Self::IsClient,
+            "CreateRandomPlayer" => Self::CreateRandomPlayer,
+            "GetWorldName" => Self::GetWorldName,
+            "CreatePlayer" => Self::CreatePlayer,
+            "SelectPlayer" => Self::SelectPlayer,
+            "CreateObject" => Self::CreateObject,
+            "CreateObjectEx" => Self::CreateObjectEx,
+            "ObjectDelete" => Self::ObjectDelete,
+            "GetPlayers" => Self::GetPlayers,
+            "ConfigIsExisting" => Self::ConfigIsExisting,
+            "ConfigGetInt" => Self::ConfigGetInt,
+            "ConfigGetText" => Self::ConfigGetText,
+            "GetDate" => Self::GetDate,
+            "SetDate" => Self::SetDate,
+            "InitOffline" => Self::InitOffline,
+            "InitOnline" => Self::InitOnline,
+            "InitSandbox" => Self::InitSandbox,
+            "CountTotal" => Self::CountTotal,
+            "ExportProxyData" => Self::ExportProxyData,
+            "ExportClusterData" => Self::ExportClusterData,
+            "AvoidPlayer" => Self::AvoidPlayer,
+            "RadiusLifetimeReset" => Self::RadiusLifetimeReset,
+            "AddRPC" => Self::AddRpc,
+            "SendRPC" => Self::SendRpc,
+            "CallLater" => Self::CallLater,
+            "CallLaterByName" => Self::CallLaterByName,
+            "RemoveByName" => Self::RemoveByName,
+            "GetInventory" => Self::GetInventory,
+            "CreateInInventory" => Self::CreateInInventory,
+            "CreateAttachment" => Self::CreateAttachment,
+            "FindAttachmentBySlotName" => Self::FindAttachmentBySlotName,
+            "RemoveAllItems" => Self::RemoveAllItems,
+            "SetHealth" => Self::SetHealth,
+            "SetHealth01" => Self::SetHealth01,
+            "GetHealth" => Self::GetHealth,
+            "GetHealth01" => Self::GetHealth01,
+            "SetPosition" => Self::SetPosition,
+            "GetPosition" => Self::GetPosition,
+            "SetOrientation" => Self::SetOrientation,
+            "GetOrientation" => Self::GetOrientation,
+            "SetQuickBarEntityShortcut" => Self::SetQuickBarEntityShortcut,
+            "GetIdentity" => Self::GetIdentity,
+            "MessageStatus" => Self::MessageStatus,
+            "MessageAction" => Self::MessageAction,
+            "MessageFriendly" => Self::MessageFriendly,
+            "MessageImportant" => Self::MessageImportant,
+            "GetType" => Self::GetType,
+            "IsAlive" => Self::IsAlive,
+            "SetAllowDamage" => Self::SetAllowDamage,
+            "GetAllowDamage" => Self::GetAllowDamage,
+            "GetId" => Self::GetId,
+            "GetPlainId" => Self::GetPlainId,
+            "GetName" => Self::GetName,
+            "GetPlayerId" => Self::GetPlayerId,
+            "Read" => Self::Read,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn may_need_lvals(self) -> bool {
+        matches!(
+            self,
+            Self::CastTo
+                | Self::GetDate
+                | Self::Read
+                | Self::Split
+                | Self::GetWorldName
+                | Self::GetPlayers
+        )
+    }
+
+    #[inline]
+    pub(crate) fn mutates_receiver(self) -> bool {
+        matches!(
+            self,
+            Self::ToLower | Self::ToUpper | Self::Replace | Self::Normalize
+        )
+    }
+}
+
 /// Static constants on `Math` and `vector`.
-pub(crate) fn eval_static_property(receiver: Val, member: &str) -> Option<Val> {
+#[inline]
+pub(crate) fn eval_static_property(receiver: Val, prop: StaticPropKind) -> Option<Val> {
+    if prop == StaticPropKind::None {
+        return None;
+    }
     match receiver {
-        Val::Builtin(BuiltinRef::Math) => match member {
-            "PI" => Some(Val::Float(std::f64::consts::PI)),
-            "PI2" => Some(Val::Float(std::f64::consts::TAU)),
-            "PI_HALF" => Some(Val::Float(std::f64::consts::FRAC_PI_2)),
-            "DEG2RAD" => Some(Val::Float(std::f64::consts::PI / 180.0)),
-            "RAD2DEG" => Some(Val::Float(180.0 / std::f64::consts::PI)),
+        Val::Builtin(BuiltinRef::Math) => match prop {
+            StaticPropKind::Pi => Some(Val::Float(std::f64::consts::PI)),
+            StaticPropKind::Pi2 => Some(Val::Float(std::f64::consts::TAU)),
+            StaticPropKind::PiHalf => Some(Val::Float(std::f64::consts::FRAC_PI_2)),
+            StaticPropKind::Deg2Rad => Some(Val::Float(std::f64::consts::PI / 180.0)),
+            StaticPropKind::Rad2Deg => Some(Val::Float(180.0 / std::f64::consts::PI)),
             _ => None,
         },
-        Val::Builtin(BuiltinRef::VectorNs) => match member {
-            "Zero" => Some(Val::Vec3([0.0, 0.0, 0.0])),
-            "Up" => Some(Val::Vec3([0.0, 1.0, 0.0])),
-            "Forward" => Some(Val::Vec3([0.0, 0.0, 1.0])),
-            "Aside" => Some(Val::Vec3([1.0, 0.0, 0.0])),
+        Val::Builtin(BuiltinRef::VectorNs) => match prop {
+            StaticPropKind::Zero => Some(Val::Vec3([0.0, 0.0, 0.0])),
+            StaticPropKind::Up => Some(Val::Vec3([0.0, 1.0, 0.0])),
+            StaticPropKind::Forward => Some(Val::Vec3([0.0, 0.0, 1.0])),
+            StaticPropKind::Aside => Some(Val::Vec3([1.0, 0.0, 0.0])),
             _ => None,
         },
         _ => None,
@@ -44,37 +467,38 @@ pub(crate) fn eval_static_property(receiver: Val, member: &str) -> Option<Val> {
 /// Evaluates global built-in functions (`GetGame`, `GetHive`, `CreateHive`, `GetCEApi`,
 /// `GetRPCManager`, `Vector`, `CastTo`, `Print`, `PrintFormat`, `String`, etc.).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn eval_global_builtin(
     vm: &mut VmCore,
-    name_id: StrId,
+    kind: GlobalBuiltinKind,
     args: &[Val],
     arg_lvalues: &[Option<LValue>],
-    arg_types: &[Option<String>],
-    locals: &mut [Val],
+    arg_exprs: &[RExpr],
+    fenv: &FrameEnv<'_>,
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
-    let name = interner.get(name_id);
-    match name {
-        "GetGame" => Ok(Some(Val::Builtin(BuiltinRef::Game))),
-        "CreateHive" | "GetHive" => Ok(Some(Val::Builtin(BuiltinRef::Hive))),
-        "GetCEApi" => Ok(Some(Val::Builtin(BuiltinRef::CeApi))),
-        "GetRPCManager" => Ok(Some(Val::Builtin(BuiltinRef::RpcManager))),
-        "Vector" => {
+    match kind {
+        GlobalBuiltinKind::None => Ok(None),
+        GlobalBuiltinKind::GetGame => Ok(Some(Val::Builtin(BuiltinRef::Game))),
+        GlobalBuiltinKind::GetHive => Ok(Some(Val::Builtin(BuiltinRef::Hive))),
+        GlobalBuiltinKind::GetCeApi => Ok(Some(Val::Builtin(BuiltinRef::CeApi))),
+        GlobalBuiltinKind::GetRpcManager => Ok(Some(Val::Builtin(BuiltinRef::RpcManager))),
+        GlobalBuiltinKind::Vector => {
             let x = args.first().map_or(0.0, |v| v.as_f64()) as f32;
             let y = args.get(1).map_or(0.0, |v| v.as_f64()) as f32;
             let z = args.get(2).map_or(0.0, |v| v.as_f64()) as f32;
             Ok(Some(Val::Vec3([x, y, z])))
         }
-        "String" => {
+        GlobalBuiltinKind::StringFn => {
             let s = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
                 .unwrap_or_default();
             Ok(Some(vm.push_dyn_str(s)))
         }
-        "Print" => {
+        GlobalBuiltinKind::Print => {
             if ctx.print_log.len() < MAX_VM_PRINT_LINES {
                 let msg = args
                     .first()
@@ -84,12 +508,12 @@ pub(crate) fn eval_global_builtin(
             }
             Ok(Some(Val::Null))
         }
-        "PrintFormat" => {
+        GlobalBuiltinKind::PrintFormat => {
             if ctx.print_log.len() < MAX_VM_PRINT_LINES {
                 let fmt = args
                     .first()
-                    .map(|v| vm.val_to_string(*v, interner, program))
-                    .unwrap_or_default();
+                    .map(|v| vm.val_to_cow_str(*v, interner, program))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
                 let rendered = format_enforce_string(
                     &fmt,
                     args.get(1..).unwrap_or(&[]),
@@ -101,25 +525,25 @@ pub(crate) fn eval_global_builtin(
             }
             Ok(Some(Val::Null))
         }
-        "CastTo" => Ok(Some(perform_cast_to(
+        GlobalBuiltinKind::CastTo => Ok(Some(perform_cast_to(
             vm,
             None,
             args,
             arg_lvalues,
-            arg_types,
-            locals,
+            arg_exprs,
+            fenv,
             program,
             interner,
         ))),
-        "SendRPC" => {
+        GlobalBuiltinKind::SendRpc => {
             record_send_rpc(vm, args, interner, program, ctx);
             Ok(Some(Val::Null))
         }
-        "typename" => {
+        GlobalBuiltinKind::Typename => {
             let s = args
                 .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
+                .map(|v| vm.val_to_cow_str(*v, interner, program))
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
             Ok(Some(
                 program
                     .lookup_class(&s)
@@ -127,147 +551,180 @@ pub(crate) fn eval_global_builtin(
                     .unwrap_or(Val::Null),
             ))
         }
-        _ => Ok(None),
     }
 }
 
 /// Evaluates built-in methods on containers, primitives, namespaces, and engine objects.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn eval_method_builtin(
     vm: &mut VmCore,
     receiver: Val,
     recv_lvalue: Option<&LValue>,
     method_id: StrId,
+    method_kind: MethodBuiltinKind,
     args: &[Val],
     arg_lvalues: &[Option<LValue>],
-    arg_types: &[Option<String>],
+    arg_exprs: &[RExpr],
     is_stmt_expr: bool,
-    locals: &mut [Val],
+    fenv: &FrameEnv<'_>,
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
-    let method = interner.get(method_id);
-
-    // Universal reflection methods available on any object / handle
-    match method {
-        "Type" if !matches!(receiver, Val::ClassType(_)) => {
-            return Ok(Some(
-                vm.val_runtime_class(receiver, program)
-                    .map(Val::ClassType)
-                    .unwrap_or(Val::Null),
+    if method_kind == MethodBuiltinKind::None {
+        if matches!(receiver, Val::Builtin(BuiltinRef::CeApi)) {
+            return Ok(eval_ce_api_method(
+                vm,
+                interner.get(method_id),
+                method_kind,
+                args,
+                interner,
+                program,
+                ctx,
             ));
         }
-        "IsInherited" => {
-            let src_cid = match receiver {
-                Val::ClassType(cid) => Some(cid),
-                other => vm.val_runtime_class(other, program),
-            };
-            let target_cid = match args.first().copied() {
-                Some(Val::ClassType(cid)) => Some(cid),
-                Some(other) => {
-                    let s = vm.val_to_string(other, interner, program);
-                    program.lookup_class(&s)
-                }
-                None => None,
-            };
-            let res = match (src_cid, target_cid) {
-                (Some(s), Some(t)) => program.is_subclass_of(s, t),
-                _ => false,
-            };
-            return Ok(Some(Val::Bool(res)));
-        }
-        "IsKindOf" => {
-            let target_name = args
-                .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            let mut matched = false;
-            if let (Some(src_cid), Some(tgt_cid)) = (
-                vm.val_runtime_class(receiver, program),
-                program.lookup_class(&target_name),
-            ) {
-                matched = program.is_subclass_of(src_cid, tgt_cid);
+        return Ok(None);
+    }
+
+    // Universal reflection methods available on any object / handle (single range check for non-reflection calls)
+    if (method_kind as u8) <= (MethodBuiltinKind::IsKindOf as u8) {
+        match method_kind {
+            MethodBuiltinKind::Type if !matches!(receiver, Val::ClassType(_)) => {
+                return Ok(Some(
+                    vm.val_runtime_class(receiver, program)
+                        .map(Val::ClassType)
+                        .unwrap_or(Val::Null),
+                ));
             }
-            if !matched {
-                if let Val::Obj(oid) = receiver
-                    && let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get(oid.0 as usize)
-                {
-                    matched = e.classname.eq_ignore_ascii_case(&target_name);
-                } else if let Val::Builtin(BuiltinRef::StaticItem(id)) = receiver {
-                    matched = interner.get(id).eq_ignore_ascii_case(&target_name);
-                } else if let Val::Builtin(BuiltinRef::DynItem(idx)) = receiver {
-                    matched = vm
-                        .get_dyn_str(idx)
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&target_name));
-                }
+            MethodBuiltinKind::IsInherited => {
+                let src_cid = match receiver {
+                    Val::ClassType(cid) => Some(cid),
+                    other => vm.val_runtime_class(other, program),
+                };
+                let target_cid = match args.first().copied() {
+                    Some(Val::ClassType(cid)) => Some(cid),
+                    Some(other) => {
+                        let s = vm.val_to_cow_str(other, interner, program);
+                        program.lookup_class(&s)
+                    }
+                    None => None,
+                };
+                let res = match (src_cid, target_cid) {
+                    (Some(s), Some(t)) => program.is_subclass_of(s, t),
+                    _ => false,
+                };
+                return Ok(Some(Val::Bool(res)));
             }
-            return Ok(Some(Val::Bool(matched)));
+            MethodBuiltinKind::IsKindOf => {
+                let target_name = args
+                    .first()
+                    .map(|v| vm.val_to_cow_str(*v, interner, program))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                let mut matched = false;
+                if let (Some(src_cid), Some(tgt_cid)) = (
+                    vm.val_runtime_class(receiver, program),
+                    program.lookup_class(&target_name),
+                ) {
+                    matched = program.is_subclass_of(src_cid, tgt_cid);
+                }
+                if !matched {
+                    if let Val::Obj(oid) = receiver
+                        && let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get(oid.0 as usize)
+                    {
+                        matched = e.classname.eq_ignore_ascii_case(&target_name);
+                    } else if let Val::Builtin(BuiltinRef::StaticItem(id)) = receiver {
+                        matched = interner.get(id).eq_ignore_ascii_case(&target_name);
+                    } else if let Val::Builtin(BuiltinRef::DynItem(idx)) = receiver {
+                        matched = vm
+                            .get_dyn_str(idx)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&target_name));
+                    }
+                }
+                return Ok(Some(Val::Bool(matched)));
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     // Dispatch by receiver kind
     match receiver {
-        Val::Int(_) | Val::Float(_) | Val::Bool(_) => match method {
-            "ToString" => {
-                let s = vm.val_to_string(receiver, interner, program);
-                Ok(Some(vm.push_dyn_str(s)))
-            }
-            _ => Ok(None),
-        },
-        Val::Builtin(BuiltinRef::Math) => Ok(eval_math_method(method, args, ctx)),
-        Val::Builtin(BuiltinRef::ClassNs) => match method {
-            "CastTo" => Ok(Some(perform_cast_to(
+        Val::Builtin(BuiltinRef::Inventory(owner)) => {
+            eval_inventory_method(vm, owner, method_kind, args, program, interner, ctx)
+        }
+        Val::Builtin(BuiltinRef::HookPlayer) => {
+            eval_hook_player_method(vm, method_kind, args, program, interner, ctx)
+        }
+        Val::Builtin(BuiltinRef::World) => Ok(eval_world_method(
+            vm,
+            method_kind,
+            args,
+            arg_lvalues,
+            fenv.local_base,
+            interner,
+            ctx,
+        )),
+        Val::Builtin(BuiltinRef::Game) => eval_game_method(
+            vm,
+            method_kind,
+            args,
+            arg_lvalues,
+            fenv.local_base,
+            program,
+            interner,
+            ctx,
+        ),
+        Val::Builtin(BuiltinRef::RpcManager) => Ok(eval_rpc_manager_method(
+            vm,
+            method_kind,
+            args,
+            interner,
+            program,
+            ctx,
+        )),
+        Val::Builtin(BuiltinRef::Math) => Ok(eval_math_method(method_kind, args, ctx)),
+        Val::Builtin(BuiltinRef::StaticItem(id)) => {
+            eval_fast_item_method(vm, Some(id), None, method_kind, args, program, interner, ctx)
+        }
+        Val::Builtin(BuiltinRef::DynItem(idx)) => {
+            eval_fast_item_method(vm, None, Some(idx), method_kind, args, program, interner, ctx)
+        }
+        Val::Builtin(BuiltinRef::Hive) => Ok(eval_hive_method(method_kind, ctx)),
+        Val::Builtin(BuiltinRef::CeApi) => Ok(eval_ce_api_method(
+            vm,
+            interner.get(method_id),
+            method_kind,
+            args,
+            interner,
+            program,
+            ctx,
+        )),
+        Val::Builtin(BuiltinRef::CallQueue) => {
+            Ok(eval_call_queue_method(vm, method_kind, args, interner, program))
+        }
+        Val::Builtin(BuiltinRef::HookIdentity) => {
+            Ok(eval_hook_identity_method(vm, method_kind, ctx))
+        }
+        Val::Builtin(BuiltinRef::ClassNs) => match method_kind {
+            MethodBuiltinKind::CastTo => Ok(Some(perform_cast_to(
                 vm,
                 None,
                 args,
                 arg_lvalues,
-                arg_types,
-                locals,
+                arg_exprs,
+                fenv,
                 program,
                 interner,
             ))),
-            "Cast" => Ok(Some(args.first().copied().unwrap_or(Val::Null))),
+            MethodBuiltinKind::Cast => Ok(Some(args.first().copied().unwrap_or(Val::Null))),
             _ => Ok(None),
         },
-        Val::ClassType(cid) => match method {
-            "CastTo" => Ok(Some(perform_cast_to(
-                vm,
-                Some(cid),
-                args,
-                arg_lvalues,
-                arg_types,
-                locals,
-                program,
-                interner,
-            ))),
-            "Cast" => {
-                let src = args.first().copied().unwrap_or(Val::Null);
-                if let Some(src_cid) = vm.val_runtime_class(src, program)
-                    && program.is_subclass_of(src_cid, cid)
-                {
-                    Ok(Some(src))
-                } else {
-                    Ok(Some(Val::Null))
-                }
-            }
-            "ToString" => {
-                let name = program
-                    .classes
-                    .get(cid.0 as usize)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default();
-                Ok(Some(vm.push_dyn_str(name)))
-            }
-            _ => Ok(None),
-        },
-        Val::Builtin(BuiltinRef::StringNs) => match method {
-            "Format" => {
+        Val::Builtin(BuiltinRef::StringNs) => match method_kind {
+            MethodBuiltinKind::Format => {
                 let fmt = args
                     .first()
-                    .map(|v| vm.val_to_string(*v, interner, program))
-                    .unwrap_or_default();
+                    .map(|v| vm.val_to_cow_str(*v, interner, program))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
                 let out = format_enforce_string(
                     &fmt,
                     args.get(1..).unwrap_or(&[]),
@@ -279,30 +736,74 @@ pub(crate) fn eval_method_builtin(
             }
             _ => Ok(None),
         },
-        Val::Builtin(BuiltinRef::VectorNs) => Ok(eval_vector_static(vm, method, args, interner)),
+        Val::Builtin(BuiltinRef::VectorNs) => {
+            Ok(eval_vector_static(vm, method_kind, args, interner))
+        }
+        Val::Int(_) | Val::Float(_) | Val::Bool(_) => match method_kind {
+            MethodBuiltinKind::ToString => {
+                let s = vm.val_to_string(receiver, interner, program);
+                Ok(Some(vm.push_dyn_str(s)))
+            }
+            _ => Ok(None),
+        },
+        Val::ClassType(cid) => match method_kind {
+            MethodBuiltinKind::CastTo => Ok(Some(perform_cast_to(
+                vm,
+                Some(cid),
+                args,
+                arg_lvalues,
+                arg_exprs,
+                fenv,
+                program,
+                interner,
+            ))),
+            MethodBuiltinKind::Cast => {
+                let src = args.first().copied().unwrap_or(Val::Null);
+                if let Some(src_cid) = vm.val_runtime_class(src, program)
+                    && program.is_subclass_of(src_cid, cid)
+                {
+                    Ok(Some(src))
+                } else {
+                    Ok(Some(Val::Null))
+                }
+            }
+            MethodBuiltinKind::ToString => {
+                let name = program
+                    .classes
+                    .get(cid.0 as usize)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                Ok(Some(vm.push_dyn_str(name)))
+            }
+            _ => Ok(None),
+        },
         Val::Vec3(v) => Ok(eval_vector_instance(
             vm,
             v,
             recv_lvalue,
-            method,
+            method_kind,
             args,
-            locals,
+            fenv.local_base,
             interner,
         )),
         Val::StaticStr(_) | Val::DynStr(_) => {
             // Allow vector methods on `"x y z"` vector strings as well!
             if matches!(
-                method,
-                "Normalized" | "Normalize" | "Distance" | "DistanceSq" | "Dot"
+                method_kind,
+                MethodBuiltinKind::Normalized
+                    | MethodBuiltinKind::Normalize
+                    | MethodBuiltinKind::Distance
+                    | MethodBuiltinKind::DistanceSq
+                    | MethodBuiltinKind::Dot
             ) && let Some(v) = vm.val_to_vec3(receiver, interner)
             {
                 return Ok(eval_vector_instance(
                     vm,
                     v,
                     recv_lvalue,
-                    method,
+                    method_kind,
                     args,
-                    locals,
+                    fenv.local_base,
                     interner,
                 ));
             }
@@ -310,48 +811,14 @@ pub(crate) fn eval_method_builtin(
                 vm,
                 receiver,
                 recv_lvalue,
-                method,
+                method_kind,
                 args,
                 arg_lvalues,
                 is_stmt_expr,
-                locals,
+                fenv.local_base,
                 program,
                 interner,
             )
-        }
-        Val::Builtin(BuiltinRef::Game) => {
-            eval_game_method(vm, method, args, arg_lvalues, locals, program, interner, ctx)
-        }
-        Val::Builtin(BuiltinRef::World) => {
-            Ok(eval_world_method(vm, method, args, arg_lvalues, locals, interner, ctx))
-        }
-        Val::Builtin(BuiltinRef::Hive) => Ok(eval_hive_method(method, ctx)),
-        Val::Builtin(BuiltinRef::CeApi) => Ok(eval_ce_api_method(vm, method, args, interner, program, ctx)),
-        Val::Builtin(BuiltinRef::RpcManager) => {
-            Ok(eval_rpc_manager_method(vm, method, args, interner, program, ctx))
-        }
-        Val::Builtin(BuiltinRef::CallQueue) => {
-            Ok(eval_call_queue_method(vm, method, args, interner, program))
-        }
-        Val::Builtin(BuiltinRef::Inventory(owner)) => {
-            eval_inventory_method(vm, owner, method, args, program, interner, ctx)
-        }
-        Val::Builtin(BuiltinRef::HookPlayer) => {
-            eval_hook_player_method(vm, method, args, program, interner, ctx)
-        }
-        Val::Builtin(BuiltinRef::HookIdentity) => {
-            Ok(eval_hook_identity_method(vm, method, ctx))
-        }
-        Val::Builtin(BuiltinRef::StaticItem(id)) => {
-            let item_name = interner.get(id).to_string();
-            eval_fast_item_method(vm, Some(id), &item_name, method, args, program, interner, ctx)
-        }
-        Val::Builtin(BuiltinRef::DynItem(idx)) => {
-            let item_name = vm
-                .get_dyn_str(idx)
-                .unwrap_or("item")
-                .to_string();
-            eval_fast_item_method(vm, None, &item_name, method, args, program, interner, ctx)
         }
         Val::Obj(oid) => {
             let tag = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
@@ -365,24 +832,24 @@ pub(crate) fn eval_method_builtin(
                 _ => 0,
             };
             match tag {
-                1 => eval_array_method(vm, oid, method, args, interner, program, ctx),
-                2 => eval_map_method(vm, oid, method, args, interner, program),
-                3 => eval_set_method(vm, oid, method, args, interner, program),
-                4 => eval_game_entity_method(vm, oid, method, args, program, interner, ctx),
-                5 => Ok(eval_identity_obj_method(vm, oid, method)),
+                1 => eval_array_method(vm, oid, method_kind, args, interner, program, ctx),
+                2 => eval_map_method(vm, oid, method_kind, args, interner, program),
+                3 => eval_set_method(vm, oid, method_kind, args, interner, program),
+                4 => eval_game_entity_method(vm, oid, method_kind, args, program, interner, ctx),
+                5 => Ok(eval_identity_obj_method(vm, oid, method_kind)),
                 6 => eval_params_read_ctx_method(
                     vm,
                     oid,
-                    method,
+                    method_kind,
                     args,
                     arg_lvalues,
-                    arg_types,
-                    locals,
+                    arg_exprs,
+                    fenv,
                     program,
                     interner,
                 ),
-                7 => match method {
-                    "GetType" => {
+                7 => match method_kind {
+                    MethodBuiltinKind::GetType => {
                         let name = vm
                             .val_runtime_class(Val::Obj(oid), program)
                             .map(|c| program.classes[c.0 as usize].name.clone())
@@ -394,7 +861,7 @@ pub(crate) fn eval_method_builtin(
                 _ => Ok(None),
             }
         }
-        _ => Ok(None),
+        Val::Null => Ok(None),
     }
 }
 
@@ -408,8 +875,8 @@ pub(crate) fn perform_cast_to(
     explicit_target: Option<ClassId>,
     args: &[Val],
     arg_lvalues: &[Option<LValue>],
-    arg_types: &[Option<String>],
-    locals: &mut [Val],
+    arg_exprs: &[RExpr],
+    fenv: &FrameEnv<'_>,
     program: &RuntimeProgram,
     interner: &StringInterner,
 ) -> Val {
@@ -418,14 +885,14 @@ pub(crate) fn perform_cast_to(
 
     if src == Val::Null {
         if let Some(lv) = dst_lval {
-            vm.write_lvalue(lv, Val::Null, locals, interner);
+            vm.write_lvalue(lv, Val::Null, fenv.local_base, interner);
         }
         return Val::Bool(false);
     }
 
-    let declared_target_cid = arg_types
+    let declared_target_cid = arg_exprs
         .first()
-        .and_then(Option::as_deref)
+        .and_then(|e| infer_expr_type(e, fenv.local_types, fenv.frame, program))
         .filter(|t| !t.is_empty() && *t != "auto" && *t != "Class")
         .and_then(|t| program.lookup_class(t));
 
@@ -445,7 +912,7 @@ pub(crate) fn perform_cast_to(
     };
 
     if let Some(lv) = dst_lval {
-        vm.write_lvalue(lv, if ok { src } else { Val::Null }, locals, interner);
+        vm.write_lvalue(lv, if ok { src } else { Val::Null }, fenv.local_base, interner);
     }
     Val::Bool(ok)
 }
@@ -457,14 +924,14 @@ pub(crate) fn perform_cast_to(
 fn eval_array_method(
     vm: &mut VmCore,
     oid: ObjId,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
     program: &RuntimeProgram,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "Insert" => {
+        MethodBuiltinKind::Insert => {
             let val = args.first().copied().unwrap_or(Val::Null);
             let idx = if let Some(Some(HeapObject::Array { items, .. })) =
                 vm.heap.get_mut(oid.0 as usize)
@@ -481,7 +948,7 @@ fn eval_array_method(
             };
             Ok(Some(Val::Int(idx)))
         }
-        "InsertAt" => {
+        MethodBuiltinKind::InsertAt => {
             let val = args.first().copied().unwrap_or(Val::Null);
             let raw_idx = args.get(1).map_or(0, |v| v.as_i64());
             let idx = if let Some(Some(HeapObject::Array { items, .. })) =
@@ -499,7 +966,7 @@ fn eval_array_method(
             };
             Ok(Some(Val::Int(idx)))
         }
-        "InsertArray" => {
+        MethodBuiltinKind::InsertArray => {
             let other_items: Vec<Val> = match args.first().copied() {
                 Some(Val::Obj(other_id)) => {
                     match vm.heap.get(other_id.0 as usize).and_then(Option::as_ref) {
@@ -515,14 +982,14 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "Count" => {
+        MethodBuiltinKind::Count => {
             let len = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Array { items, .. }) => items.len() as i64,
                 _ => 0,
             };
             Ok(Some(Val::Int(len)))
         }
-        "Get" => {
+        MethodBuiltinKind::Get => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             let out = if i >= 0
                 && let Some(Some(HeapObject::Array { items, .. })) = vm.heap.get(oid.0 as usize)
@@ -533,7 +1000,7 @@ fn eval_array_method(
             };
             Ok(Some(out))
         }
-        "Set" => {
+        MethodBuiltinKind::Set => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             let val = args.get(1).copied().unwrap_or(Val::Null);
             if i >= 0
@@ -545,7 +1012,7 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "Remove" => {
+        MethodBuiltinKind::Remove => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             if i >= 0
                 && let Some(Some(HeapObject::Array { items, .. })) =
@@ -556,7 +1023,7 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "RemoveOrdered" => {
+        MethodBuiltinKind::RemoveOrdered => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             if i >= 0
                 && let Some(Some(HeapObject::Array { items, .. })) =
@@ -567,15 +1034,14 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "RemoveItem" => {
+        MethodBuiltinKind::RemoveItem => {
             let needle = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Array { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let found = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Array { items, .. }) => items
+                    .iter()
+                    .position(|&v| vm.values_equal(v, needle, interner, program)),
+                _ => None,
             };
-            let found = snapshot
-                .iter()
-                .position(|&v| vm.values_equal(v, needle, interner, program));
             if let Some(pos) = found
                 && let Some(Some(HeapObject::Array { items, .. })) =
                     vm.heap.get_mut(oid.0 as usize)
@@ -585,37 +1051,35 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "Find" => {
+        MethodBuiltinKind::Find => {
             let needle = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Array { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let pos = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Array { items, .. }) => items
+                    .iter()
+                    .position(|&v| vm.values_equal(v, needle, interner, program))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1),
+                _ => -1,
             };
-            let pos = snapshot
-                .iter()
-                .position(|&v| vm.values_equal(v, needle, interner, program))
-                .map(|i| i as i64)
-                .unwrap_or(-1);
             Ok(Some(Val::Int(pos)))
         }
-        "Contains" => {
+        MethodBuiltinKind::Contains => {
             let needle = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Array { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let found = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Array { items, .. }) => items
+                    .iter()
+                    .any(|&v| vm.values_equal(v, needle, interner, program)),
+                _ => false,
             };
-            let found = snapshot
-                .iter()
-                .any(|&v| vm.values_equal(v, needle, interner, program));
             Ok(Some(Val::Bool(found)))
         }
-        "Clear" => {
+        MethodBuiltinKind::Clear => {
             if let Some(Some(HeapObject::Array { items, .. })) = vm.heap.get_mut(oid.0 as usize) {
                 items.clear();
             }
             Ok(Some(Val::Null))
         }
-        "GetRandomIndex" => {
+        MethodBuiltinKind::GetRandomIndex => {
             let len = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Array { items, .. }) => items.len(),
                 _ => 0,
@@ -626,7 +1090,7 @@ fn eval_array_method(
                 Ok(Some(Val::Int(ctx.random_int(0, len as i64))))
             }
         }
-        "GetRandomElement" => {
+        MethodBuiltinKind::GetRandomElement => {
             let len = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Array { items, .. }) => items.len(),
                 _ => 0,
@@ -644,7 +1108,7 @@ fn eval_array_method(
                 Ok(Some(out))
             }
         }
-        "Sort" => {
+        MethodBuiltinKind::Sort => {
             let reverse = args
                 .first()
                 .is_some_and(|v| vm.val_is_truthy(*v, interner));
@@ -661,13 +1125,13 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "Invert" => {
+        MethodBuiltinKind::Invert => {
             if let Some(Some(HeapObject::Array { items, .. })) = vm.heap.get_mut(oid.0 as usize) {
                 items.reverse();
             }
             Ok(Some(Val::Null))
         }
-        "Resize" => {
+        MethodBuiltinKind::Resize => {
             let new_len = (args.first().map_or(0, |v| v.as_i64()).max(0) as usize)
                 .min(MAX_CONTAINER_LEN);
             if let Some(Some(HeapObject::Array { elem_type, items })) =
@@ -678,7 +1142,7 @@ fn eval_array_method(
             }
             Ok(Some(Val::Null))
         }
-        "Copy" => {
+        MethodBuiltinKind::Copy => {
             if let Some(&Val::Obj(src_id)) = args.first() {
                 let copied = match vm.heap.get(src_id.0 as usize).and_then(Option::as_ref) {
                     Some(HeapObject::Array { items, .. }) => items.clone(),
@@ -723,9 +1187,9 @@ fn compare_vals(
         | (_, Val::StaticStr(_))
         | (Val::DynStr(_), _)
         | (_, Val::DynStr(_)) => {
-            let sa = vm.val_to_string(a, interner, program);
-            let sb = vm.val_to_string(b, interner, program);
-            sa.cmp(&sb)
+            let sa = vm.val_to_cow_str(a, interner, program);
+            let sb = vm.val_to_cow_str(b, interner, program);
+            sa.as_ref().cmp(sb.as_ref())
         }
         (Val::Bool(x), Val::Bool(y)) => x.cmp(&y),
         _ => Ordering::Equal,
@@ -735,13 +1199,13 @@ fn compare_vals(
 fn eval_map_method(
     vm: &mut VmCore,
     oid: ObjId,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
     _program: &RuntimeProgram,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "Insert" => {
+        MethodBuiltinKind::Insert => {
             let k = vm.val_to_map_key(args.first().copied().unwrap_or(Val::Null), interner);
             let v = args.get(1).copied().unwrap_or(Val::Null);
             let inserted = if let Some(Some(HeapObject::Map { entries, .. })) =
@@ -758,7 +1222,7 @@ fn eval_map_method(
             };
             Ok(Some(Val::Bool(inserted)))
         }
-        "Set" => {
+        MethodBuiltinKind::Set => {
             let k = vm.val_to_map_key(args.first().copied().unwrap_or(Val::Null), interner);
             let v = args.get(1).copied().unwrap_or(Val::Null);
             if let Some(Some(HeapObject::Map { entries, .. })) = vm.heap.get_mut(oid.0 as usize) {
@@ -770,7 +1234,7 @@ fn eval_map_method(
             }
             Ok(Some(Val::Null))
         }
-        "Get" => {
+        MethodBuiltinKind::Get => {
             let k = vm.val_to_map_key(args.first().copied().unwrap_or(Val::Null), interner);
             let out = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Map {
@@ -784,7 +1248,7 @@ fn eval_map_method(
             };
             Ok(Some(out))
         }
-        "Contains" => {
+        MethodBuiltinKind::Contains => {
             let k = vm.val_to_map_key(args.first().copied().unwrap_or(Val::Null), interner);
             let has = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Map { entries, .. }) => entries.iter().any(|(ek, _)| *ek == k),
@@ -792,7 +1256,7 @@ fn eval_map_method(
             };
             Ok(Some(Val::Bool(has)))
         }
-        "Remove" => {
+        MethodBuiltinKind::Remove => {
             let k = vm.val_to_map_key(args.first().copied().unwrap_or(Val::Null), interner);
             if let Some(Some(HeapObject::Map { entries, .. })) = vm.heap.get_mut(oid.0 as usize)
                 && let Some(pos) = entries.iter().position(|(ek, _)| *ek == k)
@@ -801,7 +1265,7 @@ fn eval_map_method(
             }
             Ok(Some(Val::Null))
         }
-        "RemoveElement" => {
+        MethodBuiltinKind::RemoveElement => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             if i >= 0
                 && let Some(Some(HeapObject::Map { entries, .. })) =
@@ -812,20 +1276,20 @@ fn eval_map_method(
             }
             Ok(Some(Val::Null))
         }
-        "Count" => {
+        MethodBuiltinKind::Count => {
             let n = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Map { entries, .. }) => entries.len() as i64,
                 _ => 0,
             };
             Ok(Some(Val::Int(n)))
         }
-        "Clear" => {
+        MethodBuiltinKind::Clear => {
             if let Some(Some(HeapObject::Map { entries, .. })) = vm.heap.get_mut(oid.0 as usize) {
                 entries.clear();
             }
             Ok(Some(Val::Null))
         }
-        "GetKey" => {
+        MethodBuiltinKind::GetKey => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             let key_opt = if i >= 0
                 && let Some(Some(HeapObject::Map { entries, .. })) = vm.heap.get(oid.0 as usize)
@@ -840,7 +1304,7 @@ fn eval_map_method(
                     .unwrap_or(Val::Null),
             ))
         }
-        "GetElement" => {
+        MethodBuiltinKind::GetElement => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             let out = if i >= 0
                 && let Some(Some(HeapObject::Map { entries, .. })) = vm.heap.get(oid.0 as usize)
@@ -851,7 +1315,7 @@ fn eval_map_method(
             };
             Ok(Some(out))
         }
-        "GetKeyArray" => {
+        MethodBuiltinKind::GetKeyArray => {
             let (key_type, keys): (String, Vec<MapKey>) =
                 match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                     Some(HeapObject::Map {
@@ -879,7 +1343,7 @@ fn eval_map_method(
             vm.truncate_roots(root_mark);
             res
         }
-        "GetValueArray" => {
+        MethodBuiltinKind::GetValueArray => {
             let (val_type, items): (String, Vec<Val>) =
                 match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                     Some(HeapObject::Map {
@@ -900,22 +1364,21 @@ fn eval_map_method(
 fn eval_set_method(
     vm: &mut VmCore,
     oid: ObjId,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
     program: &RuntimeProgram,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "Insert" => {
+        MethodBuiltinKind::Insert => {
             let val = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Set { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let exists = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Set { items, .. }) => items
+                    .iter()
+                    .any(|&v| vm.values_equal(v, val, interner, program)),
+                _ => false,
             };
-            if snapshot
-                .iter()
-                .any(|&v| vm.values_equal(v, val, interner, program))
-            {
+            if exists {
                 return Ok(Some(Val::Int(-1)));
             }
             let idx = if let Some(Some(HeapObject::Set { items, .. })) =
@@ -933,7 +1396,7 @@ fn eval_set_method(
             };
             Ok(Some(Val::Int(idx)))
         }
-        "Remove" => {
+        MethodBuiltinKind::Remove => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             if i >= 0
                 && let Some(Some(HeapObject::Set { items, .. })) = vm.heap.get_mut(oid.0 as usize)
@@ -943,15 +1406,15 @@ fn eval_set_method(
             }
             Ok(Some(Val::Null))
         }
-        "RemoveItem" => {
+        MethodBuiltinKind::RemoveItem => {
             let needle = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Set { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let found = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Set { items, .. }) => items
+                    .iter()
+                    .position(|&v| vm.values_equal(v, needle, interner, program)),
+                _ => None,
             };
-            if let Some(pos) = snapshot
-                .iter()
-                .position(|&v| vm.values_equal(v, needle, interner, program))
+            if let Some(pos) = found
                 && let Some(Some(HeapObject::Set { items, .. })) = vm.heap.get_mut(oid.0 as usize)
                 && pos < items.len()
             {
@@ -959,44 +1422,42 @@ fn eval_set_method(
             }
             Ok(Some(Val::Null))
         }
-        "Find" => {
+        MethodBuiltinKind::Find => {
             let needle = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Set { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let pos = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Set { items, .. }) => items
+                    .iter()
+                    .position(|&v| vm.values_equal(v, needle, interner, program))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1),
+                _ => -1,
             };
-            let pos = snapshot
-                .iter()
-                .position(|&v| vm.values_equal(v, needle, interner, program))
-                .map(|i| i as i64)
-                .unwrap_or(-1);
             Ok(Some(Val::Int(pos)))
         }
-        "Contains" => {
+        MethodBuiltinKind::Contains => {
             let needle = args.first().copied().unwrap_or(Val::Null);
-            let snapshot = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                Some(HeapObject::Set { items, .. }) => items.clone(),
-                _ => Vec::new(),
+            let found = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Set { items, .. }) => items
+                    .iter()
+                    .any(|&v| vm.values_equal(v, needle, interner, program)),
+                _ => false,
             };
-            let found = snapshot
-                .iter()
-                .any(|&v| vm.values_equal(v, needle, interner, program));
             Ok(Some(Val::Bool(found)))
         }
-        "Count" => {
+        MethodBuiltinKind::Count => {
             let n = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::Set { items, .. }) => items.len() as i64,
                 _ => 0,
             };
             Ok(Some(Val::Int(n)))
         }
-        "Clear" => {
+        MethodBuiltinKind::Clear => {
             if let Some(Some(HeapObject::Set { items, .. })) = vm.heap.get_mut(oid.0 as usize) {
                 items.clear();
             }
             Ok(Some(Val::Null))
         }
-        "Get" => {
+        MethodBuiltinKind::Get => {
             let i = args.first().map_or(-1, |v| v.as_i64());
             let out = if i >= 0
                 && let Some(Some(HeapObject::Set { items, .. })) = vm.heap.get(oid.0 as usize)
@@ -1020,116 +1481,176 @@ fn eval_string_method(
     vm: &mut VmCore,
     receiver: Val,
     recv_lvalue: Option<&LValue>,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     arg_lvalues: &[Option<LValue>],
     is_stmt_expr: bool,
-    locals: &mut [Val],
+    local_base: usize,
     program: &RuntimeProgram,
     interner: &StringInterner,
 ) -> Result<Option<Val>, VmExecError> {
-    let s = vm.val_to_string(receiver, interner, program);
     match method {
-        "Length" => Ok(Some(Val::Int(s.chars().count() as i64))),
-        "Substring" => {
+        MethodBuiltinKind::ToString => Ok(Some(receiver)),
+        MethodBuiltinKind::Length => {
+            let s = vm.get_str(receiver, interner).unwrap_or("");
+            let len = if s.is_ascii() {
+                s.len()
+            } else {
+                s.chars().count()
+            };
+            Ok(Some(Val::Int(len as i64)))
+        }
+        MethodBuiltinKind::Substring => {
             let start = args.first().map_or(0, |v| v.as_i64()).max(0) as usize;
-            let chars: Vec<char> = s.chars().collect();
-            if start >= chars.len() {
-                return Ok(Some(vm.push_dyn_str(String::new())));
-            }
-            let len = args
-                .get(1)
-                .map(|v| v.as_i64().max(0) as usize)
-                .unwrap_or(chars.len() - start);
-            let end = start.saturating_add(len).min(chars.len());
-            let sub: String = chars[start..end].iter().collect();
+            let sub = {
+                let s = vm.get_str(receiver, interner).unwrap_or("");
+                if s.is_ascii() {
+                    if start >= s.len() {
+                        String::new()
+                    } else {
+                        let len = args
+                            .get(1)
+                            .map(|v| v.as_i64().max(0) as usize)
+                            .unwrap_or(s.len() - start);
+                        let end = start.saturating_add(len).min(s.len());
+                        s[start..end].to_string()
+                    }
+                } else {
+                    let chars: Vec<char> = s.chars().collect();
+                    if start >= chars.len() {
+                        String::new()
+                    } else {
+                        let len = args
+                            .get(1)
+                            .map(|v| v.as_i64().max(0) as usize)
+                            .unwrap_or(chars.len() - start);
+                        let end = start.saturating_add(len).min(chars.len());
+                        chars[start..end].iter().collect()
+                    }
+                }
+            };
             Ok(Some(vm.push_dyn_str(sub)))
         }
-        "Contains" => {
+        MethodBuiltinKind::Contains => {
+            let s = vm.get_str(receiver, interner).unwrap_or("");
             let needle = args
                 .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            Ok(Some(Val::Bool(s.contains(&needle))))
+                .map(|v| vm.val_to_cow_str(*v, interner, program))
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            Ok(Some(Val::Bool(s.contains(needle.as_ref()))))
         }
-        "IndexOf" => {
+        MethodBuiltinKind::IndexOf => {
+            let s = vm.get_str(receiver, interner).unwrap_or("");
             let needle = args
                 .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
+                .map(|v| vm.val_to_cow_str(*v, interner, program))
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
             let pos = s
-                .find(&needle)
-                .map(|byte_idx| s[..byte_idx].chars().count() as i64)
+                .find(needle.as_ref())
+                .map(|byte_idx| {
+                    if s.is_ascii() {
+                        byte_idx as i64
+                    } else {
+                        s[..byte_idx].chars().count() as i64
+                    }
+                })
                 .unwrap_or(-1);
             Ok(Some(Val::Int(pos)))
         }
-        "IndexOfFrom" => {
+        MethodBuiltinKind::IndexOfFrom => {
+            let s = vm.get_str(receiver, interner).unwrap_or("");
             let from = args.first().map_or(0, |v| v.as_i64()).max(0) as usize;
             let needle = args
                 .get(1)
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            let start_byte = s
-                .char_indices()
-                .nth(from)
-                .map(|(b, _)| b)
-                .unwrap_or(s.len());
+                .map(|v| vm.val_to_cow_str(*v, interner, program))
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let start_byte = if s.is_ascii() {
+                from.min(s.len())
+            } else {
+                s.char_indices()
+                    .nth(from)
+                    .map(|(b, _)| b)
+                    .unwrap_or(s.len())
+            };
             let pos = if start_byte <= s.len() {
                 s[start_byte..]
-                    .find(&needle)
-                    .map(|rel| (from + s[start_byte..start_byte + rel].chars().count()) as i64)
+                    .find(needle.as_ref())
+                    .map(|rel| {
+                        let rel_chars = if s.is_ascii() {
+                            rel
+                        } else {
+                            s[start_byte..start_byte + rel].chars().count()
+                        };
+                        (from + rel_chars) as i64
+                    })
                     .unwrap_or(-1)
             } else {
                 -1
             };
             Ok(Some(Val::Int(pos)))
         }
-        "LastIndexOf" => {
+        MethodBuiltinKind::LastIndexOf => {
+            let s = vm.get_str(receiver, interner).unwrap_or("");
             let needle = args
                 .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
+                .map(|v| vm.val_to_cow_str(*v, interner, program))
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
             let pos = s
-                .rfind(&needle)
-                .map(|byte_idx| s[..byte_idx].chars().count() as i64)
+                .rfind(needle.as_ref())
+                .map(|byte_idx| {
+                    if s.is_ascii() {
+                        byte_idx as i64
+                    } else {
+                        s[..byte_idx].chars().count() as i64
+                    }
+                })
                 .unwrap_or(-1);
             Ok(Some(Val::Int(pos)))
         }
-        "ToLower" => {
-            let lowered = s.to_lowercase();
+        MethodBuiltinKind::ToLower => {
+            let lowered = vm.get_str(receiver, interner).unwrap_or("").to_lowercase();
             let val = vm.push_dyn_str(lowered);
             if is_stmt_expr
                 && let Some(lv) = recv_lvalue
             {
-                vm.write_lvalue(lv, val, locals, interner);
+                vm.write_lvalue(lv, val, local_base, interner);
             }
             Ok(Some(val))
         }
-        "ToUpper" => {
-            let uppered = s.to_uppercase();
+        MethodBuiltinKind::ToUpper => {
+            let uppered = vm.get_str(receiver, interner).unwrap_or("").to_uppercase();
             let val = vm.push_dyn_str(uppered);
             if is_stmt_expr
                 && let Some(lv) = recv_lvalue
             {
-                vm.write_lvalue(lv, val, locals, interner);
+                vm.write_lvalue(lv, val, local_base, interner);
             }
             Ok(Some(val))
         }
-        "Trim" => Ok(Some(vm.push_dyn_str(s.trim().to_string()))),
-        "Split" => {
-            let delim = args
-                .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            let parts: Vec<String> = if delim.is_empty() {
-                vec![s]
-            } else {
-                s.split(&delim).map(str::to_string).collect()
+        MethodBuiltinKind::Trim => {
+            let trimmed = vm.get_str(receiver, interner).unwrap_or("").trim().to_string();
+            Ok(Some(vm.push_dyn_str(trimmed)))
+        }
+        MethodBuiltinKind::Split => {
+            let parts: Vec<String> = {
+                let s = vm.get_str(receiver, interner).unwrap_or("");
+                let delim = args
+                    .first()
+                    .map(|v| vm.val_to_cow_str(*v, interner, program))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                if delim.is_empty() {
+                    vec![s.to_string()]
+                } else {
+                    s.split(delim.as_ref())
+                        .take(MAX_CONTAINER_LEN)
+                        .map(str::to_string)
+                        .collect()
+                }
             };
-            let mut vals = Vec::with_capacity(parts.len().min(MAX_CONTAINER_LEN));
+            let mut vals = Vec::with_capacity(parts.len());
             let root_mark = vm.root_mark();
             let res = (|| -> Result<Option<Val>, VmExecError> {
-                for p in parts.into_iter().take(MAX_CONTAINER_LEN) {
+                for p in parts {
                     let dv = vm.push_dyn_str(p);
                     vm.pin_val(dv);
                     vals.push(dv);
@@ -1148,7 +1669,7 @@ fn eval_string_method(
                         items: vals,
                     })?;
                     if let Some(Some(lv)) = arg_lvalues.get(1) {
-                        vm.write_lvalue(lv, Val::Obj(arr_id), locals, interner);
+                        vm.write_lvalue(lv, Val::Obj(arr_id), local_base, interner);
                     }
                     Ok(Some(Val::Obj(arr_id)))
                 } else {
@@ -1162,39 +1683,42 @@ fn eval_string_method(
             vm.truncate_roots(root_mark);
             res
         }
-        "Replace" => {
-            let from = args
-                .first()
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            let to = args
-                .get(1)
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            let replaced = if from.is_empty() {
-                s
-            } else {
-                // Guard against exponential expansion during Replace
-                let matches = s.matches(&from).count();
-                let est = s
-                    .len()
-                    .saturating_add(matches.saturating_mul(to.len().saturating_sub(from.len())));
-                if est > MAX_STRING_LEN {
-                    s
+        MethodBuiltinKind::Replace => {
+            let replaced = {
+                let s = vm.get_str(receiver, interner).unwrap_or("");
+                let from = args
+                    .first()
+                    .map(|v| vm.val_to_cow_str(*v, interner, program))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                let to = args
+                    .get(1)
+                    .map(|v| vm.val_to_cow_str(*v, interner, program))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                if from.is_empty() {
+                    s.to_string()
                 } else {
-                    s.replace(&from, &to)
+                    // Guard against exponential expansion during Replace
+                    let matches = s.matches(from.as_ref()).count();
+                    let est = s.len().saturating_add(
+                        matches.saturating_mul(to.len().saturating_sub(from.len())),
+                    );
+                    if est > MAX_STRING_LEN {
+                        s.to_string()
+                    } else {
+                        s.replace(from.as_ref(), to.as_ref())
+                    }
                 }
             };
             let val = vm.push_dyn_str(replaced);
             if is_stmt_expr
                 && let Some(lv) = recv_lvalue
             {
-                vm.write_lvalue(lv, val, locals, interner);
+                vm.write_lvalue(lv, val, local_base, interner);
             }
             Ok(Some(val))
         }
-        "ToInt" => {
-            let trimmed = s.trim();
+        MethodBuiltinKind::ToInt => {
+            let trimmed = vm.get_str(receiver, interner).unwrap_or("").trim();
             let parsed = if let Some(hex) =
                 trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
             {
@@ -1207,32 +1731,50 @@ fn eval_string_method(
             };
             Ok(Some(Val::Int(parsed)))
         }
-        "ToFloat" => {
-            let parsed = s.trim().parse::<f64>().unwrap_or(0.0);
+        MethodBuiltinKind::ToFloat => {
+            let parsed = vm
+                .get_str(receiver, interner)
+                .unwrap_or("")
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(0.0);
             Ok(Some(Val::Float(if parsed.is_finite() { parsed } else { 0.0 })))
         }
-        "Get" => {
+        MethodBuiltinKind::Get => {
             let idx = args.first().map_or(-1, |v| v.as_i64());
             let out = if idx >= 0 {
-                s.chars()
-                    .nth(idx as usize)
-                    .map(|c| c.to_string())
-                    .unwrap_or_default()
+                let s = vm.get_str(receiver, interner).unwrap_or("");
+                if s.is_ascii() {
+                    s.as_bytes()
+                        .get(idx as usize)
+                        .map(|&b| (b as char).to_string())
+                        .unwrap_or_default()
+                } else {
+                    s.chars()
+                        .nth(idx as usize)
+                        .map(|c| c.to_string())
+                        .unwrap_or_default()
+                }
             } else {
                 String::new()
             };
             Ok(Some(vm.push_dyn_str(out)))
         }
-        "ToVector" => Ok(Some(Val::Vec3(
-            parse_vector_literal(&s).unwrap_or([0.0, 0.0, 0.0]),
-        ))),
-        "ToType" => Ok(Some(
-            program
-                .lookup_class(s.trim())
-                .map(Val::ClassType)
-                .unwrap_or(Val::Null),
-        )),
-        "ToString" => Ok(Some(receiver)),
+        MethodBuiltinKind::ToVector => {
+            let s = vm.get_str(receiver, interner).unwrap_or("");
+            Ok(Some(Val::Vec3(
+                parse_vector_literal(s).unwrap_or([0.0, 0.0, 0.0]),
+            )))
+        }
+        MethodBuiltinKind::ToType => {
+            let s = vm.get_str(receiver, interner).unwrap_or("").trim();
+            Ok(Some(
+                program
+                    .lookup_class(s)
+                    .map(Val::ClassType)
+                    .unwrap_or(Val::Null),
+            ))
+        }
         _ => Ok(None),
     }
 }
@@ -1244,42 +1786,47 @@ pub(crate) fn format_enforce_string(
     interner: &StringInterner,
     program: &RuntimeProgram,
 ) -> String {
-    let rendered_args: Vec<String> = args
+    let rendered_args: Vec<std::borrow::Cow<'_, str>> = args
         .iter()
-        .map(|v| vm.val_to_string(*v, interner, program))
+        .map(|v| vm.val_to_cow_str(*v, interner, program))
         .collect();
     let mut out = String::with_capacity(fmt.len() + 16);
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut i = 0usize;
+    let mut chars = fmt.chars().peekable();
     let mut seq_idx = 0usize;
-    while i < chars.len() {
-        if chars[i] == '%' && i + 1 < chars.len() {
-            let next = chars[i + 1];
+    while let Some(ch) = chars.next() {
+        if ch == '%'
+            && let Some(&next) = chars.peek()
+        {
             if next == '%' {
+                chars.next();
                 out.push('%');
-                i += 2;
                 continue;
             }
             if let Some(digit) = next.to_digit(10)
                 && digit >= 1
             {
+                chars.next();
                 if let Some(arg_s) = rendered_args.get((digit - 1) as usize) {
                     out.push_str(arg_s);
                 }
-                i += 2;
+                if out.len() >= MAX_STRING_LEN {
+                    break;
+                }
                 continue;
             }
             if matches!(next, 's' | 'd' | 'i' | 'f' | 'v') {
+                chars.next();
                 if let Some(arg_s) = rendered_args.get(seq_idx) {
                     out.push_str(arg_s);
                     seq_idx += 1;
                 }
-                i += 2;
+                if out.len() >= MAX_STRING_LEN {
+                    break;
+                }
                 continue;
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        out.push(ch);
         if out.len() >= MAX_STRING_LEN {
             break;
         }
@@ -1291,32 +1838,40 @@ pub(crate) fn format_enforce_string(
 // Math Methods
 // ---------------------------------------------------------------------------
 
-fn eval_math_method(method: &str, args: &[Val], ctx: &mut VmExecContext) -> Option<Val> {
+fn eval_math_method(
+    method: MethodBuiltinKind,
+    args: &[Val],
+    ctx: &mut VmExecContext,
+) -> Option<Val> {
     match method {
-        "RandomInt" => {
+        MethodBuiltinKind::RandomInt => {
             let lo = args.first().map_or(0, |v| v.as_i64());
             let hi = args.get(1).map_or(lo, |v| v.as_i64());
             Some(Val::Int(ctx.random_int(lo, hi)))
         }
-        "RandomIntInclusive" => {
+        MethodBuiltinKind::RandomIntInclusive => {
             let lo = args.first().map_or(0, |v| v.as_i64());
             let hi = args.get(1).map_or(lo, |v| v.as_i64());
             Some(Val::Int(ctx.random_int(lo, hi.saturating_add(1))))
         }
-        "RandomFloat" => {
+        MethodBuiltinKind::RandomFloat => {
             let lo = args.first().map_or(0.0, |v| v.as_f64());
             let hi = args.get(1).map_or(lo, |v| v.as_f64());
             Some(Val::Float(ctx.random_float(lo, hi, false)))
         }
-        "RandomFloatInclusive" => {
+        MethodBuiltinKind::RandomFloatInclusive => {
             let lo = args.first().map_or(0.0, |v| v.as_f64());
             let hi = args.get(1).map_or(lo, |v| v.as_f64());
             Some(Val::Float(ctx.random_float(lo, hi, true)))
         }
-        "RandomFloat01" => Some(Val::Float(ctx.random_float(0.0, 1.0, true))),
-        "AbsInt" => Some(Val::Int(args.first().map_or(0, |v| v.as_i64()).wrapping_abs())),
-        "AbsFloat" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).abs())),
-        "Min" => {
+        MethodBuiltinKind::RandomFloat01 => Some(Val::Float(ctx.random_float(0.0, 1.0, true))),
+        MethodBuiltinKind::AbsInt => {
+            Some(Val::Int(args.first().map_or(0, |v| v.as_i64()).wrapping_abs()))
+        }
+        MethodBuiltinKind::AbsFloat => {
+            Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).abs()))
+        }
+        MethodBuiltinKind::Min => {
             let a = args.first().copied().unwrap_or(Val::Int(0));
             let b = args.get(1).copied().unwrap_or(Val::Int(0));
             if matches!(a, Val::Int(_)) && matches!(b, Val::Int(_)) {
@@ -1325,7 +1880,7 @@ fn eval_math_method(method: &str, args: &[Val], ctx: &mut VmExecContext) -> Opti
                 Some(Val::Float(a.as_f64().min(b.as_f64())))
             }
         }
-        "Max" => {
+        MethodBuiltinKind::Max => {
             let a = args.first().copied().unwrap_or(Val::Int(0));
             let b = args.get(1).copied().unwrap_or(Val::Int(0));
             if matches!(a, Val::Int(_)) && matches!(b, Val::Int(_)) {
@@ -1334,7 +1889,7 @@ fn eval_math_method(method: &str, args: &[Val], ctx: &mut VmExecContext) -> Opti
                 Some(Val::Float(a.as_f64().max(b.as_f64())))
             }
         }
-        "Clamp" => {
+        MethodBuiltinKind::Clamp => {
             let v = args.first().copied().unwrap_or(Val::Float(0.0));
             let lo = args.get(1).copied().unwrap_or(Val::Float(0.0));
             let hi = args.get(2).copied().unwrap_or(Val::Float(1.0));
@@ -1348,35 +1903,43 @@ fn eval_math_method(method: &str, args: &[Val], ctx: &mut VmExecContext) -> Opti
                 Some(Val::Float(v.as_f64().clamp(mn, mx)))
             }
         }
-        "Floor" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).floor())),
-        "Ceil" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).ceil())),
-        "Round" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).round())),
-        "Sqrt" => {
+        MethodBuiltinKind::Floor => {
+            Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).floor()))
+        }
+        MethodBuiltinKind::Ceil => {
+            Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).ceil()))
+        }
+        MethodBuiltinKind::Round => {
+            Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).round()))
+        }
+        MethodBuiltinKind::Sqrt => {
             let x = args.first().map_or(0.0, |v| v.as_f64());
             Some(Val::Float(if x <= 0.0 { 0.0 } else { x.sqrt() }))
         }
-        "Pow" => {
+        MethodBuiltinKind::Pow => {
             let a = args.first().map_or(0.0, |v| v.as_f64());
             let b = args.get(1).map_or(1.0, |v| v.as_f64());
             let r = a.powf(b);
             Some(Val::Float(if r.is_finite() { r } else { 0.0 }))
         }
-        "Sin" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).sin())),
-        "Cos" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).cos())),
-        "Tan" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).tan())),
-        "Asin" => Some(Val::Float(
+        MethodBuiltinKind::Sin => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).sin())),
+        MethodBuiltinKind::Cos => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).cos())),
+        MethodBuiltinKind::Tan => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).tan())),
+        MethodBuiltinKind::Asin => Some(Val::Float(
             args.first().map_or(0.0, |v| v.as_f64()).clamp(-1.0, 1.0).asin(),
         )),
-        "Acos" => Some(Val::Float(
+        MethodBuiltinKind::Acos => Some(Val::Float(
             args.first().map_or(0.0, |v| v.as_f64()).clamp(-1.0, 1.0).acos(),
         )),
-        "Atan" => Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).atan())),
-        "Atan2" => {
+        MethodBuiltinKind::Atan => {
+            Some(Val::Float(args.first().map_or(0.0, |v| v.as_f64()).atan()))
+        }
+        MethodBuiltinKind::Atan2 => {
             let y = args.first().map_or(0.0, |v| v.as_f64());
             let x = args.get(1).map_or(0.0, |v| v.as_f64());
             Some(Val::Float(y.atan2(x)))
         }
-        "Lerp" => {
+        MethodBuiltinKind::Lerp => {
             let a = args.first().map_or(0.0, |v| v.as_f64());
             let b = args.get(1).map_or(0.0, |v| v.as_f64());
             let t = args.get(2).map_or(0.0, |v| v.as_f64());
@@ -1392,7 +1955,7 @@ fn eval_math_method(method: &str, args: &[Val], ctx: &mut VmExecContext) -> Opti
 
 fn eval_vector_static(
     vm: &VmCore,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
 ) -> Option<Val> {
@@ -1405,24 +1968,24 @@ fn eval_vector_static(
         .and_then(|v| vm.val_to_vec3(*v, interner))
         .unwrap_or([0.0; 3]);
     match method {
-        "Distance" => {
+        MethodBuiltinKind::Distance => {
             let dx = f64::from(a[0] - b[0]);
             let dy = f64::from(a[1] - b[1]);
             let dz = f64::from(a[2] - b[2]);
             Some(Val::Float((dx * dx + dy * dy + dz * dz).sqrt()))
         }
-        "DistanceSq" => {
+        MethodBuiltinKind::DistanceSq => {
             let dx = f64::from(a[0] - b[0]);
             let dy = f64::from(a[1] - b[1]);
             let dz = f64::from(a[2] - b[2]);
             Some(Val::Float(dx * dx + dy * dy + dz * dz))
         }
-        "Distance2D" => {
+        MethodBuiltinKind::Distance2D => {
             let dx = f64::from(a[0] - b[0]);
             let dz = f64::from(a[2] - b[2]);
             Some(Val::Float((dx * dx + dz * dz).sqrt()))
         }
-        "Dot" => Some(Val::Float(
+        MethodBuiltinKind::Dot => Some(Val::Float(
             f64::from(a[0]) * f64::from(b[0])
                 + f64::from(a[1]) * f64::from(b[1])
                 + f64::from(a[2]) * f64::from(b[2]),
@@ -1435,25 +1998,25 @@ fn eval_vector_instance(
     vm: &mut VmCore,
     v: [f32; 3],
     recv_lvalue: Option<&LValue>,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
-    locals: &mut [Val],
+    local_base: usize,
     interner: &StringInterner,
 ) -> Option<Val> {
     match method {
-        "Length" => {
+        MethodBuiltinKind::Length => {
             let len = (f64::from(v[0]).powi(2)
                 + f64::from(v[1]).powi(2)
                 + f64::from(v[2]).powi(2))
             .sqrt();
             Some(Val::Float(len))
         }
-        "LengthSq" => {
+        MethodBuiltinKind::LengthSq => {
             let len_sq =
                 f64::from(v[0]).powi(2) + f64::from(v[1]).powi(2) + f64::from(v[2]).powi(2);
             Some(Val::Float(len_sq))
         }
-        "Normalized" => {
+        MethodBuiltinKind::Normalized => {
             let len = (f64::from(v[0]).powi(2)
                 + f64::from(v[1]).powi(2)
                 + f64::from(v[2]).powi(2))
@@ -1468,7 +2031,7 @@ fn eval_vector_instance(
                 ]))
             }
         }
-        "Normalize" => {
+        MethodBuiltinKind::Normalize => {
             let len = (f64::from(v[0]).powi(2)
                 + f64::from(v[1]).powi(2)
                 + f64::from(v[2]).powi(2))
@@ -1483,11 +2046,11 @@ fn eval_vector_instance(
                 ]
             };
             if let Some(lv) = recv_lvalue {
-                vm.write_lvalue(lv, Val::Vec3(norm), locals, interner);
+                vm.write_lvalue(lv, Val::Vec3(norm), local_base, interner);
             }
             Some(Val::Float(len))
         }
-        "Dot" => {
+        MethodBuiltinKind::Dot => {
             let b = args
                 .first()
                 .and_then(|x| vm.val_to_vec3(*x, interner))
@@ -1498,7 +2061,7 @@ fn eval_vector_instance(
                     + f64::from(v[2]) * f64::from(b[2]),
             ))
         }
-        "Distance" => {
+        MethodBuiltinKind::Distance => {
             let b = args
                 .first()
                 .and_then(|x| vm.val_to_vec3(*x, interner))
@@ -1508,7 +2071,7 @@ fn eval_vector_instance(
             let dz = f64::from(v[2] - b[2]);
             Some(Val::Float((dx * dx + dy * dy + dz * dz).sqrt()))
         }
-        "DistanceSq" => {
+        MethodBuiltinKind::DistanceSq => {
             let b = args
                 .first()
                 .and_then(|x| vm.val_to_vec3(*x, interner))
@@ -1518,7 +2081,7 @@ fn eval_vector_instance(
             let dz = f64::from(v[2] - b[2]);
             Some(Val::Float(dx * dx + dy * dy + dz * dz))
         }
-        "ToString" => {
+        MethodBuiltinKind::ToString => {
             let beautify = args
                 .first()
                 .is_some_and(|a| vm.val_is_truthy(*a, interner));
@@ -1538,33 +2101,40 @@ fn eval_vector_instance(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn eval_game_method(
     vm: &mut VmCore,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     arg_lvalues: &[Option<LValue>],
-    locals: &mut [Val],
+    local_base: usize,
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "GetWorld" => Ok(Some(Val::Builtin(BuiltinRef::World))),
-        "GetCallQueue" => Ok(Some(Val::Builtin(BuiltinRef::CallQueue))),
-        "GetMission" => Ok(Some(vm.mission_instance.map(Val::Obj).unwrap_or(Val::Null))),
-        "GetTime" => Ok(Some(Val::Int(ctx.game_time_ms as i64))),
-        "GetTickTime" => Ok(Some(Val::Float(ctx.game_time_ms as f64 / 1000.0))),
-        "IsServer" | "IsDedicatedServer" | "IsMultiplayer" => Ok(Some(Val::Bool(true))),
-        "IsClient" => Ok(Some(Val::Bool(false))),
-        "CreateRandomPlayer" => Ok(Some(vm.push_dyn_str("SurvivorM_Mirek".to_string()))),
-        "GetWorldName" => {
+        MethodBuiltinKind::GetWorld => Ok(Some(Val::Builtin(BuiltinRef::World))),
+        MethodBuiltinKind::GetCallQueue => Ok(Some(Val::Builtin(BuiltinRef::CallQueue))),
+        MethodBuiltinKind::GetMission => {
+            Ok(Some(vm.mission_instance.map(Val::Obj).unwrap_or(Val::Null)))
+        }
+        MethodBuiltinKind::GetTime => Ok(Some(Val::Int(ctx.game_time_ms as i64))),
+        MethodBuiltinKind::GetTickTime => Ok(Some(Val::Float(ctx.game_time_ms as f64 / 1000.0))),
+        MethodBuiltinKind::IsServer
+        | MethodBuiltinKind::IsDedicatedServer
+        | MethodBuiltinKind::IsMultiplayer => Ok(Some(Val::Bool(true))),
+        MethodBuiltinKind::IsClient => Ok(Some(Val::Bool(false))),
+        MethodBuiltinKind::CreateRandomPlayer => {
+            Ok(Some(vm.push_dyn_str("SurvivorM_Mirek".to_string())))
+        }
+        MethodBuiltinKind::GetWorldName => {
             let wname = vm.push_dyn_str("chernarusplus".to_string());
             if let Some(Some(lv)) = arg_lvalues.first() {
-                vm.write_lvalue(lv, wname, locals, interner);
+                vm.write_lvalue(lv, wname, local_base, interner);
             }
             Ok(Some(wname))
         }
-        "CreatePlayer" => {
+        MethodBuiltinKind::CreatePlayer => {
             // CreatePlayer(PlayerIdentity identity, string name, vector pos, float radius, string type)
             let identity_oid = match args.first().copied() {
                 Some(Val::Obj(id)) => Some(id),
@@ -1594,11 +2164,7 @@ fn eval_game_method(
                 .unwrap_or(ctx.player_position);
 
             let pb_cls = program.builtins.player_base;
-            let field_count = program.classes[pb_cls.0 as usize].fields.len();
-            let mut fields = vec![Val::Null; field_count];
-            for (idx, f) in program.classes[pb_cls.0 as usize].fields.iter().enumerate() {
-                fields[idx] = default_val_for_type(&f.resolved_type.name, interner);
-            }
+            let fields = program.classes[pb_cls.0 as usize].default_field_vals.clone();
             let pid = vm.alloc_obj(HeapObject::GameEntity(GameEntityObj {
                 class_id: pb_cls,
                 classname: char_name.clone(),
@@ -1622,7 +2188,7 @@ fn eval_game_method(
             ctx.spawned_objects.push((char_name, pos));
             Ok(Some(Val::Obj(pid)))
         }
-        "SelectPlayer" => {
+        MethodBuiltinKind::SelectPlayer => {
             // SelectPlayer(PlayerIdentity identity, Man player)
             let uid = match args.first().copied() {
                 Some(Val::Obj(id)) => match vm.heap.get(id.0 as usize).and_then(Option::as_ref) {
@@ -1643,7 +2209,7 @@ fn eval_game_method(
             }
             Ok(Some(Val::Null))
         }
-        "CreateObject" | "CreateObjectEx" => {
+        MethodBuiltinKind::CreateObject | MethodBuiltinKind::CreateObjectEx => {
             let classname = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -1655,11 +2221,7 @@ fn eval_game_method(
             let cid = program
                 .lookup_class(&classname)
                 .unwrap_or(program.builtins.item_base);
-            let field_count = program.classes[cid.0 as usize].fields.len();
-            let mut fields = vec![Val::Null; field_count];
-            for (idx, f) in program.classes[cid.0 as usize].fields.iter().enumerate() {
-                fields[idx] = default_val_for_type(&f.resolved_type.name, interner);
-            }
+            let fields = program.classes[cid.0 as usize].default_field_vals.clone();
             let oid = vm.alloc_obj(HeapObject::GameEntity(GameEntityObj {
                 class_id: cid,
                 classname: classname.clone(),
@@ -1684,7 +2246,7 @@ fn eval_game_method(
             }
             Ok(Some(Val::Obj(oid)))
         }
-        "ObjectDelete" => {
+        MethodBuiltinKind::ObjectDelete => {
             if let Some(&Val::Obj(oid)) = args.first() {
                 if let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get(oid.0 as usize) {
                     ctx.deleted_objects.push(e.classname.clone());
@@ -1695,7 +2257,7 @@ fn eval_game_method(
             }
             Ok(Some(Val::Null))
         }
-        "GetPlayers" => {
+        MethodBuiltinKind::GetPlayers => {
             let player_vals: Vec<Val> = vm.players.iter().copied().map(Val::Obj).collect();
             if let Some(&Val::Obj(arr_id)) = args.first()
                 && let Some(Some(HeapObject::Array { items, .. })) =
@@ -1709,45 +2271,31 @@ fn eval_game_method(
                 items: player_vals,
             })?;
             if let Some(Some(lv)) = arg_lvalues.first() {
-                vm.write_lvalue(lv, Val::Obj(arr_id), locals, interner);
+                vm.write_lvalue(lv, Val::Obj(arr_id), local_base, interner);
                 Ok(Some(Val::Null))
             } else {
                 Ok(Some(Val::Obj(arr_id)))
             }
         }
-        "ConfigIsExisting" => Ok(Some(Val::Bool(false))),
-        "ConfigGetInt" => Ok(Some(Val::Int(0))),
-        "ConfigGetText" => Ok(Some(Val::Bool(false))),
+        MethodBuiltinKind::ConfigIsExisting => Ok(Some(Val::Bool(false))),
+        MethodBuiltinKind::ConfigGetInt => Ok(Some(Val::Int(0))),
+        MethodBuiltinKind::ConfigGetText => Ok(Some(Val::Bool(false))),
         _ => Ok(None),
     }
 }
 
+#[inline]
 fn eval_world_method(
     vm: &mut VmCore,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     arg_lvalues: &[Option<LValue>],
-    locals: &mut [Val],
+    local_base: usize,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Option<Val> {
     match method {
-        "GetDate" => {
-            let vals = [
-                Val::Int(i64::from(ctx.world_date.year)),
-                Val::Int(i64::from(ctx.world_date.month)),
-                Val::Int(i64::from(ctx.world_date.day)),
-                Val::Int(i64::from(ctx.world_date.hour)),
-                Val::Int(i64::from(ctx.world_date.minute)),
-            ];
-            for (lv_opt, val) in arg_lvalues.iter().zip(vals) {
-                if let Some(lv) = lv_opt {
-                    vm.write_lvalue(lv, val, locals, interner);
-                }
-            }
-            Some(Val::Null)
-        }
-        "SetDate" => {
+        MethodBuiltinKind::SetDate => {
             if args.len() >= 5 {
                 let candidate = WorldDate::new(
                     args[0].as_i64() as i32,
@@ -1763,24 +2311,39 @@ fn eval_world_method(
             }
             Some(Val::Null)
         }
-        "GetWorldName" => Some(vm.push_dyn_str("chernarusplus".to_string())),
+        MethodBuiltinKind::GetDate => {
+            let vals = [
+                Val::Int(i64::from(ctx.world_date.year)),
+                Val::Int(i64::from(ctx.world_date.month)),
+                Val::Int(i64::from(ctx.world_date.day)),
+                Val::Int(i64::from(ctx.world_date.hour)),
+                Val::Int(i64::from(ctx.world_date.minute)),
+            ];
+            for (lv_opt, val) in arg_lvalues.iter().zip(vals) {
+                if let Some(lv) = lv_opt {
+                    vm.write_lvalue(lv, val, local_base, interner);
+                }
+            }
+            Some(Val::Null)
+        }
+        MethodBuiltinKind::GetWorldName => Some(vm.push_dyn_str("chernarusplus".to_string())),
         _ => None,
     }
 }
 
-fn eval_hive_method(method: &str, ctx: &mut VmExecContext) -> Option<Val> {
+fn eval_hive_method(method: MethodBuiltinKind, ctx: &mut VmExecContext) -> Option<Val> {
     match method {
-        "InitOffline" => {
+        MethodBuiltinKind::InitOffline => {
             ctx.hive_initialized = true;
             ctx.hive_online = false;
             Some(Val::Null)
         }
-        "InitOnline" => {
+        MethodBuiltinKind::InitOnline => {
             ctx.hive_initialized = true;
             ctx.hive_online = true;
             Some(Val::Null)
         }
-        "InitSandbox" => {
+        MethodBuiltinKind::InitSandbox => {
             ctx.hive_initialized = true;
             Some(Val::Null)
         }
@@ -1790,38 +2353,45 @@ fn eval_hive_method(method: &str, ctx: &mut VmExecContext) -> Option<Val> {
 
 fn eval_ce_api_method(
     vm: &VmCore,
-    method: &str,
+    method_name: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
     program: &RuntimeProgram,
     ctx: &mut VmExecContext,
 ) -> Option<Val> {
     let summary = if args.is_empty() {
-        method.to_string()
+        method_name.to_string()
     } else {
-        let first = vm.val_to_string(args[0], interner, program);
-        format!("{method}({first})")
+        let first = vm.val_to_cow_str(args[0], interner, program);
+        format!("{method_name}({first})")
     };
     ctx.ce_api_calls.push(summary);
     match method {
-        "CountTotal" => Some(Val::Int(0)),
-        "ExportProxyData" | "ExportClusterData" | "AvoidPlayer" | "RadiusLifetimeReset" => {
-            Some(Val::Bool(true))
-        }
+        MethodBuiltinKind::CountTotal => Some(Val::Int(0)),
+        MethodBuiltinKind::ExportProxyData
+        | MethodBuiltinKind::ExportClusterData
+        | MethodBuiltinKind::AvoidPlayer
+        | MethodBuiltinKind::RadiusLifetimeReset => Some(Val::Bool(true)),
         _ => Some(Val::Null),
     }
 }
 
+#[inline]
 fn eval_rpc_manager_method(
     vm: &mut VmCore,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
     program: &RuntimeProgram,
     ctx: &mut VmExecContext,
 ) -> Option<Val> {
     match method {
-        "AddRPC" => {
+        MethodBuiltinKind::SendRpc => {
+            record_send_rpc(vm, args, interner, program, ctx);
+            Some(Val::Null)
+        }
+        MethodBuiltinKind::AddRpc => {
             // AddRPC(string modName, string funcName, Class instance, int execType = 0)
             let mod_name = args
                 .first()
@@ -1851,14 +2421,11 @@ fn eval_rpc_manager_method(
             }
             Some(Val::Bool(true))
         }
-        "SendRPC" => {
-            record_send_rpc(vm, args, interner, program, ctx);
-            Some(Val::Null)
-        }
         _ => None,
     }
 }
 
+#[inline]
 fn record_send_rpc(
     vm: &VmCore,
     args: &[Val],
@@ -1866,45 +2433,54 @@ fn record_send_rpc(
     program: &RuntimeProgram,
     ctx: &mut VmExecContext,
 ) {
-    let mod_name = args
-        .first()
-        .map(|v| vm.val_to_string(*v, interner, program))
-        .unwrap_or_default();
-    let func_name = args
-        .get(1)
-        .map(|v| vm.val_to_string(*v, interner, program))
-        .unwrap_or_default();
-    if mod_name.is_empty() || func_name.is_empty() {
+    let mod_cow = match args.first().copied() {
+        Some(v) => vm.val_to_cow_str(v, interner, program),
+        None => return,
+    };
+    if mod_cow.is_empty() {
         return;
     }
-    let mut params = Vec::new();
-    if let Some(&Val::Obj(oid)) = args.get(2)
+    let func_cow = match args.get(1).copied() {
+        Some(v) => vm.val_to_cow_str(v, interner, program),
+        None => return,
+    };
+    if func_cow.is_empty() {
+        return;
+    }
+    let params = if let Some(&Val::Obj(oid)) = args.get(2)
         && let Some(Some(HeapObject::Param { arity, values })) = vm.heap.get(oid.0 as usize)
     {
-        for &v in &values[..(*arity as usize).min(4)] {
-            params.push(vm.val_to_mod_param(v, interner, program));
+        let n = (*arity as usize).min(4);
+        let mut out = Vec::with_capacity(n);
+        for &v in &values[..n] {
+            out.push(vm.val_to_mod_param(v, interner, program));
         }
+        out
     } else if let Some(rest) = args.get(2..) {
+        let mut out = Vec::with_capacity(rest.len());
         for &v in rest {
-            params.push(vm.val_to_mod_param(v, interner, program));
+            out.push(vm.val_to_mod_param(v, interner, program));
         }
-    }
+        out
+    } else {
+        Vec::new()
+    };
     ctx.emitted_cf_rpcs.push(CfRpcCall {
-        mod_name,
-        func_name,
+        mod_name: mod_cow.into_owned(),
+        func_name: func_cow.into_owned(),
         params,
     });
 }
 
 fn eval_call_queue_method(
     vm: &mut VmCore,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     interner: &StringInterner,
     program: &RuntimeProgram,
 ) -> Option<Val> {
     match method {
-        "CallLater" => {
+        MethodBuiltinKind::CallLater => {
             // CallLater(func fn, int delay_ms = 0, bool repeat = false, params...)
             let fn_val = args.first().copied().unwrap_or(Val::Null);
             let delay_ms = args.get(1).map_or(0, |v| v.as_i64().max(0) as u64);
@@ -1924,7 +2500,7 @@ fn eval_call_queue_method(
                 },
                 Val::StaticStr(id) => Some((vm.mission_instance, None, id)),
                 Val::DynStr(_) => {
-                    let s = vm.val_to_string(fn_val, interner, program);
+                    let s = vm.val_to_cow_str(fn_val, interner, program);
                     interner.get_id(&s).map(|id| (vm.mission_instance, None, id))
                 }
                 _ => None,
@@ -1943,13 +2519,13 @@ fn eval_call_queue_method(
             }
             Some(Val::Null)
         }
-        "CallLaterByName" => {
+        MethodBuiltinKind::CallLaterByName => {
             // CallLaterByName(Class obj, string fnName, int delay = 0, bool repeat = false, Param param = null)
             let obj_val = args.first().copied().unwrap_or(Val::Null);
             let fn_name = args
                 .get(1)
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
+                .map(|v| vm.val_to_cow_str(*v, interner, program))
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
             let delay_ms = args.get(2).map_or(0, |v| v.as_i64().max(0) as u64);
             let repeat = args
                 .get(3)
@@ -1973,35 +2549,36 @@ fn eval_call_queue_method(
             }
             Some(Val::Null)
         }
-        "Remove" => {
+        MethodBuiltinKind::Remove => {
             if let Some(&Val::Obj(oid)) = args.first()
                 && let Some(Some(HeapObject::FuncRef {
                     target,
                     method_name,
                     ..
-                })) = vm.heap.get(oid.0 as usize).cloned()
+                })) = vm.heap.get(oid.0 as usize)
             {
+                let (target, method_name) = (*target, *method_name);
                 vm.call_queue
                     .retain(|c| !(c.target == target && c.method_name == method_name));
             }
             Some(Val::Null)
         }
-        "RemoveByName" => {
+        MethodBuiltinKind::RemoveByName => {
             let target = match args.first().copied() {
                 Some(Val::Obj(oid)) => Some(oid),
                 _ => None,
             };
-            let fn_name = args
-                .get(1)
-                .map(|v| vm.val_to_string(*v, interner, program))
-                .unwrap_or_default();
-            if let Some(mid) = interner.get_id(&fn_name) {
+            let mid = args.get(1).and_then(|v| {
+                let s = vm.val_to_cow_str(*v, interner, program);
+                interner.get_id(&s)
+            });
+            if let Some(mid) = mid {
                 vm.call_queue
                     .retain(|c| !(c.target == target && c.method_name == mid));
             }
             Some(Val::Null)
         }
-        "Clear" => {
+        MethodBuiltinKind::Clear => {
             vm.call_queue.clear();
             Some(Val::Null)
         }
@@ -2013,25 +2590,31 @@ fn eval_call_queue_method(
 // PlayerBase, GameInventory, EntityAI / ItemBase, PlayerIdentity, ParamsReadContext
 // ---------------------------------------------------------------------------
 
+#[inline]
 fn eval_inventory_method(
     vm: &mut VmCore,
     owner: Option<ObjId>,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "CreateInInventory" => create_item_for_owner(vm, owner, false, args, program, interner, ctx),
-        "CreateAttachment" => create_item_for_owner(vm, owner, true, args, program, interner, ctx),
-        "FindAttachmentBySlotName" => {
+        MethodBuiltinKind::CreateInInventory => {
+            create_item_for_owner(vm, owner, false, args, program, interner, ctx)
+        }
+        MethodBuiltinKind::CreateAttachment => {
+            create_item_for_owner(vm, owner, true, args, program, interner, ctx)
+        }
+        MethodBuiltinKind::FindAttachmentBySlotName => {
             find_attachment_for_owner(vm, owner, args, program, interner)
         }
         _ => Ok(None),
     }
 }
 
+#[inline]
 fn create_item_for_owner(
     vm: &mut VmCore,
     owner: Option<ObjId>,
@@ -2041,10 +2624,7 @@ fn create_item_for_owner(
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
-    let item_cls = &program.classes[program.builtins.item_base.0 as usize];
-    let needs_heap_item = owner.is_some() || item_cls.has_script_fields || item_cls.has_script_methods;
-
-    if !needs_heap_item {
+    if owner.is_none() && !program.item_base_has_script {
         // Zero-allocation fast path for StartingEquipSetup benchmark & vanilla init.c!
         match args.first().copied() {
             Some(Val::StaticStr(id)) => {
@@ -2084,11 +2664,7 @@ fn create_item_for_owner(
     let cid = program
         .lookup_class(&classname)
         .unwrap_or(program.builtins.item_base);
-    let field_count = program.classes[cid.0 as usize].fields.len();
-    let mut fields = vec![Val::Null; field_count];
-    for (idx, f) in program.classes[cid.0 as usize].fields.iter().enumerate() {
-        fields[idx] = default_val_for_type(&f.resolved_type.name, interner);
-    }
+    let fields = program.classes[cid.0 as usize].default_field_vals.clone();
     let item_id = vm.alloc_obj(HeapObject::GameEntity(GameEntityObj {
         class_id: cid,
         classname: classname.clone(),
@@ -2136,14 +2712,13 @@ fn find_attachment_for_owner(
     program: &RuntimeProgram,
     interner: &StringInterner,
 ) -> Result<Option<Val>, VmExecError> {
-    let slot_name = args
-        .first()
-        .map(|v| vm.val_to_string(*v, interner, program))
-        .unwrap_or_default();
-
     if let Some(owner_id) = owner
         && let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get(owner_id.0 as usize)
     {
+        let slot_name = args
+            .first()
+            .map(|v| vm.val_to_cow_str(*v, interner, program))
+            .unwrap_or(std::borrow::Cow::Borrowed(""));
         if let Some((_, aid)) = e.attachments.iter().find(|(slot, aid)| {
             slot.eq_ignore_ascii_case(&slot_name)
                 || vm
@@ -2165,70 +2740,82 @@ fn find_attachment_for_owner(
     // Vanilla hook player default clothing slots (e.g., "Body") return lightweight item handle
     match args.first().copied() {
         Some(Val::StaticStr(id)) => Ok(Some(Val::Builtin(BuiltinRef::StaticItem(id)))),
-        _ => {
+        other => {
+            let slot_name = other
+                .map(|v| vm.val_to_string(v, interner, program))
+                .unwrap_or_default();
             let idx = vm.alloc_dyn_str_idx(slot_name);
             Ok(Some(Val::Builtin(BuiltinRef::DynItem(idx))))
         }
     }
 }
 
+#[inline]
 fn eval_hook_player_method(
     vm: &mut VmCore,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "GetInventory" => Ok(Some(Val::Builtin(BuiltinRef::Inventory(None)))),
-        "CreateInInventory" => create_item_for_owner(vm, None, false, args, program, interner, ctx),
-        "CreateAttachment" => create_item_for_owner(vm, None, true, args, program, interner, ctx),
-        "FindAttachmentBySlotName" => find_attachment_for_owner(vm, None, args, program, interner),
-        "RemoveAllItems" => {
+        MethodBuiltinKind::GetInventory => Ok(Some(Val::Builtin(BuiltinRef::Inventory(None)))),
+        MethodBuiltinKind::CreateInInventory => {
+            create_item_for_owner(vm, None, false, args, program, interner, ctx)
+        }
+        MethodBuiltinKind::CreateAttachment => {
+            create_item_for_owner(vm, None, true, args, program, interner, ctx)
+        }
+        MethodBuiltinKind::FindAttachmentBySlotName => {
+            find_attachment_for_owner(vm, None, args, program, interner)
+        }
+        MethodBuiltinKind::RemoveAllItems => {
             ctx.starting_inventory.clear();
             ctx.player_attachments.clear();
             ctx.quickbar_shortcuts.clear();
             Ok(Some(Val::Null))
         }
-        "SetHealth" => {
+        MethodBuiltinKind::SetHealth => {
             let raw = args.last().map_or(100.0, |v| v.as_f64()) as f32;
             ctx.player_health01 = (raw / 100.0).clamp(0.0, 1.0);
             Ok(Some(Val::Null))
         }
-        "SetHealth01" => {
+        MethodBuiltinKind::SetHealth01 => {
             let raw = args.last().map_or(1.0, |v| v.as_f64()) as f32;
             ctx.player_health01 = raw.clamp(0.0, 1.0);
             Ok(Some(Val::Null))
         }
-        "GetHealth" => Ok(Some(Val::Float(f64::from(ctx.player_health01 * 100.0)))),
-        "GetHealth01" => Ok(Some(Val::Float(f64::from(ctx.player_health01)))),
-        "SetPosition" => {
+        MethodBuiltinKind::GetHealth => {
+            Ok(Some(Val::Float(f64::from(ctx.player_health01 * 100.0))))
+        }
+        MethodBuiltinKind::GetHealth01 => Ok(Some(Val::Float(f64::from(ctx.player_health01)))),
+        MethodBuiltinKind::SetPosition => {
             if let Some(pos) = args.first().and_then(|v| vm.val_to_vec3(*v, interner)) {
                 ctx.player_position = pos;
             }
             Ok(Some(Val::Null))
         }
-        "GetPosition" => Ok(Some(Val::Vec3(ctx.player_position))),
-        "SetOrientation" => {
+        MethodBuiltinKind::GetPosition => Ok(Some(Val::Vec3(ctx.player_position))),
+        MethodBuiltinKind::SetOrientation => {
             if let Some(ori) = args.first().and_then(|v| vm.val_to_vec3(*v, interner)) {
                 ctx.player_orientation = ori;
             }
             Ok(Some(Val::Null))
         }
-        "GetOrientation" => Ok(Some(Val::Vec3(ctx.player_orientation))),
-        "SetQuickBarEntityShortcut" => {
+        MethodBuiltinKind::GetOrientation => Ok(Some(Val::Vec3(ctx.player_orientation))),
+        MethodBuiltinKind::SetQuickBarEntityShortcut => {
             if args.len() >= 2 {
-                let name = vm.val_to_string(args[0], interner, program);
+                let name = vm.val_to_cow_str(args[0], interner, program);
                 let slot = args[1].as_i64() as i32;
                 if !name.is_empty() {
-                    ctx.quickbar_shortcuts.push((name, slot));
+                    ctx.quickbar_shortcuts.push((name.into_owned(), slot));
                 }
             }
             Ok(Some(Val::Null))
         }
-        "GetIdentity" => Ok(Some(Val::Builtin(BuiltinRef::HookIdentity))),
-        "MessageStatus" => {
+        MethodBuiltinKind::GetIdentity => Ok(Some(Val::Builtin(BuiltinRef::HookIdentity))),
+        MethodBuiltinKind::MessageStatus => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2236,7 +2823,7 @@ fn eval_hook_player_method(
             ctx.player_messages.push(("status".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "MessageAction" => {
+        MethodBuiltinKind::MessageAction => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2244,7 +2831,7 @@ fn eval_hook_player_method(
             ctx.player_messages.push(("action".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "MessageFriendly" => {
+        MethodBuiltinKind::MessageFriendly => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2252,7 +2839,7 @@ fn eval_hook_player_method(
             ctx.player_messages.push(("friendly".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "MessageImportant" => {
+        MethodBuiltinKind::MessageImportant => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2260,16 +2847,22 @@ fn eval_hook_player_method(
             ctx.player_messages.push(("important".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "GetType" => Ok(Some(vm.push_dyn_str("SurvivorM_Mirek".to_string()))),
-        "IsAlive" => Ok(Some(Val::Bool(ctx.player_health01 > 0.0))),
+        MethodBuiltinKind::GetType => Ok(Some(vm.push_dyn_str("SurvivorM_Mirek".to_string()))),
+        MethodBuiltinKind::IsAlive => Ok(Some(Val::Bool(ctx.player_health01 > 0.0))),
         _ => Ok(None),
     }
 }
 
-fn eval_hook_identity_method(vm: &mut VmCore, method: &str, ctx: &VmExecContext) -> Option<Val> {
+fn eval_hook_identity_method(
+    vm: &mut VmCore,
+    method: MethodBuiltinKind,
+    ctx: &VmExecContext,
+) -> Option<Val> {
     match method {
-        "GetId" | "GetPlainId" => Some(vm.push_dyn_str(ctx.player_uid.clone())),
-        "GetName" => {
+        MethodBuiltinKind::GetId | MethodBuiltinKind::GetPlainId => {
+            Some(vm.push_dyn_str(ctx.player_uid.clone()))
+        }
+        MethodBuiltinKind::GetName => {
             let n = if ctx.player_name.is_empty() {
                 ctx.player_uid.clone()
             } else {
@@ -2277,45 +2870,69 @@ fn eval_hook_identity_method(vm: &mut VmCore, method: &str, ctx: &VmExecContext)
             };
             Some(vm.push_dyn_str(n))
         }
-        "GetPlayerId" => Some(Val::Int(1)),
+        MethodBuiltinKind::GetPlayerId => Some(Val::Int(1)),
         _ => None,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn eval_fast_item_method(
     vm: &mut VmCore,
     static_id: Option<StrId>,
-    item_name: &str,
-    method: &str,
+    dyn_idx: Option<u32>,
+    method: MethodBuiltinKind,
     args: &[Val],
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "GetInventory" => Ok(Some(Val::Builtin(BuiltinRef::Inventory(None)))),
-        "CreateInInventory" => create_item_for_owner(vm, None, false, args, program, interner, ctx),
-        "CreateAttachment" => create_item_for_owner(vm, None, true, args, program, interner, ctx),
-        "SetHealth" => {
+        MethodBuiltinKind::GetInventory => Ok(Some(Val::Builtin(BuiltinRef::Inventory(None)))),
+        MethodBuiltinKind::CreateInInventory => {
+            create_item_for_owner(vm, None, false, args, program, interner, ctx)
+        }
+        MethodBuiltinKind::CreateAttachment => {
+            create_item_for_owner(vm, None, true, args, program, interner, ctx)
+        }
+        MethodBuiltinKind::SetHealth => {
             let raw = args.last().map_or(100.0, |v| v.as_f64()) as f32;
+            let item_name = if let Some(id) = static_id {
+                interner.get(id).to_string()
+            } else {
+                dyn_idx
+                    .and_then(|idx| vm.get_dyn_str(idx))
+                    .unwrap_or("item")
+                    .to_string()
+            };
             ctx.item_healths
-                .push((item_name.to_string(), (raw / 100.0).clamp(0.0, 1.0)));
+                .push((item_name, (raw / 100.0).clamp(0.0, 1.0)));
             Ok(Some(Val::Null))
         }
-        "SetHealth01" => {
+        MethodBuiltinKind::SetHealth01 => {
             let raw = args.last().map_or(1.0, |v| v.as_f64()) as f32;
-            ctx.item_healths
-                .push((item_name.to_string(), raw.clamp(0.0, 1.0)));
+            let item_name = if let Some(id) = static_id {
+                interner.get(id).to_string()
+            } else {
+                dyn_idx
+                    .and_then(|idx| vm.get_dyn_str(idx))
+                    .unwrap_or("item")
+                    .to_string()
+            };
+            ctx.item_healths.push((item_name, raw.clamp(0.0, 1.0)));
             Ok(Some(Val::Null))
         }
-        "GetHealth" => Ok(Some(Val::Float(100.0))),
-        "GetHealth01" => Ok(Some(Val::Float(1.0))),
-        "GetType" => Ok(Some(match static_id {
-            Some(id) => Val::StaticStr(id),
-            None => vm.push_dyn_str(item_name.to_string()),
+        MethodBuiltinKind::GetHealth => Ok(Some(Val::Float(100.0))),
+        MethodBuiltinKind::GetHealth01 => Ok(Some(Val::Float(1.0))),
+        MethodBuiltinKind::GetType => Ok(Some(match (static_id, dyn_idx) {
+            (Some(id), _) => Val::StaticStr(id),
+            (None, Some(idx)) => {
+                let name = vm.get_dyn_str(idx).unwrap_or("item").to_string();
+                vm.push_dyn_str(name)
+            }
+            (None, None) => vm.push_dyn_str("item".to_string()),
         })),
-        "IsAlive" => Ok(Some(Val::Bool(true))),
+        MethodBuiltinKind::IsAlive => Ok(Some(Val::Bool(true))),
         _ => Ok(None),
     }
 }
@@ -2323,24 +2940,24 @@ fn eval_fast_item_method(
 fn eval_game_entity_method(
     vm: &mut VmCore,
     oid: ObjId,
-    method: &str,
+    method: MethodBuiltinKind,
     args: &[Val],
     program: &RuntimeProgram,
     interner: &StringInterner,
     ctx: &mut VmExecContext,
 ) -> Result<Option<Val>, VmExecError> {
     match method {
-        "GetInventory" => Ok(Some(Val::Builtin(BuiltinRef::Inventory(Some(oid))))),
-        "CreateInInventory" => {
+        MethodBuiltinKind::GetInventory => Ok(Some(Val::Builtin(BuiltinRef::Inventory(Some(oid))))),
+        MethodBuiltinKind::CreateInInventory => {
             create_item_for_owner(vm, Some(oid), false, args, program, interner, ctx)
         }
-        "CreateAttachment" => {
+        MethodBuiltinKind::CreateAttachment => {
             create_item_for_owner(vm, Some(oid), true, args, program, interner, ctx)
         }
-        "FindAttachmentBySlotName" => {
+        MethodBuiltinKind::FindAttachmentBySlotName => {
             find_attachment_for_owner(vm, Some(oid), args, program, interner)
         }
-        "RemoveAllItems" => {
+        MethodBuiltinKind::RemoveAllItems => {
             let mut sync_ctx = false;
             if let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get_mut(oid.0 as usize) {
                 e.inventory.clear();
@@ -2355,7 +2972,7 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "SetHealth" => {
+        MethodBuiltinKind::SetHealth => {
             let raw = args.last().map_or(100.0, |v| v.as_f64()) as f32;
             if let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get_mut(oid.0 as usize) {
                 let norm = (raw / e.max_health.max(1.0)).clamp(0.0, 1.0);
@@ -2368,7 +2985,7 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "SetHealth01" => {
+        MethodBuiltinKind::SetHealth01 => {
             let raw = args.last().map_or(1.0, |v| v.as_f64()) as f32;
             let norm = raw.clamp(0.0, 1.0);
             if let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get_mut(oid.0 as usize) {
@@ -2381,21 +2998,21 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "GetHealth" => {
+        MethodBuiltinKind::GetHealth => {
             let hp = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => f64::from(e.health01 * e.max_health),
                 _ => 0.0,
             };
             Ok(Some(Val::Float(hp)))
         }
-        "GetHealth01" => {
+        MethodBuiltinKind::GetHealth01 => {
             let hp = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => f64::from(e.health01),
                 _ => 0.0,
             };
             Ok(Some(Val::Float(hp)))
         }
-        "SetPosition" => {
+        MethodBuiltinKind::SetPosition => {
             if let Some(pos) = args.first().and_then(|v| vm.val_to_vec3(*v, interner))
                 && let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get_mut(oid.0 as usize)
             {
@@ -2406,14 +3023,14 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "GetPosition" => {
+        MethodBuiltinKind::GetPosition => {
             let pos = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => e.position,
                 _ => [0.0; 3],
             };
             Ok(Some(Val::Vec3(pos)))
         }
-        "SetOrientation" => {
+        MethodBuiltinKind::SetOrientation => {
             if let Some(ori) = args.first().and_then(|v| vm.val_to_vec3(*v, interner))
                 && let Some(Some(HeapObject::GameEntity(e))) = vm.heap.get_mut(oid.0 as usize)
             {
@@ -2424,14 +3041,14 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "GetOrientation" => {
+        MethodBuiltinKind::GetOrientation => {
             let ori = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => e.orientation,
                 _ => [0.0; 3],
             };
             Ok(Some(Val::Vec3(ori)))
         }
-        "SetQuickBarEntityShortcut" => {
+        MethodBuiltinKind::SetQuickBarEntityShortcut => {
             if args.len() >= 2 {
                 let name = vm.val_to_string(args[0], interner, program);
                 let slot = args[1].as_i64() as i32;
@@ -2446,7 +3063,7 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "GetIdentity" => {
+        MethodBuiltinKind::GetIdentity => {
             let ident = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => e.identity,
                 _ => None,
@@ -2457,7 +3074,7 @@ fn eval_game_entity_method(
                     .unwrap_or(Val::Builtin(BuiltinRef::HookIdentity)),
             ))
         }
-        "MessageStatus" => {
+        MethodBuiltinKind::MessageStatus => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2465,7 +3082,7 @@ fn eval_game_entity_method(
             ctx.player_messages.push(("status".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "MessageAction" => {
+        MethodBuiltinKind::MessageAction => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2473,7 +3090,7 @@ fn eval_game_entity_method(
             ctx.player_messages.push(("action".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "MessageFriendly" => {
+        MethodBuiltinKind::MessageFriendly => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2481,7 +3098,7 @@ fn eval_game_entity_method(
             ctx.player_messages.push(("friendly".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "MessageImportant" => {
+        MethodBuiltinKind::MessageImportant => {
             let msg = args
                 .first()
                 .map(|v| vm.val_to_string(*v, interner, program))
@@ -2489,21 +3106,21 @@ fn eval_game_entity_method(
             ctx.player_messages.push(("important".to_string(), msg));
             Ok(Some(Val::Null))
         }
-        "GetType" => {
+        MethodBuiltinKind::GetType => {
             let cname = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => e.classname.clone(),
                 _ => String::new(),
             };
             Ok(Some(vm.push_dyn_str(cname)))
         }
-        "IsAlive" => {
+        MethodBuiltinKind::IsAlive => {
             let alive = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => e.alive && e.health01 > 0.0,
                 _ => false,
             };
             Ok(Some(Val::Bool(alive)))
         }
-        "SetAllowDamage" => {
+        MethodBuiltinKind::SetAllowDamage => {
             let allow = args
                 .first()
                 .is_some_and(|v| vm.val_is_truthy(*v, interner));
@@ -2512,7 +3129,7 @@ fn eval_game_entity_method(
             }
             Ok(Some(Val::Null))
         }
-        "GetAllowDamage" => {
+        MethodBuiltinKind::GetAllowDamage => {
             let allow = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
                 Some(HeapObject::GameEntity(e)) => e.allow_damage,
                 _ => true,
@@ -2523,16 +3140,20 @@ fn eval_game_entity_method(
     }
 }
 
-fn eval_identity_obj_method(vm: &mut VmCore, oid: ObjId, method: &str) -> Option<Val> {
+fn eval_identity_obj_method(
+    vm: &mut VmCore,
+    oid: ObjId,
+    method: MethodBuiltinKind,
+) -> Option<Val> {
     let ident = match vm.heap.get(oid.0 as usize).and_then(Option::as_ref) {
         Some(HeapObject::Identity(id)) => id.clone(),
         _ => return None,
     };
     match method {
-        "GetId" => Some(vm.push_dyn_str(ident.uid)),
-        "GetPlainId" => Some(vm.push_dyn_str(ident.plain_id)),
-        "GetName" => Some(vm.push_dyn_str(ident.name)),
-        "GetPlayerId" => Some(Val::Int(i64::from(ident.player_id))),
+        MethodBuiltinKind::GetId => Some(vm.push_dyn_str(ident.uid)),
+        MethodBuiltinKind::GetPlainId => Some(vm.push_dyn_str(ident.plain_id)),
+        MethodBuiltinKind::GetName => Some(vm.push_dyn_str(ident.name)),
+        MethodBuiltinKind::GetPlayerId => Some(Val::Int(i64::from(ident.player_id))),
         _ => None,
     }
 }
@@ -2541,21 +3162,24 @@ fn eval_identity_obj_method(vm: &mut VmCore, oid: ObjId, method: &str) -> Option
 fn eval_params_read_ctx_method(
     vm: &mut VmCore,
     oid: ObjId,
-    method: &str,
+    method: MethodBuiltinKind,
     _args: &[Val],
     arg_lvalues: &[Option<LValue>],
-    arg_types: &[Option<String>],
-    locals: &mut [Val],
-    _program: &RuntimeProgram,
+    arg_exprs: &[RExpr],
+    fenv: &FrameEnv<'_>,
+    program: &RuntimeProgram,
     interner: &StringInterner,
 ) -> Result<Option<Val>, VmExecError> {
-    if method != "Read" {
+    if method != MethodBuiltinKind::Read {
         return Ok(None);
     }
     let Some(Some(dst_lv)) = arg_lvalues.first() else {
         return Ok(Some(Val::Bool(false)));
     };
-    let dst_type = arg_types.first().and_then(Option::as_deref).unwrap_or("");
+    let dst_type = arg_exprs
+        .first()
+        .and_then(|e| infer_expr_type(e, fenv.local_types, fenv.frame, program))
+        .unwrap_or("");
     let arity: Option<u8> = match dst_type {
         "Param1" => Some(1),
         "Param2" => Some(2),
@@ -2588,7 +3212,7 @@ fn eval_params_read_ctx_method(
             values[i] = vm.mod_param_to_val(p);
         }
         let pobj = vm.alloc_obj(HeapObject::Param { arity: n, values })?;
-        vm.write_lvalue(dst_lv, Val::Obj(pobj), locals, interner);
+        vm.write_lvalue(dst_lv, Val::Obj(pobj), fenv.local_base, interner);
         return Ok(Some(Val::Bool(true)));
     }
 
@@ -2612,6 +3236,6 @@ fn eval_params_read_ctx_method(
     };
     let raw = vm.mod_param_to_val(&p);
     let coerced = vm.coerce_for_type(raw, dst_type, interner);
-    vm.write_lvalue(dst_lv, coerced, locals, interner);
+    vm.write_lvalue(dst_lv, coerced, fenv.local_base, interner);
     Ok(Some(Val::Bool(true)))
 }

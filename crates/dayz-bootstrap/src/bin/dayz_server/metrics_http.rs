@@ -14,6 +14,13 @@ const POLL_SLEEP: Duration = Duration::from_millis(15);
 const STREAM_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_BUF_BYTES: usize = 4096;
 
+fn serialize_arc_strings<S: serde::Serializer>(
+    values: &Arc<[String]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    values.as_ref().serialize(serializer)
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct LiveMetricsSnapshot {
     pub uptime_secs: u64,
@@ -38,12 +45,36 @@ pub(super) struct LiveMetricsSnapshot {
     pub pbo_verifications_rejected: u64,
     pub rcon_commands_handled: u64,
     pub anticheat_violations: u64,
-    pub mods_loaded: Vec<String>,
+    #[serde(serialize_with = "serialize_arc_strings")]
+    pub mods_loaded: Arc<[String]>,
     pub enforce_hooks_executed: u64,
     pub mod_rpcs_handled: u64,
     pub persistence_backups_enabled: usize,
     pub server_locked: bool,
     pub server_ready: bool,
+    pub replication_tick_us_total: u64,
+    pub replication_tick_count: u64,
+    pub replication_tick_max_us: u64,
+    pub replication_dispatch_us_total: u64,
+    pub replication_dispatch_count: u64,
+    pub replication_dispatch_max_us: u64,
+    pub transport_encrypt_us_total: u64,
+    pub transport_encrypt_count: u64,
+    pub transport_encrypt_max_us: u64,
+    pub transport_udp_send_us_total: u64,
+    pub transport_udp_send_count: u64,
+    pub transport_udp_send_max_us: u64,
+    pub persistence_us_total: u64,
+    pub persistence_count: u64,
+    pub persistence_max_us: u64,
+    pub replication_batches_dispatched: u64,
+    pub replication_reliable_packets_sent: u64,
+    pub replication_unreliable_packets_sent: u64,
+    pub replication_wire_bytes_sent: u64,
+    pub reliable_packets_acked: u64,
+    pub reliable_unacked_inflight: u64,
+    pub reliable_overflow_drops: u64,
+    pub reliable_retry_exhausted_drops: u64,
 }
 
 #[derive(Serialize)]
@@ -259,11 +290,8 @@ fn handle_connection(
             }
         }
         "/metrics.json" => {
-            let body_res = snapshot
-                .read()
-                .map(|guard| serde_json::to_vec(&*guard))
-                .ok()
-                .and_then(Result::ok);
+            let snap_opt = snapshot.read().ok().map(|guard| guard.clone());
+            let body_res = snap_opt.and_then(|s| serde_json::to_vec(&s).ok());
             match body_res {
                 Some(body) => {
                     let _ = write_http_response(stream, "200 OK", "", &body);
@@ -279,7 +307,8 @@ fn handle_connection(
             }
         }
         "/metrics" | "/metrics/prometheus" => {
-            let text_opt = snapshot.read().ok().map(|s| {
+            let snap_opt = snapshot.read().ok().map(|guard| guard.clone());
+            let text_opt = snap_opt.map(|s| {
                 format!(
                     "# TYPE dayz_players_online gauge\ndayz_players_online {}\n\
                      # TYPE dayz_synthetic_peers gauge\ndayz_synthetic_peers {}\n\
@@ -294,7 +323,20 @@ fn handle_connection(
                      # TYPE dayz_ce_active_events gauge\ndayz_ce_active_events {}\n\
                      # TYPE dayz_ce_events_expired_total counter\ndayz_ce_events_expired_total {}\n\
                      # TYPE dayz_rcon_commands_total counter\ndayz_rcon_commands_total {}\n\
-                     # TYPE dayz_anticheat_violations_total counter\ndayz_anticheat_violations_total {}\n",
+                     # TYPE dayz_anticheat_violations_total counter\ndayz_anticheat_violations_total {}\n\
+                     # TYPE dayz_replication_batches_dispatched_total counter\ndayz_replication_batches_dispatched_total {}\n\
+                     # TYPE dayz_replication_reliable_packets_sent_total counter\ndayz_replication_reliable_packets_sent_total {}\n\
+                     # TYPE dayz_replication_unreliable_packets_sent_total counter\ndayz_replication_unreliable_packets_sent_total {}\n\
+                     # TYPE dayz_replication_wire_bytes_sent_total counter\ndayz_replication_wire_bytes_sent_total {}\n\
+                     # TYPE dayz_reliable_packets_acked_total counter\ndayz_reliable_packets_acked_total {}\n\
+                     # TYPE dayz_reliable_unacked_inflight gauge\ndayz_reliable_unacked_inflight {}\n\
+                     # TYPE dayz_reliable_overflow_drops_total counter\ndayz_reliable_overflow_drops_total {}\n\
+                     # TYPE dayz_reliable_retry_exhausted_drops_total counter\ndayz_reliable_retry_exhausted_drops_total {}\n\
+                     # TYPE dayz_replication_tick_us_total counter\ndayz_replication_tick_us_total {}\n\
+                     # TYPE dayz_replication_dispatch_us_total counter\ndayz_replication_dispatch_us_total {}\n\
+                     # TYPE dayz_transport_encrypt_us_total counter\ndayz_transport_encrypt_us_total {}\n\
+                     # TYPE dayz_transport_udp_send_us_total counter\ndayz_transport_udp_send_us_total {}\n\
+                     # TYPE dayz_persistence_us_total counter\ndayz_persistence_us_total {}\n",
                     s.players_online,
                     s.synthetic_peers,
                     s.p99_tick_us,
@@ -309,6 +351,19 @@ fn handle_connection(
                     s.ce_events_expired_total,
                     s.rcon_commands_handled,
                     s.anticheat_violations,
+                    s.replication_batches_dispatched,
+                    s.replication_reliable_packets_sent,
+                    s.replication_unreliable_packets_sent,
+                    s.replication_wire_bytes_sent,
+                    s.reliable_packets_acked,
+                    s.reliable_unacked_inflight,
+                    s.reliable_overflow_drops,
+                    s.reliable_retry_exhausted_drops,
+                    s.replication_tick_us_total,
+                    s.replication_dispatch_us_total,
+                    s.transport_encrypt_us_total,
+                    s.transport_udp_send_us_total,
+                    s.persistence_us_total,
                 )
             });
             match text_opt {

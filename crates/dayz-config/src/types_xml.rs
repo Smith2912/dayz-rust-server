@@ -1,9 +1,10 @@
 //! Pure-Rust `types.xml` Central Economy loot definition parser and validator.
 
+use crate::fast_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::xml::{
-    Cursor, MAX_XML_BYTES, XmlError, unescape_entities, unescape_entities_into, validate_entities,
+    Cursor, LeafText, MAX_XML_BYTES, XmlError, unescape_entities, unescape_entities_into,
+    validate_entities,
 };
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 pub const MAX_TYPE_COST: u32 = 1000;
@@ -184,7 +185,7 @@ impl TypesMergeCounts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypesDatabase {
     entries: Vec<ItemTypeEntry>,
-    index: HashMap<String, usize>,
+    index: FxHashMap<String, usize>,
 }
 
 /// Alias matching DayZ `types.xml` CE configuration naming.
@@ -210,17 +211,23 @@ impl TypesDatabase {
 
         let mut seen_attrs = Vec::with_capacity(8);
         let (root_name, root_self_closing) =
-            cursor.parse_open_tag_with(&mut seen_attrs, |_, raw| validate_entities(raw))?;
+            cursor.parse_open_tag_with_amp(&mut seen_attrs, |_, raw, has_amp| {
+                if has_amp {
+                    validate_entities(raw)
+                } else {
+                    Ok(())
+                }
+            })?;
         if root_name != "types" {
             return Err(TypesXmlError::WrongRoot {
                 found: root_name.to_owned(),
             });
         }
 
-        // Typical <type> entry is ~300-450 bytes; pre-size cleanly without over-allocating.
-        let estimated = (trimmed_bom.len() / 320).clamp(16, 16_384);
+        // Typical <type> entry is ~340-450 bytes; pre-size cleanly without over-allocating.
+        let estimated = (trimmed_bom.len() / 350).clamp(16, 16_384);
         let mut entries = Vec::with_capacity(estimated);
-        let mut index = HashMap::with_capacity(estimated);
+        let mut index = FxHashMap::with_capacity_and_hasher(estimated, FxBuildHasher::default());
         let mut text_buf = String::with_capacity(64);
 
         if !root_self_closing {
@@ -267,7 +274,6 @@ impl TypesDatabase {
             return Err(TypesXmlError::Xml(XmlError::TrailingContent));
         }
 
-        entries.shrink_to_fit();
         Ok(Self { entries, index })
     }
 
@@ -495,7 +501,16 @@ impl TypesDatabase {
     /// Validate Central Economy invariants across all parsed `<type>` entries.
     pub fn validate(&self) -> Result<(), Vec<TypesValidationError>> {
         let mut errors = Vec::new();
-        let mut seen = HashSet::with_capacity(self.entries.len());
+        // `self.index` maps every unique entry name to an index; if `index.len() == entries.len()`,
+        // all entry names are guaranteed distinct without allocating or hashing a `seen` set.
+        let mut seen = if self.index.len() != self.entries.len() {
+            Some(FxHashSet::with_capacity_and_hasher(
+                self.entries.len(),
+                FxBuildHasher::default(),
+            ))
+        } else {
+            None
+        };
 
         for entry in &self.entries {
             let mut push = |msg: String| {
@@ -507,7 +522,9 @@ impl TypesDatabase {
 
             if entry.name.trim().is_empty() {
                 push("type name must not be empty".to_owned());
-            } else if !seen.insert(entry.name.as_str()) {
+            } else if let Some(seen_set) = seen.as_mut()
+                && !seen_set.insert(entry.name.as_str())
+            {
                 push("duplicate type name".to_owned());
             }
 
@@ -607,14 +624,17 @@ fn parse_partial_type_entry_stream<'a>(
     text_buf: &mut String,
     strict_flags: bool,
 ) -> Result<PartialItemTypeEntry, TypesXmlError> {
-    let mut raw_type_name: Option<&'a str> = None;
-    let (tag_name, self_closing) = cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
-        validate_entities(raw)?;
-        if attr == "name" {
-            raw_type_name = Some(raw);
-        }
-        Ok(())
-    })?;
+    let mut raw_type_name: Option<(&'a str, bool)> = None;
+    let (tag_name, self_closing) =
+        cursor.parse_open_tag_with_amp(seen_attrs, |attr, raw, has_amp| {
+            if has_amp {
+                validate_entities(raw)?;
+            }
+            if attr == "name" {
+                raw_type_name = Some((raw, has_amp));
+            }
+            Ok(())
+        })?;
 
     if tag_name != "type" {
         return Err(TypesXmlError::UnexpectedChild {
@@ -623,7 +643,8 @@ fn parse_partial_type_entry_stream<'a>(
     }
 
     let name = match raw_type_name {
-        Some(raw) => unescape_entities(raw)?,
+        Some((raw, false)) => raw.to_owned(),
+        Some((raw, true)) => unescape_entities(raw)?,
         None => {
             return Err(TypesXmlError::MissingAttribute {
                 type_name: "<unnamed>".to_owned(),
@@ -683,19 +704,21 @@ fn parse_partial_type_entry_stream<'a>(
                     let _ = cursor.read_cdata_slice()?;
                 }
                 _ => {
-                    let mut raw_attr_name: Option<&'a str> = None;
-                    let mut flag_attrs: [Option<&'a str>; 6] = [None; 6];
+                    let mut raw_attr_name: Option<(&'a str, bool)> = None;
+                    let mut flag_attrs: [Option<(&'a str, bool)>; 6] = [None; 6];
                     let (child_name, child_self_closing) =
-                        cursor.parse_open_tag_with(seen_attrs, |attr, raw| {
-                            validate_entities(raw)?;
+                        cursor.parse_open_tag_with_amp(seen_attrs, |attr, raw, has_amp| {
+                            if has_amp {
+                                validate_entities(raw)?;
+                            }
                             match attr {
-                                "name" | "user" => raw_attr_name = Some(raw),
-                                "count_in_cargo" => flag_attrs[0] = Some(raw),
-                                "count_in_hoarder" => flag_attrs[1] = Some(raw),
-                                "count_in_map" => flag_attrs[2] = Some(raw),
-                                "count_in_player" => flag_attrs[3] = Some(raw),
-                                "crafted" => flag_attrs[4] = Some(raw),
-                                "deloot" => flag_attrs[5] = Some(raw),
+                                "name" | "user" => raw_attr_name = Some((raw, has_amp)),
+                                "count_in_cargo" => flag_attrs[0] = Some((raw, has_amp)),
+                                "count_in_hoarder" => flag_attrs[1] = Some((raw, has_amp)),
+                                "count_in_map" => flag_attrs[2] = Some((raw, has_amp)),
+                                "count_in_player" => flag_attrs[3] = Some((raw, has_amp)),
+                                "crafted" => flag_attrs[4] = Some((raw, has_amp)),
+                                "deloot" => flag_attrs[5] = Some((raw, has_amp)),
                                 _ => {}
                             }
                             Ok(())
@@ -704,11 +727,15 @@ fn parse_partial_type_entry_stream<'a>(
                     match child_name {
                         "nominal" | "lifetime" | "restock" | "min" | "cost" | "quantmin"
                         | "quantmax" => {
-                            text_buf.clear();
-                            if !child_self_closing {
-                                cursor.read_leaf_text_into(child_name, 2, text_buf)?;
-                            }
-                            let trimmed = text_buf.trim();
+                            let raw_slice: &str = if child_self_closing {
+                                ""
+                            } else {
+                                match cursor.read_leaf_text_fast(child_name, 2, text_buf)? {
+                                    LeafText::Borrowed(s) => s,
+                                    LeafText::Scratch => text_buf.as_str(),
+                                }
+                            };
+                            let trimmed = fast_trim(raw_slice);
                             match child_name {
                                 "nominal" => {
                                     let v = parse_u32_field(&name, "nominal", trimmed)?;
@@ -828,51 +855,68 @@ fn parse_partial_type_entry_stream<'a>(
                                 cursor.skip_element_body("category", 2)?;
                             }
                             if category.is_none() {
-                                let raw_cat = raw_attr_name.ok_or_else(|| {
+                                let (raw_cat, has_amp) = raw_attr_name.ok_or_else(|| {
                                     TypesXmlError::MissingAttribute {
                                         type_name: name.clone(),
                                         element: "category",
                                         attr: "name",
                                     }
                                 })?;
-                                category = Some(Some(unescape_entities(raw_cat)?));
+                                let cat = if has_amp {
+                                    unescape_entities(raw_cat)?
+                                } else {
+                                    raw_cat.to_owned()
+                                };
+                                category = Some(Some(cat));
                             }
                         }
                         "tag" => {
                             if !child_self_closing {
                                 cursor.skip_element_body("tag", 2)?;
                             }
-                            let raw_tag =
+                            let (raw_tag, has_amp) =
                                 raw_attr_name.ok_or_else(|| TypesXmlError::MissingAttribute {
                                     type_name: name.clone(),
                                     element: "tag",
                                     attr: "name",
                                 })?;
-                            tags.push(unescape_entities(raw_tag)?);
+                            tags.push(if has_amp {
+                                unescape_entities(raw_tag)?
+                            } else {
+                                raw_tag.to_owned()
+                            });
                         }
                         "usage" => {
                             if !child_self_closing {
                                 cursor.skip_element_body("usage", 2)?;
                             }
-                            let raw_usage =
+                            let (raw_usage, has_amp) =
                                 raw_attr_name.ok_or_else(|| TypesXmlError::MissingAttribute {
                                     type_name: name.clone(),
                                     element: "usage",
                                     attr: "name",
                                 })?;
-                            usages.push(unescape_entities(raw_usage)?);
+                            usages.push(if has_amp {
+                                unescape_entities(raw_usage)?
+                            } else {
+                                raw_usage.to_owned()
+                            });
                         }
                         "value" => {
                             if !child_self_closing {
                                 cursor.skip_element_body("value", 2)?;
                             }
-                            let raw_val =
+                            let (raw_val, has_amp) =
                                 raw_attr_name.ok_or_else(|| TypesXmlError::MissingAttribute {
                                     type_name: name.clone(),
                                     element: "value",
                                     attr: "name",
                                 })?;
-                            values.push(unescape_entities(raw_val)?);
+                            values.push(if has_amp {
+                                unescape_entities(raw_val)?
+                            } else {
+                                raw_val.to_owned()
+                            });
                         }
                         other => {
                             if !child_self_closing {
@@ -907,7 +951,37 @@ fn parse_partial_type_entry_stream<'a>(
 }
 
 #[inline]
+fn fast_trim(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return s;
+    }
+    let first = b[0];
+    let last = b[b.len() - 1];
+    if first > b' ' && first < 0x80 && last > b' ' && last < 0x80 {
+        return s;
+    }
+    s.trim()
+}
+
+#[inline]
 fn parse_u32_field(type_name: &str, field: &'static str, s: &str) -> Result<u32, TypesXmlError> {
+    let b = s.as_bytes();
+    if !b.is_empty() && b.len() <= 9 {
+        let mut val = 0u32;
+        let mut ok = true;
+        for &ch in b {
+            let d = ch.wrapping_sub(b'0');
+            if d > 9 {
+                ok = false;
+                break;
+            }
+            val = val * 10 + u32::from(d);
+        }
+        if ok {
+            return Ok(val);
+        }
+    }
     s.parse::<u32>().map_err(|_| TypesXmlError::InvalidNumber {
         type_name: type_name.to_owned(),
         field,
@@ -917,6 +991,30 @@ fn parse_u32_field(type_name: &str, field: &'static str, s: &str) -> Result<u32,
 
 #[inline]
 fn parse_i32_field(type_name: &str, field: &'static str, s: &str) -> Result<i32, TypesXmlError> {
+    let b = s.as_bytes();
+    if b == b"-1" {
+        return Ok(-1);
+    }
+    let (neg, digits) = if b.first() == Some(&b'-') {
+        (true, &b[1..])
+    } else {
+        (false, b)
+    };
+    if !digits.is_empty() && digits.len() <= 9 {
+        let mut val = 0i32;
+        let mut ok = true;
+        for &ch in digits {
+            let d = ch.wrapping_sub(b'0');
+            if d > 9 {
+                ok = false;
+                break;
+            }
+            val = val * 10 + i32::from(d);
+        }
+        if ok {
+            return Ok(if neg { -val } else { val });
+        }
+    }
     s.parse::<i32>().map_err(|_| TypesXmlError::InvalidNumber {
         type_name: type_name.to_owned(),
         field,
@@ -928,20 +1026,27 @@ fn parse_i32_field(type_name: &str, field: &'static str, s: &str) -> Result<i32,
 fn parse_flag_raw(
     type_name: &str,
     attr: &'static str,
-    raw: Option<&str>,
+    raw: Option<(&str, bool)>,
     scratch: &mut String,
 ) -> Result<bool, TypesXmlError> {
-    let raw = raw.ok_or_else(|| TypesXmlError::MissingAttribute {
+    let (raw, has_amp) = raw.ok_or_else(|| TypesXmlError::MissingAttribute {
         type_name: type_name.to_owned(),
         element: "flags",
         attr,
     })?;
-    let val_str = if raw.as_bytes().contains(&b'&') {
+    if !has_amp {
+        match raw.as_bytes() {
+            b"0" => return Ok(false),
+            b"1" => return Ok(true),
+            _ => {}
+        }
+    }
+    let val_str = if has_amp {
         scratch.clear();
         unescape_entities_into(raw, scratch)?;
         scratch.trim()
     } else {
-        raw.trim()
+        fast_trim(raw)
     };
     match val_str {
         "0" => Ok(false),

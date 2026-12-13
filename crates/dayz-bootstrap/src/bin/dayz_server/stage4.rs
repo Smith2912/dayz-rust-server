@@ -3,7 +3,7 @@ mod field;
 mod mobility;
 mod protection;
 use super::{
-    vehicle_world,
+    vehicle_world::{self, FxHashMap, VehiclePersistDigest, VehicleSaveScratch},
     action_manager::{
         CMD_ACTIONINT_INTERRUPT, DecodedUdt, PlayerActionState, ResolvedActionKind,
         WireInventoryLocation, decode_udt, encode_ack_accept, encode_action_interrupt,
@@ -18,7 +18,8 @@ use super::{
     },
     stage5::{
         ActivePlayerSession, ZombieTerritoryZone, activity_from_frame,
-        build_environment_delta_packets, build_hud_and_stamina_sync_packets_with_handler,
+        append_hud_and_stamina_sync_packets_with_medical, build_environment_delta_packets,
+        build_hud_and_stamina_sync_packets_with_handler,
         build_hud_and_stamina_sync_packets_with_medical, build_scheduler_from_config,
         build_server_time_msg, build_vitals_sync_packets, build_weather_init_msg,
         attach_spawnable_children_for_object, collect_zombie_territory_zones, compute_fall_damage,
@@ -97,7 +98,7 @@ use dayz_enforce::{
     encode_world_fireplace_payload,
     encode_world_weapon_payload,
     vehicles::{
-        VehicleDriverInput, VehicleKind, VehicleRuntimeState, decode_vehicle_payload,
+        VehicleBody, VehicleDriverInput, VehicleKind, VehicleRuntimeState, decode_vehicle_payload,
     },
     world_storage::{
         AsyncWorldObjectStore, PersistedChildItem, PersistedWorldObject, WorldObjectKind,
@@ -158,29 +159,33 @@ use dayz_world::{
     has_line_of_sight_with_static, load_world_from_roots, query_melee_cone_into, resolve_nav_surface_y,
     replication_wire::{
         BacktrackingStateDayZPlayerMsg, BuildingDoorState, FireWeaponMsg, ImpactEffectsMsg,
-        InteractBuildingMsg, InventoryCommandMsg, MSG_CREATE_DAYZ_CREATURE, MSG_CREATE_DAYZ_PLAYER,
+        InteractBuildingMsg, InventoryCommandMsg, MSG_CREATE_BOAT, MSG_CREATE_CAR,
+        MSG_CREATE_DAYZ_CREATURE, MSG_CREATE_DAYZ_PLAYER,
         MSG_FIRE_WEAPON, MSG_IMPACT_EFFECTS_27, MSG_IMPACT_EFFECTS_28, MSG_IMPACT_EFFECTS_SOURCES,
-        MSG_SHOT_EVENT_BATCH, MSG_UPDATE_DAYZ_PLAYER, MSG_UPDATE_POSITION_VEHICLE,
+        MSG_SHOT_EVENT_BATCH, MSG_UPDATE_DAYZ_PLAYER, MSG_UPDATE_ENTITY_AI_INCREMENTAL,
+        MSG_UPDATE_POSITION_VEHICLE,
         NetworkMovementMsg, RELIABLE_COALESCE_MTU_BYTES, ReplicationMessage, SJ_ACTION_ACK_ACCEPT,
         SJ_ACTION_INTERRUPT, SJ_ADS_RESET, SJ_GESTURE_REQUEST, SJ_INVENTORY, SJ_INVENTORY_FAILURE,
         SJ_QUICKBAR_SET_SHORTCUT, SJ_WEAPON_LIFT, ScriptRpcMsg, ShotEventBatchMsg, SyncJunctureMsg,
         UNRELIABLE_COALESCE_MTU_BYTES, UpdateBuildingMsg, UpdateDayZCreatureAIIncrementalMsg,
         UpdateDayZCreatureMsg, UpdateEntityAiIncrementalMsg, UpdatePersonMsg,
-        UpdateTransportMsg, UpdateVehicleMsg, coalesce_framed_packets_into_mtu_batches,
+        UpdateTransportMsg, UpdateVehicleMsg, MSG_MESSAGES_BATCH,
         decode_message_packet, merge_mission_addons,
     },
     wire_codec::{
         AnimalUpdateState, CreateLocation, INFECTED_CMD_ATTACK, INFECTED_CMD_DEATH,
         INFECTED_CMD_HIT_HEAVY, INFECTED_CMD_HIT_LIGHT, INFECTED_CMD_TURN, InfectedAnimCommand,
-        InfectedUpdateState, ParamsWriter, QStreamReader, QStreamWriter,
+        InfectedUpdateState, ParamsWriter, QStreamReader, QStreamWriter, WireReader,
         ZOMBIE_MIND_STATE_CALM, ZOMBIE_MIND_STATE_CHASE, ZOMBIE_MIND_STATE_DEAD,
         ZOMBIE_MIND_STATE_DISTURBED, ZOMBIE_MIND_STATE_FIGHT, decode_dayz_player_update_state,
         encode_animal_update_state_with_transform,
-        encode_base_building_script_sync, encode_boat_script_sync, encode_car_script_sync,
+        encode_base_building_script_sync, encode_boat_script_sync_array,
+        encode_car_script_sync_array,
         encode_chemlight_script_sync, encode_energy_manager_script_sync,
         encode_fence_script_sync, encode_fireplace_script_sync, encode_heatpack_script_sync,
         encode_infected_update_state_with_transform, encode_roadflare_script_sync,
         encode_zombie_script_sync_with_speed, hash37_lower, quat_from_yaw,
+        read_presence_mask_u64, write_uleb128_u32, write_uleb128_u64,
     },
     world_runtime::{ClientOutboundBatch, default_item_quantity_for_classname},
 };
@@ -188,6 +193,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr},
+    ops::Range,
     path::Path,
     rc::Rc,
     time::Instant,
@@ -535,6 +541,117 @@ impl PlayersDbBackend for PlayersDbHandle {
 pub(super) use dayz_bootstrap::ce_events::DynamicEventKind;
 use dayz_bootstrap::ce_events::{EventScheduler, initialize_condition};
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StageTimingAccumulator {
+    pub total_us: u64,
+    pub count: u64,
+    pub max_us: u64,
+}
+
+impl StageTimingAccumulator {
+    #[inline]
+    pub(super) fn record_us(&mut self, us: u64) {
+        self.total_us = self.total_us.saturating_add(us);
+        self.count = self.count.saturating_add(1);
+        if us > self.max_us {
+            self.max_us = us;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CoalesceScratch {
+    pub slab: Vec<u8>,
+    pub ranges: Vec<Range<usize>>,
+    pub chunk: Vec<u8>,
+}
+
+impl CoalesceScratch {
+    fn with_default_cap() -> Self {
+        Self {
+            slab: Vec::with_capacity(4096),
+            ranges: Vec::with_capacity(16),
+            chunk: Vec::with_capacity(1536),
+        }
+    }
+}
+
+type InfectedAnimUpdateItem = (
+    u64,
+    NetId,
+    u64,
+    InfectedUpdateState,
+    Option<Vec<u8>>,
+    i32,
+    i32,
+    Option<f32>,
+    u8,
+    [f32; 3],
+    f32,
+    bool,
+);
+
+type AnimalPosUpdateItem = (
+    u64,
+    NetId,
+    u64,
+    CreatureKind,
+    AnimalUpdateState,
+    u8,
+    [f32; 3],
+    f32,
+    bool,
+);
+
+type CreatureAgentSnapshot = (
+    u64,
+    NetId,
+    u64,
+    bool,
+    CreatureKind,
+    AiBrainState,
+    u32,
+    [f32; 3],
+    f32,
+    [f32; 3],
+    f32,
+    f32,
+);
+
+#[derive(Default)]
+pub(super) struct AiCreatureScratch {
+    pub visibility: Vec<(u64, f32)>,
+    pub attack_started: HashSet<u64>,
+    pub agent_snapshots: Vec<CreatureAgentSnapshot>,
+    pub active_observers: Vec<[f32; 3]>,
+    pub anim_updates: Vec<InfectedAnimUpdateItem>,
+    pub animal_updates: Vec<AnimalPosUpdateItem>,
+    pub delivered_sessions: Vec<SessionId>,
+    pub pkt_slab: Vec<u8>,
+    pub session_rel_ranges: HashMap<SessionId, Vec<Range<usize>>>,
+    pub session_unrel_ranges: HashMap<SessionId, Vec<Range<usize>>>,
+}
+
+#[derive(Default)]
+pub(super) struct VehicleStepScratch {
+    pub active_ids: Vec<NetId>,
+    pub active_bodies: Vec<VehicleBody>,
+    pub inactive_bodies: Vec<VehicleBody>,
+    pub inactive_cells: Vec<(i64, u32)>,
+    pub nearby_bodies: Vec<VehicleBody>,
+    pub seats_buf: Vec<Option<u64>>,
+    pub dirty_persist: Vec<NetId>,
+    pub seat_syncs: Vec<(u64, [f32; 3], f32)>,
+    pub crash_injuries: Vec<(u64, f32, f32)>,
+    pub netsync_events: Vec<(NetId, u8)>,
+    pub spatial_candidates: Vec<NetId>,
+    pub untracked_vehicles: Vec<NetId>,
+    pub pkt_buf: Vec<u8>,
+    pub create_sync_slab: Vec<u8>,
+    pub create_sync_cache: FxHashMap<NetId, Range<usize>>,
+    pub shutdown_ids: Vec<NetId>,
+}
+
 pub(super) struct Stage4Coordinator {
     pub battleye: Option<Protection>,
     pub pbo_engine: Option<PboVerificationEngine>,
@@ -593,6 +710,14 @@ pub(super) struct Stage4Coordinator {
     pub synthetic_last_respawn_ms: u64,
     pub synthetic_creature_respawn_at_ms: u64,
     pub replication_batches_buf: Vec<ClientOutboundBatch>,
+    pub remote_flag_packets_buf: Vec<Vec<u8>>,
+    pub coalesce_scratch: CoalesceScratch,
+    pub ai_scratch: AiCreatureScratch,
+    pub inv_net_to_local_scratch: HashMap<NetId, u32>,
+    pub datagram_msg_buf: Vec<u8>,
+    pub synth_uid_buf: String,
+    pub survival_sync_sessions_buf: Vec<SessionId>,
+    pub survival_wetness_updates_buf: Vec<(NetId, f32)>,
     pub force_replication_refresh: bool,
     pub players_db: Option<PlayersDbHandle>,
     pub world_store: Option<AsyncWorldObjectStore>,
@@ -609,8 +734,8 @@ pub(super) struct Stage4Coordinator {
     pub creature_last_mind_state: HashMap<u64, i32>,
     pub creature_last_transform_sync: HashMap<u64, ([f32; 3], f32, u64)>,
     pub creature_last_lod: HashMap<u64, u8>,
-    pub session_creature_lod: HashMap<(SessionId, u64), u8>,
-    pub session_creature_synced: HashSet<(SessionId, u64)>,
+    pub session_creature_lod: HashMap<SessionId, HashMap<u64, u8>>,
+    pub session_creature_synced: HashMap<SessionId, HashSet<u64>>,
     pub creature_last_script_speed: HashMap<u64, f32>,
     pub creature_settle_until_ms: HashMap<u64, u64>,
     pub static_building_doors: StaticBuildingDoorIndex,
@@ -666,21 +791,32 @@ pub(super) struct Stage4Coordinator {
     recipes: dayz_enforce::crafting::RecipeCatalog,
     pub fireplaces: HashMap<NetId, FireplaceState>,
     pub base_structures: HashMap<NetId, BaseStructureState>,
-    pub vehicles: HashMap<NetId, VehicleRuntimeState>,
-    pub vehicle_by_object_id: HashMap<u64, NetId>,
-    pub player_vehicle_seat: HashMap<u64, (NetId, usize)>,
-    pub vehicle_driver_inputs: HashMap<NetId, VehicleDriverInput>,
+    pub vehicles: FxHashMap<NetId, VehicleRuntimeState>,
+    pub vehicle_by_object_id: FxHashMap<u64, NetId>,
+    pub player_vehicle_seat: FxHashMap<u64, (NetId, usize)>,
+    pub vehicle_driver_inputs: FxHashMap<NetId, VehicleDriverInput>,
     pub last_vehicle_tick_ms: u64,
+    pub vehicle_scratch: VehicleStepScratch,
+    pub vehicle_save_scratch: VehicleSaveScratch,
+    pub vehicle_last_persisted: FxHashMap<NetId, VehiclePersistDigest>,
     pub recent_firearm_shots: HashMap<SessionId, VecDeque<RecentFirearmShot>>,
     pub armed_explosives: HashMap<u64, (NetId, [f32; 3], u64, u64, f32)>,
     pub dpnid_to_session: HashMap<u32, SessionId>,
     pub uid_to_session: HashMap<String, SessionId>,
+    pub object_id_to_dpnid: HashMap<u64, i32>,
     pub timed_out_buf: Vec<(SessionId, u32)>,
     pub auth_sessions_buf: Vec<SessionId>,
     pub chat_encode_buf: Vec<u8>,
     pub max_client_state_reached: u32,
     pub inputs_received: u64,
     pub batches_coalesced: u64,
+    pub replication_batches_dispatched: u64,
+    pub replication_reliable_packets_sent: u64,
+    pub replication_unreliable_packets_sent: u64,
+    pub replication_wire_bytes_sent: u64,
+    pub replication_tick_timing: StageTimingAccumulator,
+    pub replication_dispatch_timing: StageTimingAccumulator,
+    pub persistence_timing: StageTimingAccumulator,
     pub players_spawned: u64,
     pub creatures_spawned: u64,
     pub creatures_replicated: u64,
@@ -923,6 +1059,14 @@ impl Stage4Coordinator {
             synthetic_last_respawn_ms: 0,
             synthetic_creature_respawn_at_ms: 0,
             replication_batches_buf: Vec::with_capacity(32),
+            remote_flag_packets_buf: Vec::with_capacity(16),
+            coalesce_scratch: CoalesceScratch::with_default_cap(),
+            ai_scratch: AiCreatureScratch::default(),
+            inv_net_to_local_scratch: HashMap::with_capacity(64),
+            datagram_msg_buf: Vec::with_capacity(2048),
+            synth_uid_buf: String::with_capacity(32),
+            survival_sync_sessions_buf: Vec::with_capacity(16),
+            survival_wetness_updates_buf: Vec::with_capacity(16),
             force_replication_refresh: false,
             players_db: None,
             world_store: None,
@@ -940,7 +1084,7 @@ impl Stage4Coordinator {
             creature_last_transform_sync: HashMap::new(),
             creature_last_lod: HashMap::new(),
             session_creature_lod: HashMap::new(),
-            session_creature_synced: HashSet::new(),
+            session_creature_synced: HashMap::new(),
             creature_last_script_speed: HashMap::new(),
             creature_settle_until_ms: HashMap::new(),
             static_building_doors: StaticBuildingDoorIndex::empty(),
@@ -996,21 +1140,32 @@ impl Stage4Coordinator {
             recipes: Default::default(),
             fireplaces: HashMap::new(),
             base_structures: HashMap::new(),
-            vehicles: HashMap::new(),
-            vehicle_by_object_id: HashMap::new(),
-            player_vehicle_seat: HashMap::new(),
-            vehicle_driver_inputs: HashMap::new(),
+            vehicles: FxHashMap::default(),
+            vehicle_by_object_id: FxHashMap::default(),
+            player_vehicle_seat: FxHashMap::default(),
+            vehicle_driver_inputs: FxHashMap::default(),
             last_vehicle_tick_ms: 0,
+            vehicle_scratch: VehicleStepScratch::default(),
+            vehicle_save_scratch: VehicleSaveScratch::default(),
+            vehicle_last_persisted: FxHashMap::default(),
             recent_firearm_shots: HashMap::new(),
             armed_explosives: HashMap::new(),
             dpnid_to_session: HashMap::new(),
             uid_to_session: HashMap::new(),
+            object_id_to_dpnid: HashMap::new(),
             timed_out_buf: Vec::new(),
             auth_sessions_buf: Vec::new(),
             chat_encode_buf: Vec::with_capacity(256),
             max_client_state_reached: 0,
             inputs_received: 0,
             batches_coalesced: 0,
+            replication_batches_dispatched: 0,
+            replication_reliable_packets_sent: 0,
+            replication_unreliable_packets_sent: 0,
+            replication_wire_bytes_sent: 0,
+            replication_tick_timing: StageTimingAccumulator::default(),
+            replication_dispatch_timing: StageTimingAccumulator::default(),
+            persistence_timing: StageTimingAccumulator::default(),
             players_spawned: 0,
             creatures_spawned: 0,
             creatures_replicated: 0,
@@ -1810,6 +1965,8 @@ impl Stage4Coordinator {
                     self.von_relay.register_peer(dpnid, spawned.position);
                     self.movement_validator
                         .register_player(u64::from(dpnid), spawned.position);
+                    self.object_id_to_dpnid
+                        .insert(spawned.object_id, dpnid as i32);
                     self.synthetic_peers.push(SyntheticCompanionPeer {
                         dpnid,
                         uid,
@@ -2560,6 +2717,7 @@ impl Stage4Coordinator {
                 phase_c_ask_sent: false,
                 god_mode: false,
                 joined_at_ms: self.elapsed_ms(),
+                inventory_dirty: true,
             },
         );
         (pos, yaw, new_character)
@@ -3106,12 +3264,17 @@ impl Stage4Coordinator {
         let spawn_now_ms = self.elapsed_ms();
         let mut spawned_owner_dpnid = None;
         if let Some(sess) = self.sessions.get_mut(&session) {
+            if let Some(old_oid) = sess.world_object_id {
+                self.object_id_to_dpnid.remove(&old_oid);
+            }
             sess.world_net_id = Some(spawned.net_id);
             sess.world_object_id = Some(spawned.object_id);
             sess.spawn_pos = spawned.position;
             sess.source_addr = Some(source);
             sess.spawn_protected_until_ms = spawn_now_ms.saturating_add(5_000);
+            sess.inventory_dirty = true;
             spawned_owner_dpnid = Some(sess.dpnid);
+            self.object_id_to_dpnid.insert(spawned.object_id, sess.dpnid);
         }
         self.session_stomach
             .entry(session)
@@ -3183,8 +3346,11 @@ impl Stage4Coordinator {
     pub(super) fn sync_player_inventory_to_sim(&mut self, session: SessionId) {
         let Some((uid, player_net_id)) = self
             .sessions
-            .get(&session)
-            .and_then(|s| s.world_net_id.map(|nid| (s.uid.clone(), nid)))
+            .get_mut(&session)
+            .and_then(|s| {
+                s.inventory_dirty = false;
+                s.world_net_id.map(|nid| (s.uid.clone(), nid))
+            })
         else {
             return;
         };
@@ -3199,7 +3365,8 @@ impl Stage4Coordinator {
         {
             children.push(h_obj.net_id);
         }
-        let mut net_to_local: HashMap<NetId, u32> = HashMap::with_capacity(children.len());
+        let mut net_to_local = core::mem::take(&mut self.inv_net_to_local_scratch);
+        net_to_local.clear();
         let mut next_local_id = 1u32;
         for &child_nid in &children {
             let Some(obj) = self.world_runtime.registry().get(child_nid) else {
@@ -3311,16 +3478,46 @@ impl Stage4Coordinator {
                 energy_remaining,
             });
         }
+        self.inv_net_to_local_scratch = net_to_local;
         if let Some(sim) = self.enforce_mission.player_sim_mut(&uid) {
             sim.persisted_inventory = tree;
         }
     }
 
-    pub(super) fn sync_all_active_player_inventories_to_sim(&mut self) {
-        let sids: Vec<SessionId> = self.sessions.keys().copied().collect();
-        for sid in sids {
+    #[inline]
+    pub(super) fn mark_inventory_dirty(&mut self, session: SessionId) {
+        if let Some(sess) = self.sessions.get_mut(&session) {
+            sess.inventory_dirty = true;
+        }
+    }
+
+    pub(super) fn sync_dirty_player_inventories_to_sim(&mut self) {
+        if !self.sessions.values().any(|s| s.inventory_dirty) {
+            return;
+        }
+        let mut sids = core::mem::take(&mut self.auth_sessions_buf);
+        sids.clear();
+        for (&sid, sess) in &self.sessions {
+            if sess.inventory_dirty {
+                sids.push(sid);
+            }
+        }
+        for &sid in &sids {
             self.sync_player_inventory_to_sim(sid);
         }
+        sids.clear();
+        self.auth_sessions_buf = sids;
+    }
+
+    pub(super) fn sync_all_active_player_inventories_to_sim(&mut self) {
+        let mut sids = core::mem::take(&mut self.auth_sessions_buf);
+        sids.clear();
+        sids.extend(self.sessions.keys().copied());
+        for &sid in &sids {
+            self.sync_player_inventory_to_sim(sid);
+        }
+        sids.clear();
+        self.auth_sessions_buf = sids;
     }
 
     pub(super) fn on_session_disconnected(&mut self, session: SessionId) {
@@ -3335,21 +3532,23 @@ impl Stage4Coordinator {
         self.session_stamina_sync_state.remove(&session);
         self.session_hands_item.remove(&session);
         self.recent_firearm_shots.remove(&session);
-        self.session_creature_lod.retain(|&(s, _), _| s != session);
-        self.session_creature_synced.retain(|&(s, _)| s != session);
+        self.session_creature_lod.remove(&session);
+        self.session_creature_synced.remove(&session);
         self.synced_doors.remove(&session);
         self.stop_cooking(session);
         let Some(sess) = self.sessions.remove(&session) else {
             return;
         };
-        if let Some(p_oid) = sess.world_object_id
-            && let Some((veh_net_id, seat_idx)) = self.player_vehicle_seat.remove(&p_oid)
-            && let Some(v) = self.vehicles.get_mut(&veh_net_id)
-        {
-            v.remove_occupant(p_oid);
-            if seat_idx == 0 {
-                self.vehicle_driver_inputs.remove(&veh_net_id);
-                v.stop_engine();
+        if let Some(p_oid) = sess.world_object_id {
+            self.object_id_to_dpnid.remove(&p_oid);
+            if let Some((veh_net_id, seat_idx)) = self.player_vehicle_seat.remove(&p_oid)
+                && let Some(v) = self.vehicles.get_mut(&veh_net_id)
+            {
+                v.remove_occupant(p_oid);
+                if seat_idx == 0 {
+                    self.vehicle_driver_inputs.remove(&veh_net_id);
+                    v.stop_engine();
+                }
             }
         }
         let dpnid_u32 = sess.dpnid.max(1) as u32;
@@ -3402,9 +3601,14 @@ impl Stage4Coordinator {
     pub(super) fn flush_persistence_on_shutdown(&mut self) {
         self.checkpoint_camp();
         self.save_active_players_to_db();
-        let veh_ids: Vec<NetId> = self.vehicles.keys().copied().collect();
-        for net_id in veh_ids {
-            self.persist_vehicle_state(net_id);
+        if !self.vehicles.is_empty() {
+            let mut veh_ids = core::mem::take(&mut self.vehicle_scratch.shutdown_ids);
+            veh_ids.clear();
+            veh_ids.extend(self.vehicles.keys().copied());
+            for &net_id in &veh_ids {
+                self.persist_vehicle_state(net_id);
+            }
+            self.vehicle_scratch.shutdown_ids = veh_ids;
         }
         if let Some(db) = self.players_db.as_mut() {
             db.flush_blocking();
@@ -3422,8 +3626,14 @@ impl Stage4Coordinator {
 
     pub(super) fn shutdown_persistence(&mut self) {
         self.checkpoint_camp();
-        for id in self.vehicles.keys().copied().collect::<Vec<_>>() {
-            self.persist_vehicle_state(id);
+        if !self.vehicles.is_empty() {
+            let mut veh_ids = core::mem::take(&mut self.vehicle_scratch.shutdown_ids);
+            veh_ids.clear();
+            veh_ids.extend(self.vehicles.keys().copied());
+            for &id in &veh_ids {
+                self.persist_vehicle_state(id);
+            }
+            self.vehicle_scratch.shutdown_ids = veh_ids;
         }
         self.save_active_players_to_db();
         if let Some(db) = self.players_db.take() {
@@ -3452,6 +3662,22 @@ impl Stage4Coordinator {
         min_client_state: u32,
         include_unreliable: bool,
     ) {
+        let dispatch_start = Instant::now();
+        let transport_before = if server.transport_timing_enabled() {
+            Some(server.transport_telemetry())
+        } else {
+            None
+        };
+        let mut dispatched_any = false;
+        let mut remote_flag_packets = core::mem::take(&mut self.remote_flag_packets_buf);
+        let mut coalesce = core::mem::take(&mut self.coalesce_scratch);
+        let mut veh_sync_slab = core::mem::take(&mut self.vehicle_scratch.create_sync_slab);
+        let mut veh_sync_cache = core::mem::take(&mut self.vehicle_scratch.create_sync_cache);
+        if !veh_sync_cache.is_empty() {
+            veh_sync_cache.clear();
+            veh_sync_slab.clear();
+        }
+
         for batch in batches.iter_mut() {
             let Some(&peer_sess) = self.dpnid_to_session.get(&batch.dpnid) else {
                 continue;
@@ -3463,45 +3689,76 @@ impl Stage4Coordinator {
                 continue;
             }
             let own_oid = peer_state.world_object_id;
-            rewrite_creature_create_packets(
-                &mut batch.reliable_packets,
-                &self.creature_by_object_id,
-                &self.creature_ai,
-            );
-            let mut remote_flag_packets: Vec<Vec<u8>> = Vec::new();
+            if !self.creature_by_object_id.is_empty() && !batch.reliable_packets.is_empty() {
+                rewrite_creature_create_packets(
+                    &mut batch.reliable_packets,
+                    &self.creature_by_object_id,
+                    &self.creature_ai,
+                );
+            }
+            remote_flag_packets.clear();
             for pkt in &batch.reliable_packets {
-                if let Ok(eid) = decode_uleb128(pkt, &mut 0) {
-                    if matches!(eid, dayz_world::replication_wire::MSG_CREATE_CAR | dayz_world::replication_wire::MSG_CREATE_BOAT)
-                        && let Ok(ReplicationMessage::CreateCar(msg) | ReplicationMessage::CreateBoat(msg)) = ReplicationMessage::decode_framed(pkt)
-                        && let Some(v) = self.vehicle_by_object_id.get(&msg.vehicle.object_id).and_then(|id| self.vehicles.get(id))
+                let mut eid_off = 0usize;
+                let eid = match pkt.first().copied() {
+                    Some(b) if b < 0x80 => {
+                        eid_off = 1;
+                        Ok(u32::from(b))
+                    }
+                    _ => decode_uleb128(pkt, &mut eid_off),
+                };
+                if let Ok(eid) = eid {
+                    if !self.vehicles.is_empty()
+                        && matches!(eid, MSG_CREATE_CAR | MSG_CREATE_BOAT)
                     {
-                        let mut state = UpdateTransportMsg::lights_update(v.object_id, v.headlights_on);
-                        state.crew = Some(v.crew_network_ids());
-                        if v.spec.door_count > 0 {
-                            state.vehicle.animations = Some((0..v.spec.door_count)
-                                .map(|i| f32::from((v.parts.doors_open_mask >> i) & 1)).collect());
-                        }
-                        let packet = if v.kind == VehicleKind::Boat {
-                            ReplicationMessage::UpdateTransport(state)
-                        } else {
-                            ReplicationMessage::UpdateCar(state)
-                        };
-                        if let Ok(bytes) = packet.encode_framed() {
-                            remote_flag_packets.push(bytes);
+                        let mut rd = WireReader::new(&pkt[eid_off..]);
+                        if read_presence_mask_u64(&mut rd, 18).is_ok()
+                            && let Ok(veh_oid) = rd.read_uleb128_u64()
+                            && let Some(&veh_nid) = self.vehicle_by_object_id.get(&veh_oid)
+                        {
+                            if let Some(range) = veh_sync_cache.get(&veh_nid) {
+                                remote_flag_packets.push(veh_sync_slab[range.clone()].to_vec());
+                            } else if let Some(v) = self.vehicles.get(&veh_nid) {
+                                let mut state =
+                                    UpdateTransportMsg::lights_update(v.object_id, v.headlights_on);
+                                state.crew = Some(v.crew_network_ids());
+                                if v.spec.door_count > 0 {
+                                    state.vehicle.animations = Some(
+                                        (0..v.spec.door_count)
+                                            .map(|i| f32::from((v.parts.doors_open_mask >> i) & 1))
+                                            .collect(),
+                                    );
+                                }
+                                let packet = if v.kind == VehicleKind::Boat {
+                                    ReplicationMessage::UpdateTransport(state)
+                                } else {
+                                    ReplicationMessage::UpdateCar(state)
+                                };
+                                let start = veh_sync_slab.len();
+                                if packet.encode_framed_into(&mut veh_sync_slab).is_ok() {
+                                    let end = veh_sync_slab.len();
+                                    veh_sync_cache.insert(veh_nid, start..end);
+                                    remote_flag_packets.push(veh_sync_slab[start..end].to_vec());
+                                } else {
+                                    veh_sync_slab.truncate(start);
+                                }
+                            }
                         }
                     } else if eid == MSG_CREATE_DAYZ_CREATURE {
                         self.creatures_replicated += 1;
                         if let Ok(ReplicationMessage::CreateDayZCreature(msg)) =
                             ReplicationMessage::decode_framed(pkt)
-                        {
-                            if let Some(&cid) =
+                            && let Some(&cid) =
                                 self.creature_by_object_id.get(&msg.vehicle.object_id)
-                            {
-                                // Client starts every newly created/re-entered creature at networkLOD 0
-                                // and needs its initial stance/idle/mindState + LOD override if >= 1.
-                                // `world_runtime.rs` already appends the initial `UpdateDayZCreature(56)` LOD=0 frame.
-                                self.session_creature_lod.insert((peer_sess, cid), 0);
-                                self.session_creature_synced.remove(&(peer_sess, cid));
+                        {
+                            // Client starts every newly created/re-entered creature at networkLOD 0
+                            // and needs its initial stance/idle/mindState + LOD override if >= 1.
+                            // `world_runtime.rs` already appends the initial `UpdateDayZCreature(56)` LOD=0 frame.
+                            self.session_creature_lod
+                                .entry(peer_sess)
+                                .or_default()
+                                .insert(cid, 0);
+                            if let Some(synced) = self.session_creature_synced.get_mut(&peer_sess) {
+                                synced.remove(&cid);
                             }
                         }
                     } else if eid == MSG_CREATE_DAYZ_PLAYER
@@ -3510,10 +3767,15 @@ impl Stage4Coordinator {
                         && Some(msg.vehicle.object_id) != own_oid
                     {
                         let owner_dpnid = self
-                            .sessions
-                            .values()
-                            .find(|s| s.world_object_id == Some(msg.vehicle.object_id))
-                            .map(|s| s.dpnid)
+                            .object_id_to_dpnid
+                            .get(&msg.vehicle.object_id)
+                            .copied()
+                            .or_else(|| {
+                                self.sessions
+                                    .values()
+                                    .find(|s| s.world_object_id == Some(msg.vehicle.object_id))
+                                    .map(|s| s.dpnid)
+                            })
                             .or_else(|| {
                                 self.synthetic_peers
                                     .iter()
@@ -3533,16 +3795,30 @@ impl Stage4Coordinator {
                     }
                 }
             }
-            batch.reliable_packets.extend(remote_flag_packets);
+            if !remote_flag_packets.is_empty() {
+                batch.reliable_packets.extend(remote_flag_packets.drain(..));
+            }
             // Replay the current state after CreateEntityAI for late observers.
-            for id in &batch.entered {
-                if let Some(pkt) = self.fireplaces.get(id).and_then(Self::fireplace_packet)
-                    .or_else(|| self.base_structures.get(id).and_then(Self::base_structure_packet))
-                {
-                    batch.reliable_packets.push(pkt);
+            if !batch.entered.is_empty()
+                && (!self.fireplaces.is_empty() || !self.base_structures.is_empty())
+            {
+                for id in &batch.entered {
+                    if let Some(pkt) = self
+                        .fireplaces
+                        .get(id)
+                        .and_then(Self::fireplace_packet)
+                        .or_else(|| {
+                            self.base_structures
+                                .get(id)
+                                .and_then(Self::base_structure_packet)
+                        })
+                    {
+                        batch.reliable_packets.push(pkt);
+                    }
                 }
             }
-            Self::send_coalesced_stream(
+            let (rel_pkts, rel_wire) = Self::send_coalesced_stream_into(
+                &mut coalesce,
                 &mut self.batches_coalesced,
                 server,
                 peer_sess,
@@ -3550,15 +3826,22 @@ impl Stage4Coordinator {
                 RELIABLE_COALESCE_MTU_BYTES,
                 true,
             );
-            if include_unreliable {
+            let mut unrel_pkts = 0u64;
+            let mut unrel_wire = 0u64;
+            if include_unreliable && !batch.unreliable_packets.is_empty() {
                 for pkt in &batch.unreliable_packets {
-                    if let Ok(eid) = decode_uleb128(pkt, &mut 0)
+                    let eid = match pkt.first().copied().map(u32::from) {
+                        Some(b) if b < 0x80 => Ok(b),
+                        _ => decode_uleb128(pkt, &mut 0),
+                    };
+                    if let Ok(eid) = eid
                         && (eid == MSG_UPDATE_DAYZ_PLAYER || eid == MSG_UPDATE_POSITION_VEHICLE)
                     {
                         self.movement_updates_broadcast += 1;
                     }
                 }
-                Self::send_coalesced_stream(
+                let (p, w) = Self::send_coalesced_stream_into(
+                    &mut coalesce,
                     &mut self.batches_coalesced,
                     server,
                     peer_sess,
@@ -3566,7 +3849,45 @@ impl Stage4Coordinator {
                     UNRELIABLE_COALESCE_MTU_BYTES,
                     false,
                 );
+                unrel_pkts = p;
+                unrel_wire = w;
             }
+            if rel_pkts > 0 || unrel_pkts > 0 {
+                dispatched_any = true;
+                self.replication_batches_dispatched += 1;
+                self.replication_reliable_packets_sent += rel_pkts;
+                self.replication_unreliable_packets_sent += unrel_pkts;
+                self.replication_wire_bytes_sent += rel_wire + unrel_wire;
+            }
+        }
+
+        self.remote_flag_packets_buf = remote_flag_packets;
+        self.coalesce_scratch = coalesce;
+        if !veh_sync_cache.is_empty() {
+            veh_sync_cache.clear();
+            veh_sync_slab.clear();
+        }
+        self.vehicle_scratch.create_sync_slab = veh_sync_slab;
+        self.vehicle_scratch.create_sync_cache = veh_sync_cache;
+
+        if dispatched_any {
+            let total_ns = dispatch_start
+                .elapsed()
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            let transport_ns = transport_before.map_or(0, |before| {
+                let after = server.transport_telemetry();
+                after
+                    .transport_encrypt_ns
+                    .saturating_sub(before.transport_encrypt_ns)
+                    .saturating_add(
+                        after
+                            .transport_udp_send_ns
+                            .saturating_sub(before.transport_udp_send_ns),
+                    )
+            });
+            let pure_dispatch_us = total_ns.saturating_sub(transport_ns) / 1_000;
+            self.replication_dispatch_timing.record_us(pure_dispatch_us);
         }
     }
 
@@ -3612,9 +3933,9 @@ impl Stage4Coordinator {
             &mut sess.last_synced_temp_c,
             &mut self.vitals_sync_scratch,
         );
-        let mut hud_scratch = Vec::with_capacity(3);
         let _ = build_hud_and_stamina_sync_packets_with_handler;
-        build_hud_and_stamina_sync_packets_with_medical(
+        let _ = build_hud_and_stamina_sync_packets_with_medical;
+        append_hud_and_stamina_sync_packets_with_medical(
             oid,
             &sim.vitals,
             Some(stomach),
@@ -3626,11 +3947,11 @@ impl Stage4Coordinator {
             last_cd,
             last_misc,
             &mut sess.last_synced_hud_masks,
-            &mut hud_scratch,
+            &mut self.vitals_sync_scratch,
         );
-        self.vitals_sync_scratch.extend(hud_scratch);
         if !self.vitals_sync_scratch.is_empty() {
-            Self::send_coalesced_stream(
+            Self::send_coalesced_stream_into(
+                &mut self.coalesce_scratch,
                 &mut self.batches_coalesced,
                 server,
                 session,
@@ -4110,39 +4431,143 @@ impl Stage4Coordinator {
         }
     }
 
+    #[inline]
+    fn is_vehicle_active(v: &VehicleRuntimeState) -> bool {
+        v.engine_on
+            || v.driver_oid().is_some()
+            || v.speed_ms != 0.
+            || v.last_crash_ms != 0
+            || v.horn_mode != 0
+            || v.push_sound_active
+            || v.velocity[1].abs() > 0.01
+    }
+
+    #[inline]
+    fn vehicle_cell_coord(x: f32) -> i32 {
+        (x * (1.0 / 64.0)).floor() as i32
+    }
+
+    #[inline]
+    fn pack_vehicle_cell(cx: i32, cz: i32) -> i64 {
+        ((cx as i64) << 32) | (cz as u32 as i64)
+    }
+
+    #[inline]
+    fn seat_world_position_with_ori(
+        v: &VehicleRuntimeState,
+        seat_idx: usize,
+        m: &[f32; 9],
+    ) -> [f32; 3] {
+        let local = v
+            .spec
+            .seat_local_offsets
+            .get(seat_idx)
+            .copied()
+            .unwrap_or([0.0, 0.7, 0.0]);
+        [
+            v.position[0] + local[0] * m[0] + local[1] * m[3] + local[2] * m[6],
+            v.position[1] + local[0] * m[1] + local[1] * m[4] + local[2] * m[7],
+            v.position[2] + local[0] * m[2] + local[1] * m[5] + local[2] * m[8],
+        ]
+    }
+
+    #[inline]
+    fn session_id_for_player_oid(&self, player_oid: u64) -> Option<SessionId> {
+        if let Some(&dpnid) = self.object_id_to_dpnid.get(&player_oid)
+            && let Some(&sid) = self.dpnid_to_session.get(&(dpnid.max(1) as u32))
+            && self
+                .sessions
+                .get(&sid)
+                .is_some_and(|s| s.world_object_id == Some(player_oid))
+        {
+            return Some(sid);
+        }
+        self.sessions
+            .values()
+            .find(|s| s.world_object_id == Some(player_oid))
+            .map(|s| s.session)
+    }
+
+    fn broadcast_bubble_reliable_lazy<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        sessions: &HashMap<SessionId, ActivePlayerSession>,
+        world_runtime: &WorldReplicationRuntime,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        net_id: NetId,
+        extra_session: Option<SessionId>,
+        pkt_buf: &mut Vec<u8>,
+        mut encode: impl FnMut(&mut Vec<u8>) -> bool,
+    ) {
+        let mut encoded = false;
+        let mut sent_extra = false;
+        for sess in sessions.values() {
+            let is_extra = extra_session == Some(sess.session);
+            if is_extra
+                || (sess.client_state >= 9
+                    && world_runtime
+                        .client_bubble(sess.dpnid.max(1) as u32)
+                        .is_some_and(|b| b.known_objects().contains(&net_id)))
+            {
+                if !encoded {
+                    pkt_buf.clear();
+                    if !encode(pkt_buf) {
+                        return;
+                    }
+                    encoded = true;
+                }
+                let _ = server.send_reliable_game_message(sess.session, pkt_buf);
+                if is_extra {
+                    sent_extra = true;
+                }
+            }
+        }
+        if let Some(extra) = extra_session
+            && !sent_extra
+        {
+            if !encoded {
+                pkt_buf.clear();
+                if !encode(pkt_buf) {
+                    return;
+                }
+            }
+            let _ = server.send_reliable_game_message(extra, pkt_buf);
+        }
+    }
+
     fn ensure_vehicle_state(&mut self, net_id: NetId) -> Option<u64> {
         if let Some(v) = self.vehicles.get(&net_id) {
             return Some(v.object_id);
         }
-        let obj = self.world_runtime.registry().get(net_id)?.clone();
+        let reg = self.world_runtime.registry();
+        let obj = reg.get(net_id)?;
         if obj.kind != EntityKind::Vehicle {
             return None;
         }
         let oid = obj.object_id;
         let yaw = obj.orientation[6].atan2(obj.orientation[8]);
-        let mut v = VehicleRuntimeState::new_with_defaults(oid, obj.shape, obj.position, yaw);
-        let children: Vec<(u64, String, f32)> = self
-            .world_runtime
-            .registry()
-            .children_of(net_id)
-            .iter()
-            .filter_map(|&cid| {
-                let c = self.world_runtime.registry().get(cid)?;
-                if !matches!(
-                    self.world_runtime.item_location(cid),
-                    Some(CreateLocation::Attachment { .. })
-                ) {
-                    return None;
-                }
-                let hp = self.item_health.get(&cid).copied().unwrap_or(100.0) / 100.0;
-                Some((c.object_id, c.shape.clone(), hp))
-            })
-            .collect();
-        if !children.is_empty() {
-            v.parts = dayz_enforce::vehicles::VehiclePartsState::empty(&v.spec);
-            for (coid, ccls, hp) in children {
-                v.parts.attach_part(&v.spec, coid, &ccls, hp);
+        let mut v =
+            VehicleRuntimeState::new_with_defaults(oid, obj.shape.clone(), obj.position, yaw);
+        let mut cleared_defaults = false;
+        for &cid in reg.children_of(net_id) {
+            let Some(c) = reg.get(cid) else {
+                continue;
+            };
+            if !matches!(
+                self.world_runtime.item_location(cid),
+                Some(CreateLocation::Attachment { .. })
+            ) {
+                continue;
             }
+            if !cleared_defaults {
+                v.parts = dayz_enforce::vehicles::VehiclePartsState::empty(&v.spec);
+                cleared_defaults = true;
+            }
+            let hp = self.item_health.get(&cid).copied().unwrap_or(100.0) / 100.0;
+            v.parts.attach_part(&v.spec, c.object_id, &c.shape, hp);
         }
         self.vehicles.insert(net_id, v);
         self.vehicle_by_object_id.insert(oid, net_id);
@@ -4155,14 +4580,15 @@ impl Stage4Coordinator {
         pos: [f32; 3],
         max_dist: f32,
     ) -> Option<(NetId, u64)> {
+        let max_sq = max_dist * max_dist;
         if let Some(toid) = target_oid.filter(|&o| o != 0) {
             let obj = self.world_runtime.registry().get_by_object_id(toid)?;
+            let dx = pos[0] - obj.position[0];
+            let dy = pos[1] - obj.position[1];
+            let dz = pos[2] - obj.position[2];
             if obj.kind != EntityKind::Vehicle
                 || !obj.is_active()
-                || (pos[0] - obj.position[0])
-                    .hypot(pos[2] - obj.position[2])
-                    .hypot(pos[1] - obj.position[1])
-                    > max_dist
+                || !(dx * dx + dy * dy + dz * dz <= max_sq)
             {
                 return None;
             }
@@ -4170,30 +4596,59 @@ impl Stage4Coordinator {
             return Some((net_id, self.ensure_vehicle_state(net_id)?));
         }
 
-        // Index any directly spawned vehicles in world_runtime not yet tracked.
-        let untracked: Vec<NetId> = self
+        let mut candidates = core::mem::take(&mut self.vehicle_scratch.spatial_candidates);
+        let mut untracked = core::mem::take(&mut self.vehicle_scratch.untracked_vehicles);
+        untracked.clear();
+        let query_ok = self
             .world_runtime
-            .registry()
-            .iter_active()
-            .filter(|o| o.kind == EntityKind::Vehicle && !self.vehicles.contains_key(&o.net_id))
-            .map(|o| o.net_id)
-            .collect();
-        for net_id in untracked {
-            let _ = self.ensure_vehicle_state(net_id);
+            .spatial_grid()
+            .query_candidates_into(pos, max_dist, &mut candidates)
+            .is_ok();
+        let mut best: Option<(NetId, u64, f32)> = None;
+        if query_ok {
+            let reg = self.world_runtime.registry();
+            for &net_id in &candidates {
+                if let Some(v) = self.vehicles.get(&net_id) {
+                    let dx = v.position[0] - pos[0];
+                    let dy = v.position[1] - pos[1];
+                    let dz = v.position[2] - pos[2];
+                    let d_sq = dx * dx + dy * dy + dz * dz;
+                    if d_sq <= max_sq
+                        && best.is_none_or(|b| d_sq.total_cmp(&b.2).is_lt())
+                    {
+                        best = Some((net_id, v.object_id, d_sq));
+                    }
+                } else if let Some(obj) = reg.get(net_id)
+                    && obj.kind == EntityKind::Vehicle
+                    && obj.is_active()
+                {
+                    let dx = obj.position[0] - pos[0];
+                    let dy = obj.position[1] - pos[1];
+                    let dz = obj.position[2] - pos[2];
+                    if dx * dx + dy * dy + dz * dz <= max_sq {
+                        untracked.push(net_id);
+                    }
+                }
+            }
+            for &net_id in &untracked {
+                if self.ensure_vehicle_state(net_id).is_some()
+                    && let Some(v) = self.vehicles.get(&net_id)
+                {
+                    let dx = v.position[0] - pos[0];
+                    let dy = v.position[1] - pos[1];
+                    let dz = v.position[2] - pos[2];
+                    let d_sq = dx * dx + dy * dy + dz * dz;
+                    if d_sq <= max_sq
+                        && best.is_none_or(|b| d_sq.total_cmp(&b.2).is_lt())
+                    {
+                        best = Some((net_id, v.object_id, d_sq));
+                    }
+                }
+            }
         }
-
-        let max_sq = max_dist * max_dist;
-        self.vehicles
-            .iter()
-            .filter_map(|(&net_id, v)| {
-                let dx = v.position[0] - pos[0];
-                let dy = v.position[1] - pos[1];
-                let dz = v.position[2] - pos[2];
-                let d_sq = dx * dx + dy * dy + dz * dz;
-                (d_sq <= max_sq).then_some((net_id, v.object_id, d_sq))
-            })
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(nid, oid, _)| (nid, oid))
+        self.vehicle_scratch.spatial_candidates = candidates;
+        self.vehicle_scratch.untracked_vehicles = untracked;
+        best.map(|(nid, oid, _)| (nid, oid))
     }
 
     fn broadcast_vehicle_crew_sync<
@@ -4202,7 +4657,7 @@ impl Stage4Coordinator {
         A: MissAdmissionPolicy,
         C: ProcessedServices,
     >(
-        &self,
+        &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         vehicle_net_id: NetId,
         extra_session: Option<SessionId>,
@@ -4210,15 +4665,25 @@ impl Stage4Coordinator {
         let Some(v) = self.vehicles.get(&vehicle_net_id) else {
             return;
         };
-        let msg = UpdateTransportMsg::crew_update(v.object_id, v.crew_network_ids());
-        let wrapped = if v.kind == VehicleKind::Boat {
-            ReplicationMessage::UpdateTransport(msg)
-        } else {
-            ReplicationMessage::UpdateCar(msg)
-        };
-        if let Ok(pkt) = wrapped.encode_framed() {
-            self.broadcast_bubble_reliable_for_net_id(server, vehicle_net_id, extra_session, &pkt);
-        }
+        let mut pkt_buf = core::mem::take(&mut self.vehicle_scratch.pkt_buf);
+        Self::broadcast_bubble_reliable_lazy(
+            &self.sessions,
+            &self.world_runtime,
+            server,
+            vehicle_net_id,
+            extra_session,
+            &mut pkt_buf,
+            |buf| {
+                let msg = UpdateTransportMsg::crew_update(v.object_id, v.crew_network_ids());
+                let wrapped = if v.kind == VehicleKind::Boat {
+                    ReplicationMessage::UpdateTransport(msg)
+                } else {
+                    ReplicationMessage::UpdateCar(msg)
+                };
+                wrapped.encode_framed_into(buf).is_ok()
+            },
+        );
+        self.vehicle_scratch.pkt_buf = pkt_buf;
     }
 
     fn broadcast_vehicle_lights_sync<
@@ -4227,7 +4692,7 @@ impl Stage4Coordinator {
         A: MissAdmissionPolicy,
         C: ProcessedServices,
     >(
-        &self,
+        &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         vehicle_net_id: NetId,
         headlights_on: bool,
@@ -4236,15 +4701,25 @@ impl Stage4Coordinator {
         let Some(v) = self.vehicles.get(&vehicle_net_id) else {
             return;
         };
-        let msg = UpdateTransportMsg::lights_update(v.object_id, headlights_on);
-        let wrapped = if v.kind == VehicleKind::Boat {
-            ReplicationMessage::UpdateTransport(msg)
-        } else {
-            ReplicationMessage::UpdateCar(msg)
-        };
-        if let Ok(pkt) = wrapped.encode_framed() {
-            self.broadcast_bubble_reliable_for_net_id(server, vehicle_net_id, extra_session, &pkt);
-        }
+        let mut pkt_buf = core::mem::take(&mut self.vehicle_scratch.pkt_buf);
+        Self::broadcast_bubble_reliable_lazy(
+            &self.sessions,
+            &self.world_runtime,
+            server,
+            vehicle_net_id,
+            extra_session,
+            &mut pkt_buf,
+            |buf| {
+                let msg = UpdateTransportMsg::lights_update(v.object_id, headlights_on);
+                let wrapped = if v.kind == VehicleKind::Boat {
+                    ReplicationMessage::UpdateTransport(msg)
+                } else {
+                    ReplicationMessage::UpdateCar(msg)
+                };
+                wrapped.encode_framed_into(buf).is_ok()
+            },
+        );
+        self.vehicle_scratch.pkt_buf = pkt_buf;
     }
 
     fn broadcast_vehicle_netsync<
@@ -4253,7 +4728,7 @@ impl Stage4Coordinator {
         A: MissAdmissionPolicy,
         C: ProcessedServices,
     >(
-        &self,
+        &mut self,
         server: &mut ServerInputRuntime<I, N, A, C>,
         vehicle_net_id: NetId,
         crash_severity: u8,
@@ -4262,33 +4737,48 @@ impl Stage4Coordinator {
         let Some(v) = self.vehicles.get(&vehicle_net_id) else {
             return;
         };
-        let sync = match v.kind {
-            VehicleKind::Car | VehicleKind::Truck | VehicleKind::Motorbike => {
-                encode_car_script_sync(
-                    i32::from(v.horn_mode),
-                    v.last_engine_sound_state,
-                    i32::from(v.horn_mode),
-                    v.brakes_pressed,
-                    crash_severity == 1,
-                    crash_severity >= 2,
-                    false,
-                )
-            }
-            VehicleKind::Boat => encode_boat_script_sync(
-                v.engine_stalled_no_fuel_signal,
-                v.push_sound_active,
-                crash_severity == 1,
-                crash_severity >= 2,
-                false,
-            ),
-        };
-        if let Ok(pkt) = ReplicationMessage::UpdateEntityAiIncremental(
-            UpdateEntityAiIncrementalMsg::script_sync(v.object_id, sync),
-        )
-        .encode_framed()
-        {
-            self.broadcast_bubble_reliable_for_net_id(server, vehicle_net_id, extra_session, &pkt);
-        }
+        let mut pkt_buf = core::mem::take(&mut self.vehicle_scratch.pkt_buf);
+        Self::broadcast_bubble_reliable_lazy(
+            &self.sessions,
+            &self.world_runtime,
+            server,
+            vehicle_net_id,
+            extra_session,
+            &mut pkt_buf,
+            |buf| {
+                write_uleb128_u32(buf, MSG_UPDATE_ENTITY_AI_INCREMENTAL);
+                buf.push(1);
+                write_uleb128_u64(buf, v.object_id);
+                match v.kind {
+                    VehicleKind::Car | VehicleKind::Truck | VehicleKind::Motorbike => {
+                        let sync = encode_car_script_sync_array(
+                            i32::from(v.horn_mode),
+                            v.last_engine_sound_state,
+                            i32::from(v.horn_mode),
+                            v.brakes_pressed,
+                            crash_severity == 1,
+                            crash_severity >= 2,
+                            false,
+                        );
+                        buf.push(sync.len() as u8);
+                        buf.extend_from_slice(&sync);
+                    }
+                    VehicleKind::Boat => {
+                        let sync = encode_boat_script_sync_array(
+                            v.engine_stalled_no_fuel_signal,
+                            v.push_sound_active,
+                            crash_severity == 1,
+                            crash_severity >= 2,
+                            false,
+                        );
+                        buf.push(sync.len() as u8);
+                        buf.extend_from_slice(&sync);
+                    }
+                }
+                true
+            },
+        );
+        self.vehicle_scratch.pkt_buf = pkt_buf;
     }
 
     pub(super) fn persist_vehicle_state(&mut self, vehicle_net_id: NetId) {
@@ -4296,40 +4786,50 @@ impl Stage4Coordinator {
         let Some(v) = self.vehicles.get(&vehicle_net_id) else {
             return;
         };
-        if let Some(store) = self.world_store.as_mut() {
-            let (payload, children) = vehicle_world::save(
-                &self.world_runtime,
-                &self.item_health,
-                &self.weapon_states,
-                &self.magazine_ammo,
-                vehicle_net_id,
-                v,
-            );
-            let result = store.upsert(PersistedWorldObject {
-                object_id: self
-                    .ce_persisted_ids
-                    .get(&vehicle_net_id)
-                    .copied()
-                    .unwrap_or(v.object_id),
-                kind: WorldObjectKind::Vehicle,
-                classname: v.classname.clone(),
-                position: v.position,
-                yaw: v.yaw,
-                health01: v.chassis_health01,
-                state_flags: u32::from(v.parts.doors_open_mask),
-                payload,
-            });
-            if let Err(err) = result {
-                eprintln!("[vehicles] could not save {}: {err:?}", v.object_id);
-            } else {
-                // Otherwise nested cargo and attachments could also respawn as ground loot.
-                for child in children {
-                    if let Some(saved) = self.ce_persisted_ids.remove(&child) {
-                        store.remove(saved);
-                    }
+        let Some(store) = self.world_store.as_mut() else {
+            return;
+        };
+        let persisted_oid = self
+            .ce_persisted_ids
+            .get(&vehicle_net_id)
+            .copied()
+            .unwrap_or(v.object_id);
+        let prev_digest = self.vehicle_last_persisted.get(&vehicle_net_id).copied();
+        let Some((payload, digest)) = vehicle_world::save_with_scratch_if_changed(
+            &mut self.vehicle_save_scratch,
+            &self.world_runtime,
+            &self.item_health,
+            &self.weapon_states,
+            &self.magazine_ammo,
+            persisted_oid,
+            vehicle_net_id,
+            v,
+            prev_digest,
+            |child_id| self.ce_persisted_ids.contains_key(&child_id),
+        ) else {
+            return;
+        };
+        let result = store.upsert(PersistedWorldObject {
+            object_id: persisted_oid,
+            kind: WorldObjectKind::Vehicle,
+            classname: v.classname.clone(),
+            position: v.position,
+            yaw: v.yaw,
+            health01: v.chassis_health01,
+            state_flags: u32::from(v.parts.doors_open_mask),
+            payload,
+        });
+        if let Err(err) = result {
+            eprintln!("[vehicles] could not save {}: {err:?}", v.object_id);
+        } else {
+            // Otherwise nested cargo and attachments could also respawn as ground loot.
+            for &child in self.vehicle_save_scratch.saved_children() {
+                if let Some(saved) = self.ce_persisted_ids.remove(&child) {
+                    store.remove(saved);
                 }
-                self.world_store_dirty = true;
             }
+            self.vehicle_last_persisted.insert(vehicle_net_id, digest);
+            self.world_store_dirty = true;
         }
     }
 
@@ -4340,24 +4840,29 @@ impl Stage4Coordinator {
         yaw: f32,
         now_ms: u64,
     ) {
-        let target_sess = self
-            .sessions
-            .values()
-            .find(|s| s.world_object_id == Some(player_oid))
-            .map(|s| (s.session, s.uid.clone(), s.dpnid.max(1) as u32));
-        if let Some((sid, uid, dpnid_u32)) = target_sess {
-            self.sync_mission_player_pose(&uid, seat_pos, Some(yaw));
+        let Some(sid) = self.session_id_for_player_oid(player_oid) else {
+            return;
+        };
+        if let Some(sess_mut) = self.sessions.get_mut(&sid) {
+            let dpnid_u32 = sess_mut.dpnid.max(1) as u32;
+            let vec = Vec3::new(seat_pos[0], seat_pos[1], seat_pos[2]);
+            if let Some(sim) = self.enforce_mission.player_sim_mut(&sess_mut.uid) {
+                sim.position = vec;
+                sim.yaw = yaw;
+            }
+            if let Some(rec) = self.enforce_mission.player_mut(&sess_mut.uid) {
+                rec.position = vec;
+                rec.yaw = yaw;
+            }
             self.movement_validator
                 .register_player(u64::from(dpnid_u32), seat_pos);
             let _ = self
                 .world_runtime
                 .update_player_state(dpnid_u32, seat_pos, yaw, 0, now_ms);
             self.von_relay.update_peer_position(dpnid_u32, seat_pos);
-            if let Some(sess_mut) = self.sessions.get_mut(&sid) {
-                sess_mut.spawn_pos = seat_pos;
-                sess_mut.spawn_yaw = yaw;
-                sess_mut.activity = ActivityLevel::Idle;
-            }
+            sess_mut.spawn_pos = seat_pos;
+            sess_mut.spawn_yaw = yaw;
+            sess_mut.activity = ActivityLevel::Idle;
             self.db_dirty = true;
         }
     }
@@ -4387,11 +4892,11 @@ impl Stage4Coordinator {
                 engine_stopped = true;
             }
         }
-        for sess in self.sessions.values_mut() {
-            if sess.world_object_id == Some(player_oid) {
-                sess.seated_vehicle_oid = None;
-                sess.seated_seat_index = None;
-            }
+        if let Some(sid) = self.session_id_for_player_oid(player_oid)
+            && let Some(sess) = self.sessions.get_mut(&sid)
+        {
+            sess.seated_vehicle_oid = None;
+            sess.seated_seat_index = None;
         }
         if let Some(srv) = server {
             self.broadcast_vehicle_crew_sync(srv, veh_net_id, None);
@@ -4504,16 +5009,19 @@ impl Stage4Coordinator {
                 if eject_speed > 5.0 {
                     let dmg = ((eject_speed - 5.0) * 4.5).clamp(4.0, 55.0);
                     let shock = (dmg * 1.5).clamp(5.0, 75.0);
-                    if let Some(uid) = self.sessions.get(&session).map(|s| s.uid.clone())
-                        && let Some(sim) = self.enforce_mission.player_sim_mut(&uid)
+                    let died = if let Some(sess) = self.sessions.get(&session)
+                        && let Some(sim) = self.enforce_mission.player_sim_mut(&sess.uid)
                     {
                         sim.vitals.health = (sim.vitals.health - dmg).max(0.0);
                         sim.vitals.shock = (sim.vitals.shock + shock).min(100.0);
-                        if !sim.vitals.is_alive() {
-                            self.finalize_player_death(
-                                server, session, player_oid, player_oid, false, now_ms,
-                            );
-                        }
+                        !sim.vitals.is_alive()
+                    } else {
+                        false
+                    };
+                    if died {
+                        self.finalize_player_death(
+                            server, session, player_oid, player_oid, false, now_ms,
+                        );
                     }
                     self.sync_session_vitals(server, session);
                 }
@@ -4521,7 +5029,7 @@ impl Stage4Coordinator {
                 "vehicle_get_out"
             }
             ResolvedActionKind::VehicleSwitchSeat => {
-                let Some((veh_net_id, _)) = self.player_vehicle_seat.get(&player_oid).copied()
+                let Some((veh_net_id, old_seat)) = self.player_vehicle_seat.get(&player_oid).copied()
                 else {
                     return "vehicle_not_seated";
                 };
@@ -4536,7 +5044,7 @@ impl Stage4Coordinator {
                 let Some((next_idx, seat_pos, veh_yaw)) = switched else {
                     return "vehicle_seat_occupied";
                 };
-                if next_idx == 0 || self.player_vehicle_seat[&player_oid].1 == 0 {
+                if next_idx == 0 || old_seat == 0 {
                     self.vehicle_driver_inputs.remove(&veh_net_id);
                 }
                 self.player_vehicle_seat
@@ -4616,30 +5124,34 @@ impl Stage4Coordinator {
                     return "vehicle_door_missing";
                 };
                 let door_idx = component_idx.unwrap_or(0).clamp(0, 7) as u8;
-                let upd_pkt = if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
+                let door_update = if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
                     if door_idx >= v.spec.door_count
                         || ((v.parts.doors_open_mask >> door_idx) & 1 != 0) == want_open
                     {
                         return "vehicle_door_unchanged";
                     }
                     let (_, phases) = v.toggle_door(door_idx);
-                    ReplicationMessage::UpdateVehicle(UpdateVehicleMsg {
-                        object_id: v.object_id,
-                        animations: Some(phases),
-                        ..Default::default()
-                    })
-                    .encode_framed()
-                    .ok()
+                    Some((v.object_id, phases))
                 } else {
                     None
                 };
-                if let Some(pkt) = upd_pkt {
-                    self.broadcast_bubble_reliable_for_net_id(
+                if let Some((object_id, phases)) = door_update {
+                    let mut pkt_buf = core::mem::take(&mut self.vehicle_scratch.pkt_buf);
+                    let msg = ReplicationMessage::UpdateVehicle(UpdateVehicleMsg {
+                        object_id,
+                        animations: Some(phases),
+                        ..Default::default()
+                    });
+                    Self::broadcast_bubble_reliable_lazy(
+                        &self.sessions,
+                        &self.world_runtime,
                         server,
                         veh_net_id,
                         Some(session),
-                        &pkt,
+                        &mut pkt_buf,
+                        |buf| msg.encode_framed_into(buf).is_ok(),
                     );
+                    self.vehicle_scratch.pkt_buf = pkt_buf;
                 }
                 self.persist_vehicle_state(veh_net_id);
                 "vehicle_door_toggled"
@@ -4677,55 +5189,92 @@ impl Stage4Coordinator {
                 let Some((veh_net_id, _)) = self.find_vehicle_near(target_oid, ppos, 4.5) else {
                     return "vehicle_push_missing";
                 };
-                let Some(mut proposed) = self.vehicles.get(&veh_net_id).cloned() else {
-                    return "vehicle_push_missing";
-                };
-                if current_veh_oid.is_some()
-                    || proposed.has_any_occupant()
-                    || proposed.speed_ms.abs() > 0.5
-                {
+                if current_veh_oid.is_some() {
                     return "vehicle_push_occupied";
                 }
-                let old = proposed.body();
-                let boat = proposed.kind == VehicleKind::Boat;
-                let colliders = &self.static_building_colliders;
-                let mut valid = true;
-                let ori = proposed.push([pyaw.sin(), pyaw.cos()], 0.25, |x, z| {
-                    let Some(g) = vehicle_world::surface(
-                        self.terrain.as_ref(),
-                        colliders,
-                        old.position[1],
-                        x,
-                        z,
-                    ) else {
-                        valid = false;
-                        return (0., [0., 1., 0.], false);
+                let (old, old_pitch, old_roll, old_push_sound, boat, valid, ori, next) = {
+                    let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
+                        return "vehicle_push_missing";
                     };
-                    let y = if boat {
-                        g.water.unwrap_or(g.bed)
-                    } else {
-                        g.bed
-                    };
-                    (y, [0., 1., 0.], g.water.is_some())
-                });
-                let next = proposed.body();
-                if !valid
-                    || (next.position[1] - old.position[1]).abs() > 0.5
-                    || vehicle_world::blocked(colliders, old, next)
-                    || self
-                        .vehicles
-                        .iter()
-                        .any(|(id, v)| *id != veh_net_id && next.overlaps(v.body()))
+                    if v.has_any_occupant() || v.speed_ms.abs() > 0.5 {
+                        return "vehicle_push_occupied";
+                    }
+                    let old = v.body();
+                    let old_pitch = v.pitch;
+                    let old_roll = v.roll;
+                    let old_push_sound = v.push_sound_active;
+                    let boat = v.kind == VehicleKind::Boat;
+                    let colliders = &self.static_building_colliders;
+                    let terrain_ref = self.terrain.as_ref();
+                    let mut valid = true;
+                    let ori = v.push([pyaw.sin(), pyaw.cos()], 0.25, |x, z| {
+                        let Some(g) = vehicle_world::surface(
+                            terrain_ref,
+                            colliders,
+                            old.position[1],
+                            x,
+                            z,
+                        ) else {
+                            valid = false;
+                            return (0., [0., 1., 0.], false);
+                        };
+                        let y = if boat {
+                            g.water.unwrap_or(g.bed)
+                        } else {
+                            g.bed
+                        };
+                        (y, [0., 1., 0.], g.water.is_some())
+                    });
+                    let next = v.body();
+                    (old, old_pitch, old_roll, old_push_sound, boat, valid, ori, next)
+                };
+                let mut vehicle_overlap = false;
+                if valid
+                    && (next.position[1] - old.position[1]).abs() <= 0.5
+                    && !vehicle_world::blocked(&self.static_building_colliders, old, next)
                 {
+                    if self.vehicles.len() > 1 {
+                        let mut candidates =
+                            core::mem::take(&mut self.vehicle_scratch.spatial_candidates);
+                        if self
+                            .world_runtime
+                            .spatial_grid()
+                            .query_candidates_into(next.position, 10.0, &mut candidates)
+                            .is_ok()
+                        {
+                            vehicle_overlap = candidates.iter().any(|&id| {
+                                id != veh_net_id
+                                    && self
+                                        .vehicles
+                                        .get(&id)
+                                        .is_some_and(|other| next.overlaps(other.body()))
+                            });
+                        } else {
+                            vehicle_overlap = self
+                                .vehicles
+                                .iter()
+                                .any(|(&id, v)| id != veh_net_id && next.overlaps(v.body()));
+                        }
+                        self.vehicle_scratch.spatial_candidates = candidates;
+                    }
+                } else {
+                    vehicle_overlap = true;
+                }
+                if vehicle_overlap {
+                    if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
+                        v.position = old.position;
+                        v.pitch = old_pitch;
+                        v.roll = old_roll;
+                        v.push_sound_active = old_push_sound;
+                    }
                     return "vehicle_push_blocked";
                 }
                 let _ = self.world_runtime.update_entity_transform(
                     veh_net_id,
-                    proposed.position,
+                    next.position,
                     Some(ori),
                     now_ms,
                 );
-                self.vehicles.insert(veh_net_id, proposed);
                 if boat {
                     self.broadcast_vehicle_netsync(server, veh_net_id, 0, Some(session));
                 }
@@ -4749,7 +5298,7 @@ impl Stage4Coordinator {
                 else {
                     return "vehicle_repair_tool_missing";
                 };
-                if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
+                let health_opt = if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
                     match action_id {
                         226 | 228 | 229 => {
                             v.repair_engine(0.35);
@@ -4761,9 +5310,11 @@ impl Stage4Coordinator {
                             v.repair_wheels(0.35);
                         }
                     }
-                }
-                if let Some(v) = self.vehicles.get(&veh_net_id) {
-                    let health = v.chassis_health01.min(v.engine_health01);
+                    Some(v.chassis_health01.min(v.engine_health01))
+                } else {
+                    None
+                };
+                if let Some(health) = health_opt {
                     let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health, 1.);
                     let _ = self
                         .world_runtime
@@ -4801,64 +5352,192 @@ impl Stage4Coordinator {
         self.last_vehicle_tick_ms = now_ms;
         let dt_secs = (dt_ms as f32 / 1000.0).min(0.25);
 
-        let mut veh_ids: Vec<NetId> = self.vehicles.keys().copied().collect();
-        veh_ids.sort_unstable();
-        let mut bodies: Vec<_> = veh_ids.iter().map(|id| self.vehicles[id].body()).collect();
-        let mut dirty_persist: Vec<NetId> = Vec::new();
-        let mut seat_syncs: Vec<(u64, [f32; 3], f32)> = Vec::new();
-        let mut crash_injuries: Vec<(u64, f32, f32)> = Vec::new();
-        let mut netsync_events: Vec<(NetId, u8)> = Vec::new();
+        // Parked-fleet fast path: scan vehicles linearly without hashing or sorting, collecting
+        // only active vehicles. When all vehicles are parked, return in O(V) with 0 allocs.
+        let mut active_ids = core::mem::take(&mut self.vehicle_scratch.active_ids);
+        active_ids.clear();
+        for (&net_id, v) in &self.vehicles {
+            if Self::is_vehicle_active(v) {
+                active_ids.push(net_id);
+            }
+        }
+        if active_ids.is_empty() {
+            if !self.vehicle_driver_inputs.is_empty() {
+                self.vehicle_driver_inputs.clear();
+            }
+            self.vehicle_scratch.active_ids = active_ids;
+            return;
+        }
+        active_ids.sort_unstable();
 
-        for (index, veh_net_id) in veh_ids.into_iter().enumerate() {
-            let driver = self.vehicles[&veh_net_id].driver_oid();
+        // Prune any stale driver inputs for vehicles that no longer have a driver.
+        if !self.vehicle_driver_inputs.is_empty() {
+            let vehicles_ref = &self.vehicles;
+            self.vehicle_driver_inputs
+                .retain(|nid, _| vehicles_ref.get(nid).is_some_and(|v| v.driver_oid().is_some()));
+        }
+
+        let mut active_bodies = core::mem::take(&mut self.vehicle_scratch.active_bodies);
+        let mut inactive_bodies = core::mem::take(&mut self.vehicle_scratch.inactive_bodies);
+        let mut inactive_cells = core::mem::take(&mut self.vehicle_scratch.inactive_cells);
+        let mut nearby_bodies = core::mem::take(&mut self.vehicle_scratch.nearby_bodies);
+        let mut seats_buf = core::mem::take(&mut self.vehicle_scratch.seats_buf);
+        let mut dirty_persist = core::mem::take(&mut self.vehicle_scratch.dirty_persist);
+        let mut seat_syncs = core::mem::take(&mut self.vehicle_scratch.seat_syncs);
+        let mut crash_injuries = core::mem::take(&mut self.vehicle_scratch.crash_injuries);
+        let mut netsync_events = core::mem::take(&mut self.vehicle_scratch.netsync_events);
+
+        active_bodies.clear();
+        inactive_bodies.clear();
+        inactive_cells.clear();
+        dirty_persist.clear();
+        seat_syncs.clear();
+        crash_injuries.clear();
+        netsync_events.clear();
+
+        let check_vehicle_collisions = self.vehicles.len() > 1;
+        if check_vehicle_collisions {
+            active_bodies.reserve(active_ids.len());
+            for &id in &active_ids {
+                if let Some(v) = self.vehicles.get(&id) {
+                    active_bodies.push(v.body());
+                }
+            }
+            for v in self.vehicles.values() {
+                if !Self::is_vehicle_active(v) {
+                    inactive_bodies.push(v.body());
+                }
+            }
+            if inactive_bodies.len() > 64 {
+                inactive_cells.reserve(inactive_bodies.len());
+                for (idx, b) in inactive_bodies.iter().enumerate() {
+                    let key = Self::pack_vehicle_cell(
+                        Self::vehicle_cell_coord(b.position[0]),
+                        Self::vehicle_cell_coord(b.position[2]),
+                    );
+                    inactive_cells.push((key, idx as u32));
+                }
+                inactive_cells.sort_unstable_by_key(|&(k, _)| k);
+            }
+        }
+
+        for (active_idx, &veh_net_id) in active_ids.iter().enumerate() {
+            let Some((driver, start_pos, max_spd)) = self.vehicles.get(&veh_net_id).map(|v| {
+                (
+                    v.driver_oid(),
+                    v.position,
+                    v.speed_ms
+                        .abs()
+                        .max(v.spec.max_speed_ms)
+                        .max(v.spec.max_reverse_ms),
+                )
+            }) else {
+                continue;
+            };
             let fresh = driver.is_some_and(|oid| {
-                self.sessions.values().any(|s| {
-                    s.world_object_id == Some(oid)
-                        && s.seated_seat_index == Some(0)
-                        && now_ms.saturating_sub(s.last_input_ms) <= 500
-                        && self.can_act(s.session, 0)
+                self.session_id_for_player_oid(oid).is_some_and(|sid| {
+                    self.sessions.get(&sid).is_some_and(|s| {
+                        s.seated_seat_index == Some(0)
+                            && now_ms.saturating_sub(s.last_input_ms) <= 500
+                            && self.can_act(sid, 0)
+                    })
                 })
             });
-            if !fresh {
-                self.vehicle_driver_inputs.remove(&veh_net_id);
+            let input = if !self.vehicle_driver_inputs.is_empty() {
+                if !fresh {
+                    self.vehicle_driver_inputs.remove(&veh_net_id);
+                    VehicleDriverInput::default()
+                } else {
+                    self.vehicle_driver_inputs
+                        .get(&veh_net_id)
+                        .copied()
+                        .unwrap_or_default()
+                }
+            } else {
+                VehicleDriverInput::default()
+            };
+
+            // Pre-filter candidate other vehicles ONCE per active vehicle before physics substeps.
+            nearby_bodies.clear();
+            if check_vehicle_collisions {
+                let search_r = max_spd * dt_secs + 9.5;
+                if search_r.is_finite() {
+                    let vx = start_pos[0];
+                    let vz = start_pos[2];
+                    for (other_idx, &other) in active_bodies.iter().enumerate() {
+                        if other_idx != active_idx
+                            && (other.position[0] - vx).abs() <= search_r
+                            && (other.position[2] - vz).abs() <= search_r
+                        {
+                            nearby_bodies.push(other);
+                        }
+                    }
+                    if inactive_bodies.len() <= 64 {
+                        for &other in &inactive_bodies {
+                            if (other.position[0] - vx).abs() <= search_r
+                                && (other.position[2] - vz).abs() <= search_r
+                            {
+                                nearby_bodies.push(other);
+                            }
+                        }
+                    } else {
+                        let min_cx = Self::vehicle_cell_coord(vx - search_r);
+                        let max_cx = Self::vehicle_cell_coord(vx + search_r);
+                        let min_cz = Self::vehicle_cell_coord(vz - search_r);
+                        let max_cz = Self::vehicle_cell_coord(vz + search_r);
+                        for cx in min_cx..=max_cx {
+                            for cz in min_cz..=max_cz {
+                                let key = Self::pack_vehicle_cell(cx, cz);
+                                let start = inactive_cells.partition_point(|&(k, _)| k < key);
+                                for &(k, body_idx) in &inactive_cells[start..] {
+                                    if k != key {
+                                        break;
+                                    }
+                                    let other = inactive_bodies[body_idx as usize];
+                                    if (other.position[0] - vx).abs() <= search_r
+                                        && (other.position[2] - vz).abs() <= search_r
+                                    {
+                                        nearby_bodies.push(other);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (other_idx, &other) in active_bodies.iter().enumerate() {
+                        if other_idx != active_idx {
+                            nearby_bodies.push(other);
+                        }
+                    }
+                    nearby_bodies.extend_from_slice(&inactive_bodies);
+                }
             }
-            let input = self
-                .vehicle_driver_inputs
-                .get(&veh_net_id)
-                .copied()
-                .unwrap_or_default();
-            let active = self.vehicles.get(&veh_net_id).is_some_and(|v| {
-                v.engine_on
-                    || v.driver_oid().is_some()
-                    || v.speed_ms != 0.
-                    || v.last_crash_ms != 0
-                    || v.horn_mode != 0
-                    || v.push_sound_active
-                    || v.velocity[1].abs() > 0.01
-            });
-            if !active {
-                continue;
-            }
+
             let terrain_ref = self.terrain.as_ref();
-            let (outcome, new_pos, new_yaw, engine_on, health01, occupants) = {
+            let (outcome, new_pos, engine_on, health01, stopped_now) = {
                 let Some(v) = self.vehicles.get_mut(&veh_net_id) else {
                     continue;
                 };
                 let colliders = &self.static_building_colliders;
                 let origin_y = v.position[1];
-                let seats = v.seats.clone();
+                seats_buf.clear();
+                seats_buf.extend_from_slice(&v.seats);
+                let nearby = nearby_bodies.as_slice();
                 let mut out = v.step_in_world(
                     dt_secs,
                     input,
                     |x, z| vehicle_world::surface(terrain_ref, colliders, origin_y, x, z),
                     |old, next| {
                         vehicle_world::blocked(colliders, old, next)
-                            || bodies.iter().enumerate().any(|(i, other)| {
-                                i != index && next.overlaps(*other) && !old.overlaps(*other)
-                            })
+                            || (!nearby.is_empty()
+                                && nearby
+                                    .iter()
+                                    .any(|other| next.overlaps(*other) && !old.overlaps(*other)))
                     },
                 );
-                bodies[index] = v.body();
+                if check_vehicle_collisions {
+                    active_bodies[active_idx] = v.body();
+                }
                 if out.crash_severity > 0 {
                     v.last_crash_ms = now_ms;
                 } else if v.last_crash_ms != 0 && now_ms.saturating_sub(v.last_crash_ms) >= 250 {
@@ -4866,55 +5545,64 @@ impl Stage4Coordinator {
                     v.last_crash_ms = 0;
                     out.netsync_dirty = true;
                 }
-                let occ: Vec<_> = seats
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| {
-                        let oid = s?;
-                        let mut pos = if out.crew_dirty {
-                            v.exit_world_position(i)
-                        } else {
-                            v.seat_world_position(i)
+                if out.crew_dirty {
+                    for (i, &seat_opt) in seats_buf.iter().enumerate() {
+                        let Some(oid) = seat_opt else {
+                            continue;
                         };
-                        if out.crew_dirty
-                            && let Some(surface) = vehicle_world::surface(
-                                terrain_ref,
-                                colliders,
-                                origin_y,
-                                pos[0],
-                                pos[2],
-                            )
-                        {
+                        let mut pos = v.exit_world_position(i);
+                        if let Some(surface) = vehicle_world::surface(
+                            terrain_ref,
+                            colliders,
+                            origin_y,
+                            pos[0],
+                            pos[2],
+                        ) {
                             pos[1] = surface.water.unwrap_or(surface.bed);
                         }
-                        Some((i, oid, pos))
-                    })
-                    .collect();
+                        seat_syncs.push((oid, pos, v.yaw));
+                        if out.crash_severity > 0 {
+                            crash_injuries.push((oid, out.occupant_damage, out.occupant_shock));
+                        }
+                    }
+                } else if out.moved || out.crash_severity > 0 {
+                    for (i, &seat_opt) in seats_buf.iter().enumerate() {
+                        let Some(oid) = seat_opt else {
+                            continue;
+                        };
+                        if out.moved {
+                            let pos = Self::seat_world_position_with_ori(v, i, &out.orientation);
+                            seat_syncs.push((oid, pos, v.yaw));
+                        }
+                        if out.crash_severity > 0 {
+                            crash_injuries.push((oid, out.occupant_damage, out.occupant_shock));
+                        }
+                    }
+                }
                 (
                     out,
                     v.position,
-                    v.yaw,
                     v.engine_on,
                     v.chassis_health01.min(v.engine_health01),
-                    occ,
+                    v.speed_ms == 0.,
                 )
             };
 
             if outcome.crew_dirty {
                 self.vehicle_driver_inputs.remove(&veh_net_id);
-                for (_, oid, pos) in &occupants {
-                    self.player_vehicle_seat.remove(oid);
-                    if let Some(s) = self
-                        .sessions
-                        .values_mut()
-                        .find(|s| s.world_object_id == Some(*oid))
+                for &seat_opt in &seats_buf {
+                    let Some(oid) = seat_opt else {
+                        continue;
+                    };
+                    self.player_vehicle_seat.remove(&oid);
+                    if let Some(sid) = self.session_id_for_player_oid(oid)
+                        && let Some(s) = self.sessions.get_mut(&sid)
                     {
                         s.seated_vehicle_oid = None;
                         s.seated_seat_index = None;
                         s.fall_peak_y = None;
                         s.fall_descending_ticks = 0;
                     }
-                    seat_syncs.push((*oid, *pos, new_yaw));
                 }
                 self.broadcast_vehicle_crew_sync(server, veh_net_id, None);
             }
@@ -4926,11 +5614,6 @@ impl Stage4Coordinator {
                     now_ms,
                 );
                 self.movement_updates_broadcast += 1;
-                if !outcome.crew_dirty {
-                    for (_, oid, seat_pos) in &occupants {
-                        seat_syncs.push((*oid, *seat_pos, new_yaw));
-                    }
-                }
             }
             if outcome.crash_severity > 0 || outcome.engine_overheated || outcome.netsync_dirty {
                 let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health01, 1.);
@@ -4947,15 +5630,10 @@ impl Stage4Coordinator {
                         .set_entity_health(veh_net_id, level, ruined, now_ms);
                 }
             }
-            if outcome.crash_severity > 0 {
-                for (_, oid, _) in &occupants {
-                    crash_injuries.push((*oid, outcome.occupant_damage, outcome.occupant_shock));
-                }
-            }
             if outcome.netsync_dirty
                 || outcome.crash_severity > 0
                 || ((outcome.moved || engine_on) && now_ms % 1000 < dt_ms)
-                || (outcome.moved && self.vehicles[&veh_net_id].speed_ms == 0.)
+                || (outcome.moved && stopped_now)
             {
                 dirty_persist.push(veh_net_id);
             }
@@ -4967,17 +5645,14 @@ impl Stage4Coordinator {
             }
         }
 
-        for (oid, seat_pos, yaw) in seat_syncs {
+        for &(oid, seat_pos, yaw) in &seat_syncs {
             self.sync_seated_player_pose(oid, seat_pos, yaw, now_ms);
         }
-        for (oid, dmg, shock) in crash_injuries {
-            if let Some((sid, uid)) = self
-                .sessions
-                .values()
-                .find(|s| s.world_object_id == Some(oid))
-                .map(|s| (s.session, s.uid.clone()))
-            {
-                let alive_after = if let Some(sim) = self.enforce_mission.player_sim_mut(&uid) {
+        for &(oid, dmg, shock) in &crash_injuries {
+            if let Some(sid) = self.session_id_for_player_oid(oid) {
+                let alive_after = if let Some(sess) = self.sessions.get(&sid)
+                    && let Some(sim) = self.enforce_mission.player_sim_mut(&sess.uid)
+                {
                     sim.vitals.health = (sim.vitals.health - dmg).max(0.0);
                     sim.vitals.shock = (sim.vitals.shock + shock).min(100.0);
                     sim.vitals.is_alive()
@@ -4990,12 +5665,23 @@ impl Stage4Coordinator {
                 }
             }
         }
-        for (veh_net_id, crash_sev) in netsync_events {
+        for &(veh_net_id, crash_sev) in &netsync_events {
             self.broadcast_vehicle_netsync(server, veh_net_id, crash_sev, None);
         }
-        for net_id in dirty_persist {
+        for &net_id in &dirty_persist {
             self.persist_vehicle_state(net_id);
         }
+
+        self.vehicle_scratch.active_ids = active_ids;
+        self.vehicle_scratch.active_bodies = active_bodies;
+        self.vehicle_scratch.inactive_bodies = inactive_bodies;
+        self.vehicle_scratch.inactive_cells = inactive_cells;
+        self.vehicle_scratch.nearby_bodies = nearby_bodies;
+        self.vehicle_scratch.seats_buf = seats_buf;
+        self.vehicle_scratch.dirty_persist = dirty_persist;
+        self.vehicle_scratch.seat_syncs = seat_syncs;
+        self.vehicle_scratch.crash_injuries = crash_injuries;
+        self.vehicle_scratch.netsync_events = netsync_events;
     }
 
     fn apply_item_wear_or_consume<
@@ -5472,10 +6158,23 @@ impl Stage4Coordinator {
                             &persisted.payload,
                         );
                         self.ce_persisted_ids.insert(net_id, persisted.object_id);
+                        if self.world_store.is_some() {
+                            let digest = vehicle_world::compute_persist_digest(
+                                &mut self.vehicle_save_scratch,
+                                &self.world_runtime,
+                                &self.item_health,
+                                &self.weapon_states,
+                                &self.magazine_ammo,
+                                persisted.object_id,
+                                net_id,
+                                &v,
+                            );
+                            self.vehicle_last_persisted.insert(net_id, digest);
+                        }
                     }
+                    let health = v.engine_health01.min(v.chassis_health01);
                     self.vehicles.insert(net_id, v);
                     self.vehicle_by_object_id.insert(live_oid, net_id);
-                    let health = self.vehicles[&net_id].engine_health01.min(self.vehicles[&net_id].chassis_health01);
                     let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health, 1.);
                     let _ = self.world_runtime.set_entity_health(net_id, level, ruined, 0);
                 }
@@ -5902,12 +6601,13 @@ impl Stage4Coordinator {
         let mut sent_extra = false;
         for sess in self.sessions.values() {
             let is_extra = extra_session == Some(sess.session);
-            let in_bubble = sess.client_state >= 9
-                && self
-                    .world_runtime
-                    .client_bubble(sess.dpnid.max(1) as u32)
-                    .is_some_and(|b| b.known_objects().contains(&net_id));
-            if is_extra || in_bubble {
+            if is_extra
+                || (sess.client_state >= 9
+                    && self
+                        .world_runtime
+                        .client_bubble(sess.dpnid.max(1) as u32)
+                        .is_some_and(|b| b.known_objects().contains(&net_id)))
+            {
                 let _ = server.send_reliable_game_message(sess.session, pkt);
                 if is_extra {
                     sent_extra = true;
@@ -6345,6 +7045,9 @@ impl Stage4Coordinator {
             let _ = server.send_reliable_game_message(session, &jam_pkt);
         }
 
+        if fired_ok || jammed {
+            self.mark_inventory_dirty(session);
+        }
         if fired_ok {
             if let (Some((mag_net_id, _, _)), Some(new_cnt)) = (mag_info, mag_cnt) {
                 self.magazine_ammo.insert(mag_net_id, new_cnt);
@@ -6818,10 +7521,12 @@ impl Stage4Coordinator {
         self.creature_last_lod.remove(&creature_id);
         self.creature_last_script_speed.remove(&creature_id);
         self.creature_settle_until_ms.remove(&creature_id);
-        self.session_creature_lod
-            .retain(|&(_, cid), _| cid != creature_id);
-        self.session_creature_synced
-            .retain(|&(_, cid)| cid != creature_id);
+        for per_session in self.session_creature_lod.values_mut() {
+            per_session.remove(&creature_id);
+        }
+        for per_session in self.session_creature_synced.values_mut() {
+            per_session.remove(&creature_id);
+        }
     }
 
     fn step_dynamic_territory_spawner<
@@ -6993,8 +7698,22 @@ impl Stage4Coordinator {
             self.step_dynamic_territory_spawner(server, now_ms);
         }
 
+        let mut scratch = core::mem::take(&mut self.ai_scratch);
+        scratch.visibility.clear();
+        scratch.attack_started.clear();
+        scratch.agent_snapshots.clear();
+        scratch.active_observers.clear();
+        scratch.anim_updates.clear();
+        scratch.animal_updates.clear();
+        scratch.pkt_slab.clear();
+        for v in scratch.session_rel_ranges.values_mut() {
+            v.clear();
+        }
+        for v in scratch.session_unrel_ranges.values_mut() {
+            v.clear();
+        }
+
         self.ai_targets_buf.clear();
-        let mut visibility = Vec::with_capacity(self.sessions.len());
         let ai_now_ms = self.elapsed_ms();
         for sess in self.sessions.values() {
             if sess.client_state < 9 || ai_now_ms < sess.spawn_protected_until_ms {
@@ -7013,7 +7732,9 @@ impl Stage4Coordinator {
                     PlayerStance::Crouch | PlayerStance::CrouchRaised => 0.6,
                     PlayerStance::Prone | PlayerStance::ProneRaised => 0.3,
                 };
-                visibility.push((sess.dpnid.max(1) as u64, stance_scale));
+                scratch
+                    .visibility
+                    .push((sess.dpnid.max(1) as u64, stance_scale));
                 self.ai_targets_buf.push(AiPlayerTarget {
                     player_id: sess.dpnid.max(1) as u64,
                     position: [sim.position.x, sim.position.y, sim.position.z],
@@ -7022,7 +7743,8 @@ impl Stage4Coordinator {
             }
         }
 
-        self.creature_ai.set_player_visibility(visibility);
+        self.creature_ai
+            .set_player_visibility(scratch.visibility.iter().copied());
         let outcome = self.creature_ai.tick_ai_parallel(
             dt_secs,
             &self.ai_targets_buf,
@@ -7031,78 +7753,58 @@ impl Stage4Coordinator {
         );
         self.ai_ticks += 1;
 
-        let mut attack_started_set: HashSet<u64> = HashSet::new();
         for ev in &outcome.events {
             if let CreatureAiEvent::AttackStarted { creature_id } = ev {
-                attack_started_set.insert(*creature_id);
+                scratch.attack_started.insert(*creature_id);
             }
         }
 
         // Collect LOD-matched 20/10/5 Hz InfectedUpdateState packets (with transform tail) + one-shot commands.
-        let mut anim_updates: Vec<(
-            u64,
-            NetId,
-            u64,
-            InfectedUpdateState,
-            Option<Vec<u8>>,
-            i32,
-            i32,
-            Option<f32>,
-            u8,
-            [f32; 3],
-            f32,
-            bool,
-        )> = Vec::new();
-        let mut animal_pos_updates = Vec::new();
-        let agent_ids_and_states: Vec<(
-            u64,
-            NetId,
-            u64,
-            bool,
-            CreatureKind,
-            AiBrainState,
-            u32,
-            [f32; 3],
-            f32,
-            [f32; 3],
-            f32,
-            f32,
-        )> = self
-            .creature_ai
-            .agents()
-            .iter()
-            .filter_map(|a| {
-                let net_id = a.net_id?;
-                let &(_, oid) = self.creature_bindings.get(&a.id)?;
-                Some((
-                    a.id,
-                    net_id,
-                    oid,
-                    a.alive,
-                    a.kind,
-                    a.brain,
-                    a.attack_sequence,
-                    a.position,
-                    a.yaw_radians,
-                    a.velocity,
-                    a.anim_speed(),
-                    a.last_turn_delta_deg,
-                ))
-            })
-            .collect();
+        for a in self.creature_ai.agents() {
+            let Some(net_id) = a.net_id else { continue };
+            let Some(&(_, oid)) = self.creature_bindings.get(&a.id) else {
+                continue;
+            };
+            scratch.agent_snapshots.push((
+                a.id,
+                net_id,
+                oid,
+                a.alive,
+                a.kind,
+                a.brain,
+                a.attack_sequence,
+                a.position,
+                a.yaw_radians,
+                a.velocity,
+                a.anim_speed(),
+                a.last_turn_delta_deg,
+            ));
+        }
 
-        let active_observer_positions: Vec<[f32; 3]> = self
-            .sessions
-            .values()
-            .filter(|s| s.client_state >= 9)
-            .map(|s| {
-                self.enforce_mission
+        for s in self.sessions.values() {
+            if s.client_state >= 9 {
+                let pos = self
+                    .enforce_mission
                     .player_sim(&s.uid)
-                    .map_or(s.spawn_pos, |sim| [sim.position.x, sim.position.y, sim.position.z])
-            })
-            .collect();
-        for (cid, net_id, object_id, alive, kind, brain, atk_seq, pos, yaw, vel, agr_speed, turn_delta_deg) in
-            agent_ids_and_states
+                    .map_or(s.spawn_pos, |sim| [sim.position.x, sim.position.y, sim.position.z]);
+                scratch.active_observers.push(pos);
+            }
+        }
+        let has_observers = !scratch.active_observers.is_empty();
+        for &(
+            cid,
+            net_id,
+            object_id,
+            alive,
+            kind,
+            brain,
+            atk_seq,
+            pos,
+            yaw,
+            vel,
+            agr_speed,
+            turn_delta_deg,
+        ) in &scratch.agent_snapshots
         {
             if (!alive && kind == CreatureKind::Infected)
                 || !pos.iter().all(|v| v.is_finite())
@@ -7125,7 +7827,10 @@ impl Stage4Coordinator {
                     now_ms,
                 );
             }
-            let min_dist_sq = active_observer_positions.iter().fold(f32::MAX, |best, t| {
+            if !has_observers {
+                continue;
+            }
+            let min_dist_sq = scratch.active_observers.iter().fold(f32::MAX, |best, t| {
                 let dx = pos[0] - t[0];
                 let dz = pos[2] - t[2];
                 best.min(dx * dx + dz * dz)
@@ -7147,10 +7852,14 @@ impl Stage4Coordinator {
                         .world_runtime
                         .client_bubble(sess.dpnid.max(1) as u32)
                         .is_some_and(|b| b.is_entity_created(net_id))
-                    && (!self.session_creature_synced.contains(&(sess.session, cid))
+                    && (!self
+                        .session_creature_synced
+                        .get(&sess.session)
+                        .is_some_and(|s| s.contains(&cid))
                         || self
                             .session_creature_lod
-                            .get(&(sess.session, cid))
+                            .get(&sess.session)
+                            .and_then(|m| m.get(&cid))
                             .copied()
                             .unwrap_or(0)
                             != desired_lod)
@@ -7173,7 +7882,7 @@ impl Stage4Coordinator {
                 let moving = state.speed > 0.0 || state.turn_deg != 0.0;
                 if transition || (cadence_due && (pose_changed || any_session_needs_init || moving))
                 {
-                    animal_pos_updates.push((
+                    scratch.animal_updates.push((
                         cid, net_id, object_id, kind, state, desired_lod, pos, yaw, transition,
                     ));
                 }
@@ -7189,7 +7898,7 @@ impl Stage4Coordinator {
             } else {
                 self.creature_motion_cmd.remove(&cid);
             }
-            if attack_started_set.contains(&cid) {
+            if scratch.attack_started.contains(&cid) {
                 let is_heavy = atk_seq % 3 == 0;
                 let int_param = if is_heavy {
                     2 + (atk_seq & 1) as i32
@@ -7216,7 +7925,8 @@ impl Stage4Coordinator {
                 });
             }
             let turning_in_place = turn_delta_deg.abs() > 5.0;
-            if motion.is_none() && agr_speed == 0.0
+            if motion.is_none()
+                && agr_speed == 0.0
                 && turn_delta_deg.abs() > 45.0
                 && self.creature_ai.try_consume_turn_cmd_cooldown(cid, 0.75)
             {
@@ -7239,9 +7949,13 @@ impl Stage4Coordinator {
                 || turning_in_place
                 || matches!(
                     brain,
-                    AiBrainState::Chase | AiBrainState::Attack | AiBrainState::Alert | AiBrainState::Flee
+                    AiBrainState::Chase
+                        | AiBrainState::Attack
+                        | AiBrainState::Alert
+                        | AiBrainState::Flee
                 );
-            let force_anim = !commands.is_empty() || speed_changed || mind_changed || any_session_needs_init;
+            let force_anim =
+                !commands.is_empty() || speed_changed || mind_changed || any_session_needs_init;
             if is_active || force_anim {
                 self.creature_settle_until_ms
                     .insert(cid, now_ms.saturating_add(350));
@@ -7260,7 +7974,7 @@ impl Stage4Coordinator {
                         synced_speed,
                     )
                 });
-                anim_updates.push((
+                scratch.anim_updates.push((
                     cid,
                     net_id,
                     object_id,
@@ -7284,8 +7998,7 @@ impl Stage4Coordinator {
                 ));
             }
         }
-        let mut per_session_reliable_pkts: HashMap<SessionId, Vec<Vec<u8>>> = HashMap::new();
-        let mut per_session_unreliable_pkts: HashMap<SessionId, Vec<Vec<u8>>> = HashMap::new();
+
         for (
             creature_id,
             net_id,
@@ -7296,7 +8009,7 @@ impl Stage4Coordinator {
             pos,
             yaw,
             transition,
-        ) in animal_pos_updates
+        ) in scratch.animal_updates.drain(..)
         {
             let Ok(base_update_state) = encode_animal_update_state_with_transform(
                 kind.agr_kind(),
@@ -7306,7 +8019,8 @@ impl Stage4Coordinator {
             ) else {
                 continue;
             };
-            let Ok(base_pkt) = ReplicationMessage::UpdateDayZCreatureAIIncremental(
+            let base_start = scratch.pkt_slab.len();
+            if ReplicationMessage::UpdateDayZCreatureAIIncremental(
                 UpdateDayZCreatureAIIncrementalMsg {
                     object_id,
                     script_synchronization: None,
@@ -7314,10 +8028,14 @@ impl Stage4Coordinator {
                     update_state_ai: None,
                 },
             )
-            .encode_framed() else {
+            .encode_framed_into(&mut scratch.pkt_slab)
+            .is_err()
+            {
+                scratch.pkt_slab.truncate(base_start);
                 continue;
-            };
-            let mut delivered_sessions: Vec<SessionId> = Vec::new();
+            }
+            let base_range = base_start..scratch.pkt_slab.len();
+            scratch.delivered_sessions.clear();
             for sess in self.sessions.values() {
                 if sess.client_state >= 9 {
                     let dpnid_u32 = sess.dpnid.max(1) as u32;
@@ -7326,15 +8044,18 @@ impl Stage4Coordinator {
                     {
                         let sess_prev_lod = self
                             .session_creature_lod
-                            .get(&(sess.session, creature_id))
+                            .get(&sess.session)
+                            .and_then(|m| m.get(&creature_id))
                             .copied()
                             .unwrap_or(0);
-                        let sess_first_sync =
-                            !self.session_creature_synced.contains(&(sess.session, creature_id));
+                        let sess_first_sync = !self
+                            .session_creature_synced
+                            .get(&sess.session)
+                            .is_some_and(|s| s.contains(&creature_id));
                         let sess_lod_override =
                             (desired_lod != sess_prev_lod).then_some(desired_lod);
-                        let pkt_to_send = if sess_lod_override == state.lod_override {
-                            base_pkt.clone()
+                        let pkt_range = if sess_lod_override == state.lod_override {
+                            base_range.clone()
                         } else if let Ok(us) = encode_animal_update_state_with_transform(
                             kind.agr_kind(),
                             &AnimalUpdateState {
@@ -7343,35 +8064,47 @@ impl Stage4Coordinator {
                             },
                             Some(pos),
                             Some(yaw),
-                        ) && let Ok(custom_pkt) = ReplicationMessage::UpdateDayZCreatureAIIncremental(
-                            UpdateDayZCreatureAIIncrementalMsg {
-                                object_id,
-                                script_synchronization: None,
-                                update_state: Some(us),
-                                update_state_ai: None,
-                            },
-                        )
-                        .encode_framed()
-                        {
-                            custom_pkt
+                        ) {
+                            let c_start = scratch.pkt_slab.len();
+                            if ReplicationMessage::UpdateDayZCreatureAIIncremental(
+                                UpdateDayZCreatureAIIncrementalMsg {
+                                    object_id,
+                                    script_synchronization: None,
+                                    update_state: Some(us),
+                                    update_state_ai: None,
+                                },
+                            )
+                            .encode_framed_into(&mut scratch.pkt_slab)
+                            .is_ok()
+                            {
+                                c_start..scratch.pkt_slab.len()
+                            } else {
+                                scratch.pkt_slab.truncate(c_start);
+                                continue;
+                            }
                         } else {
                             continue;
                         };
                         let dst = if transition || sess_first_sync || sess_lod_override.is_some() {
-                            per_session_reliable_pkts.entry(sess.session).or_default()
+                            scratch.session_rel_ranges.entry(sess.session).or_default()
                         } else {
-                            per_session_unreliable_pkts.entry(sess.session).or_default()
+                            scratch.session_unrel_ranges.entry(sess.session).or_default()
                         };
-                        dst.push(pkt_to_send);
-                        delivered_sessions.push(sess.session);
+                        dst.push(pkt_range);
+                        scratch.delivered_sessions.push(sess.session);
                     }
                 }
             }
-            if !delivered_sessions.is_empty() {
-                for sid in delivered_sessions {
+            if !scratch.delivered_sessions.is_empty() {
+                for &sid in &scratch.delivered_sessions {
                     self.session_creature_lod
-                        .insert((sid, creature_id), desired_lod);
-                    self.session_creature_synced.insert((sid, creature_id));
+                        .entry(sid)
+                        .or_default()
+                        .insert(creature_id, desired_lod);
+                    self.session_creature_synced
+                        .entry(sid)
+                        .or_default()
+                        .insert(creature_id);
                 }
                 self.creature_last_anim_state
                     .insert(creature_id, (state.speed, now_ms));
@@ -7381,6 +8114,7 @@ impl Stage4Coordinator {
                 self.creature_last_lod.insert(creature_id, desired_lod);
             }
         }
+
         for (
             creature_id,
             net_id,
@@ -7394,16 +8128,14 @@ impl Stage4Coordinator {
             pos,
             yaw,
             _reliable,
-        ) in anim_updates
+        ) in scratch.anim_updates.drain(..)
         {
             let agr_speed = state.movement_speed;
             let had_sync = script_synchronization.is_some();
-            let base_update_state = encode_infected_update_state_with_transform(
-                &state,
-                Some(pos),
-                Some(yaw),
-            );
-            let Ok(base_pkt) = ReplicationMessage::UpdateDayZCreatureAIIncremental(
+            let base_update_state =
+                encode_infected_update_state_with_transform(&state, Some(pos), Some(yaw));
+            let base_start = scratch.pkt_slab.len();
+            if ReplicationMessage::UpdateDayZCreatureAIIncremental(
                 UpdateDayZCreatureAIIncrementalMsg {
                     object_id,
                     script_synchronization: script_synchronization.clone(),
@@ -7411,10 +8143,15 @@ impl Stage4Coordinator {
                     update_state_ai: None,
                 },
             )
-            .encode_framed() else {
+            .encode_framed_into(&mut scratch.pkt_slab)
+            .is_err()
+            {
+                scratch.pkt_slab.truncate(base_start);
                 continue;
-            };
-            let mut delivered_sessions: Vec<SessionId> = Vec::new();
+            }
+            let base_range = base_start..scratch.pkt_slab.len();
+            let mut cached_prime_range: Option<Range<usize>> = None;
+            scratch.delivered_sessions.clear();
             for sess in self.sessions.values() {
                 if sess.client_state >= 9 {
                     let dpnid_u32 = sess.dpnid.max(1) as u32;
@@ -7423,14 +8160,19 @@ impl Stage4Coordinator {
                     {
                         let sess_prev_lod = self
                             .session_creature_lod
-                            .get(&(sess.session, creature_id))
+                            .get(&sess.session)
+                            .and_then(|m| m.get(&creature_id))
                             .copied()
                             .unwrap_or(0);
-                        let sess_first_sync =
-                            !self.session_creature_synced.contains(&(sess.session, creature_id));
+                        let sess_first_sync = !self
+                            .session_creature_synced
+                            .get(&sess.session)
+                            .is_some_and(|s| s.contains(&creature_id));
                         let sess_lod_override =
                             (desired_lod != sess_prev_lod).then_some(desired_lod);
-                        let initial_motion = self.creature_motion_cmd.get(&creature_id)
+                        let initial_motion = self
+                            .creature_motion_cmd
+                            .get(&creature_id)
                             .filter(|&&cmd| sess_first_sync && !state.commands.contains(&cmd));
                         let needs_tailored = initial_motion.is_some()
                             || sess_lod_override != state.lod_override
@@ -7438,8 +8180,8 @@ impl Stage4Coordinator {
                                 && (state.variations_stance.is_none()
                                     || state.idle_state.is_none()
                                     || script_synchronization.is_none()));
-                        let pkt_to_send = if !needs_tailored {
-                            base_pkt.clone()
+                        let pkt_range = if !needs_tailored {
+                            base_range.clone()
                         } else {
                             let mut sess_state = state.clone();
                             sess_state.lod_override = sess_lod_override;
@@ -7465,7 +8207,8 @@ impl Stage4Coordinator {
                                 Some(pos),
                                 Some(yaw),
                             );
-                            let Ok(custom_pkt) = ReplicationMessage::UpdateDayZCreatureAIIncremental(
+                            let c_start = scratch.pkt_slab.len();
+                            if ReplicationMessage::UpdateDayZCreatureAIIncremental(
                                 UpdateDayZCreatureAIIncrementalMsg {
                                     object_id,
                                     script_synchronization: sess_script_sync,
@@ -7473,56 +8216,74 @@ impl Stage4Coordinator {
                                     update_state_ai: None,
                                 },
                             )
-                            .encode_framed() else {
+                            .encode_framed_into(&mut scratch.pkt_slab)
+                            .is_ok()
+                            {
+                                c_start..scratch.pkt_slab.len()
+                            } else {
+                                scratch.pkt_slab.truncate(c_start);
                                 continue;
-                            };
-                            custom_pkt
+                            }
                         };
                         let send_reliable = sess_first_sync
                             || sess_lod_override.is_some()
                             || !state.commands.is_empty()
                             || script_synchronization.is_some();
                         let dst = if send_reliable {
-                            per_session_reliable_pkts.entry(sess.session).or_default()
+                            scratch.session_rel_ranges.entry(sess.session).or_default()
                         } else {
-                            per_session_unreliable_pkts.entry(sess.session).or_default()
+                            scratch.session_unrel_ranges.entry(sess.session).or_default()
                         };
-                        dst.push(pkt_to_send);
+                        dst.push(pkt_range);
                         // Prime `AnimNetSync` FIFO on first sync so a single delayed UDP tick does
                         // not starve the interpolation queue (avoiding initial extrapolation snap).
                         if sess_first_sync && state.commands.is_empty() {
-                            let prime_state = InfectedUpdateState {
-                                movement_speed: agr_speed,
-                                movement_direction_deg: 0.0,
-                                ..Default::default()
-                            };
-                            let prime_us = encode_infected_update_state_with_transform(
-                                &prime_state,
-                                Some(pos),
-                                Some(yaw),
-                            );
-                            if let Ok(prime_pkt) = ReplicationMessage::UpdateDayZCreatureAIIncremental(
-                                UpdateDayZCreatureAIIncrementalMsg {
-                                    object_id,
-                                    script_synchronization: None,
-                                    update_state: Some(prime_us),
-                                    update_state_ai: None,
-                                },
-                            )
-                            .encode_framed()
-                            {
-                                dst.push(prime_pkt);
+                            if cached_prime_range.is_none() {
+                                let prime_state = InfectedUpdateState {
+                                    movement_speed: agr_speed,
+                                    movement_direction_deg: 0.0,
+                                    ..Default::default()
+                                };
+                                let prime_us = encode_infected_update_state_with_transform(
+                                    &prime_state,
+                                    Some(pos),
+                                    Some(yaw),
+                                );
+                                let p_start = scratch.pkt_slab.len();
+                                if ReplicationMessage::UpdateDayZCreatureAIIncremental(
+                                    UpdateDayZCreatureAIIncrementalMsg {
+                                        object_id,
+                                        script_synchronization: None,
+                                        update_state: Some(prime_us),
+                                        update_state_ai: None,
+                                    },
+                                )
+                                .encode_framed_into(&mut scratch.pkt_slab)
+                                .is_ok()
+                                {
+                                    cached_prime_range = Some(p_start..scratch.pkt_slab.len());
+                                } else {
+                                    scratch.pkt_slab.truncate(p_start);
+                                }
+                            }
+                            if let Some(prime_range) = cached_prime_range.clone() {
+                                dst.push(prime_range);
                             }
                         }
-                        delivered_sessions.push(sess.session);
+                        scratch.delivered_sessions.push(sess.session);
                     }
                 }
             }
-            if !delivered_sessions.is_empty() {
-                for sid in delivered_sessions {
+            if !scratch.delivered_sessions.is_empty() {
+                for &sid in &scratch.delivered_sessions {
                     self.session_creature_lod
-                        .insert((sid, creature_id), desired_lod);
-                    self.session_creature_synced.insert((sid, creature_id));
+                        .entry(sid)
+                        .or_default()
+                        .insert(creature_id, desired_lod);
+                    self.session_creature_synced
+                        .entry(sid)
+                        .or_default()
+                        .insert(creature_id);
                 }
                 self.creature_last_anim_state
                     .insert(creature_id, (agr_speed, now_ms));
@@ -7537,26 +8298,45 @@ impl Stage4Coordinator {
                 }
             }
         }
-        for (sid, pkts) in per_session_reliable_pkts {
-            Self::send_coalesced_stream(
-                &mut self.batches_coalesced,
-                server,
-                sid,
-                &pkts,
-                RELIABLE_COALESCE_MTU_BYTES,
-                true,
-            );
+
+        let mut coalesce = core::mem::take(&mut self.coalesce_scratch);
+        for (&sid, ranges) in &scratch.session_rel_ranges {
+            if !ranges.is_empty() {
+                Self::send_coalesced_slab_ranges(
+                    &mut coalesce,
+                    &mut self.batches_coalesced,
+                    server,
+                    sid,
+                    &scratch.pkt_slab,
+                    ranges,
+                    RELIABLE_COALESCE_MTU_BYTES,
+                    true,
+                );
+            }
         }
-        for (sid, pkts) in per_session_unreliable_pkts {
-            Self::send_coalesced_stream(
-                &mut self.batches_coalesced,
-                server,
-                sid,
-                &pkts,
-                UNRELIABLE_COALESCE_MTU_BYTES,
-                false,
-            );
+        for (&sid, ranges) in &scratch.session_unrel_ranges {
+            if !ranges.is_empty() {
+                Self::send_coalesced_slab_ranges(
+                    &mut coalesce,
+                    &mut self.batches_coalesced,
+                    server,
+                    sid,
+                    &scratch.pkt_slab,
+                    ranges,
+                    UNRELIABLE_COALESCE_MTU_BYTES,
+                    false,
+                );
+            }
         }
+        // Evict disconnected sessions from retained per-session range maps to keep memory flat.
+        scratch
+            .session_rel_ranges
+            .retain(|sid, _| self.sessions.contains_key(sid));
+        scratch
+            .session_unrel_ranges
+            .retain(|sid, _| self.sessions.contains_key(sid));
+        self.coalesce_scratch = coalesce;
+        self.ai_scratch = scratch;
 
         for ev in outcome.events {
             match ev {
@@ -7819,13 +8599,16 @@ impl Stage4Coordinator {
             self.active_energy_items.remove(&net_id);
         }
 
-        let mut sync_sessions = Vec::new();
+        let mut sync_sessions = core::mem::take(&mut self.survival_sync_sessions_buf);
+        sync_sessions.clear();
         let mut killed_sessions = Vec::new();
         let mut garment_updates = Vec::new();
-        let mut wetness_updates = Vec::new();
+        let mut wetness_updates = core::mem::take(&mut self.survival_wetness_updates_buf);
+        wetness_updates.clear();
         let mut unconscious_driver_oids = Vec::new();
         let mut medical_junctures: Vec<(SessionId, Vec<u8>)> = Vec::new();
         let terrain_ref = self.terrain.as_ref();
+        let mut low_buf = [0u8; 128];
         for sess in self.sessions.values_mut() {
             if sess.client_state < 9 {
                 continue;
@@ -7877,10 +8660,20 @@ impl Stage4Coordinator {
                     let Some(item) = self.world_runtime.registry().get(cid) else {
                         continue;
                     };
-                    let low = item.shape.to_ascii_lowercase();
+                    let mut owned_low = None;
+                    let low: &str = if item.shape.is_ascii() && item.shape.len() <= low_buf.len() {
+                        let bytes = item.shape.as_bytes();
+                        for (dst, &src) in low_buf[..bytes.len()].iter_mut().zip(bytes) {
+                            *dst = src.to_ascii_lowercase();
+                        }
+                        std::str::from_utf8(&low_buf[..bytes.len()]).unwrap_or("")
+                    } else {
+                        owned_low.insert(item.shape.to_ascii_lowercase()).as_str()
+                    };
                     let hp = self.item_health.entry(cid).or_insert(100.0);
+                    let prev_hp = *hp;
                     let previous_level = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
-                    let gas_mask = is_gas_mask(&low);
+                    let gas_mask = is_gas_mask(low);
                     if gas_mask || *slot_id == hash37_lower("Mask") as i32 {
                         let protects = gas_mask && *hp > 0.0;
                         world_mask = Some(protects);
@@ -7893,21 +8686,28 @@ impl Stage4Coordinator {
                     {
                         *hp = (*hp - 0.002 * sess.measured_h_speed * dt_secs).max(0.0);
                     }
+                    if (*hp - prev_hp).abs() > f32::EPSILON {
+                        sess.inventory_dirty = true;
+                    }
                     let current_level = dayz_enforce::combat::health_level_0_to_4(*hp, 100.0);
                     if current_level != previous_level {
                         garment_updates.push((cid, current_level));
                     }
-                    let Some(warmth) = field::warmth(&low) else {
+                    let Some(warmth) = field::warmth(low) else {
                         continue;
                     };
+                    let prev_wet = self.world_runtime.item_wetness(cid);
                     let wet = dayz_enforce::survival::garment_wetness(
-                        self.world_runtime.item_wetness(cid),
+                        prev_wet,
                         swimming,
                         near_heat,
                         fp_drying_rate,
                         rain_01,
                         dt_secs,
                     );
+                    if (wet - prev_wet).abs() > 1e-4 {
+                        sess.inventory_dirty = true;
+                    }
                     wetness_updates.push((cid, wet));
                     wetness += wet;
                     insulation += warmth;
@@ -8085,9 +8885,11 @@ impl Stage4Coordinator {
                 }
             }
         }
-        for (nid, wet) in wetness_updates {
+        for &(nid, wet) in &wetness_updates {
             self.world_runtime.set_item_wetness(nid, wet);
         }
+        wetness_updates.clear();
+        self.survival_wetness_updates_buf = wetness_updates;
         for (nid, (level, ruined)) in garment_updates {
             let _ = self
                 .world_runtime
@@ -8096,9 +8898,11 @@ impl Stage4Coordinator {
         for (sess_id, pkt) in medical_junctures {
             let _ = server.send_reliable_game_message(sess_id, &pkt);
         }
-        for sess_id in sync_sessions {
+        for &sess_id in &sync_sessions {
             self.sync_session_vitals(server, sess_id);
         }
+        sync_sessions.clear();
+        self.survival_sync_sessions_buf = sync_sessions;
         for (oid, stage) in changed_food {
             if let Some(obj) = self.world_runtime.registry().get_by_object_id(oid) {
                 self.save_ground_condition(obj.net_id, Some(stage));
@@ -9108,45 +9912,252 @@ impl Stage4Coordinator {
             self.world_store_dirty = true;
         }
         self.db_dirty = true;
+        self.mark_inventory_dirty(session);
         self.sync_session_vitals(server, session);
         Some(outcome)
     }
 
-    fn send_coalesced_stream<
+    fn flush_coalesce_chunk(
+        scratch: &mut CoalesceScratch,
+        cur_count: usize,
+        batches_created: &mut u64,
+    ) {
+        if cur_count == 0 {
+            return;
+        }
+        let start = scratch.slab.len();
+        if cur_count == 1 {
+            scratch.slab.extend_from_slice(&scratch.chunk);
+            scratch.chunk.clear();
+            scratch.ranges.push(start..scratch.slab.len());
+            return;
+        }
+        // `MSG_MESSAGES_BATCH = 3` (1-byte ULEB128) + ULEB128(cur_count) + concatenated framed items.
+        scratch.slab.push(MSG_MESSAGES_BATCH as u8);
+        let mut n = cur_count as u64;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            scratch.slab.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        scratch.slab.extend_from_slice(&scratch.chunk);
+        scratch.chunk.clear();
+        scratch.ranges.push(start..scratch.slab.len());
+        *batches_created += 1;
+    }
+
+    fn coalesce_items_into_scratch<'a>(
+        items: impl Iterator<Item = &'a [u8]>,
+        mtu: usize,
+        scratch: &mut CoalesceScratch,
+    ) -> Result<u64, ()> {
+        const MAX_BATCH_ITEMS: usize = 256;
+        if mtu == 0 {
+            return Err(());
+        }
+        scratch.slab.clear();
+        scratch.ranges.clear();
+        scratch.chunk.clear();
+        let mut cur_count = 0usize;
+        let mut batches_created = 0u64;
+
+        let uleb_len = |mut v: u64| -> usize {
+            let mut len = 1usize;
+            while v >= 0x80 {
+                v >>= 7;
+                len += 1;
+            }
+            len
+        };
+
+        for item in items {
+            if item.is_empty() {
+                return Err(());
+            }
+            if item.first() == Some(&(MSG_MESSAGES_BATCH as u8)) {
+                Self::flush_coalesce_chunk(scratch, cur_count, &mut batches_created);
+                cur_count = 0;
+                let start = scratch.slab.len();
+                scratch.slab.extend_from_slice(item);
+                scratch.ranges.push(start..scratch.slab.len());
+                batches_created += 1;
+                continue;
+            }
+            if cur_count == 0 {
+                scratch.chunk.extend_from_slice(item);
+                cur_count = 1;
+                continue;
+            }
+            let next_count = cur_count + 1;
+            let batch_len = 1 + uleb_len(next_count as u64) + scratch.chunk.len() + item.len();
+            if next_count <= MAX_BATCH_ITEMS && batch_len <= mtu {
+                scratch.chunk.extend_from_slice(item);
+                cur_count = next_count;
+            } else {
+                Self::flush_coalesce_chunk(scratch, cur_count, &mut batches_created);
+                scratch.chunk.extend_from_slice(item);
+                cur_count = 1;
+            }
+        }
+        Self::flush_coalesce_chunk(scratch, cur_count, &mut batches_created);
+        Ok(batches_created)
+    }
+
+    fn dispatch_coalesced_scratch<
         I: DatagramIo,
         N: ControlNotifier,
         A: MissAdmissionPolicy,
         C: ProcessedServices,
     >(
+        scratch: &CoalesceScratch,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        session: SessionId,
+        reliable: bool,
+    ) -> (u64, u64) {
+        let count = scratch.ranges.len();
+        if count == 0 {
+            return (0, 0);
+        }
+        const STACK_MAX: usize = 32;
+        if count <= STACK_MAX {
+            let mut slices: [&[u8]; STACK_MAX] = [&[]; STACK_MAX];
+            for (i, r) in scratch.ranges.iter().enumerate() {
+                slices[i] = &scratch.slab[r.clone()];
+            }
+            let batch = &slices[..count];
+            let res = if reliable {
+                server.send_reliable_game_messages_batch(session, batch)
+            } else {
+                server.send_unreliable_game_messages_batch(session, batch)
+            };
+            match res {
+                Ok(wire_bytes) => (count as u64, wire_bytes as u64),
+                Err(_) => (0, 0),
+            }
+        } else {
+            let batch: Vec<&[u8]> = scratch
+                .ranges
+                .iter()
+                .map(|r| &scratch.slab[r.clone()])
+                .collect();
+            let res = if reliable {
+                server.send_reliable_game_messages_batch(session, &batch)
+            } else {
+                server.send_unreliable_game_messages_batch(session, &batch)
+            };
+            match res {
+                Ok(wire_bytes) => (count as u64, wire_bytes as u64),
+                Err(_) => (0, 0),
+            }
+        }
+    }
+
+    fn send_coalesced_stream_into<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        scratch: &mut CoalesceScratch,
         batches_coalesced: &mut u64,
         server: &mut ServerInputRuntime<I, N, A, C>,
         session: SessionId,
         framed: &[Vec<u8>],
         mtu: usize,
         reliable: bool,
-    ) {
+    ) -> (u64, u64) {
         if framed.is_empty() {
-            return;
+            return (0, 0);
         }
         if framed.len() == 1 {
-            if reliable {
-                let _ = server.send_reliable_game_message(session, &framed[0]);
+            let res = if reliable {
+                server.send_reliable_game_message(session, &framed[0])
             } else {
-                let _ = server.send_unreliable_game_message(session, &framed[0]);
-            }
-            return;
+                server.send_unreliable_game_message(session, &framed[0])
+            };
+            return match res {
+                Ok(wire_bytes) => (1, wire_bytes as u64),
+                Err(_) => (0, 0),
+            };
         }
-        if let Ok(coalesced) = coalesce_framed_packets_into_mtu_batches(framed, mtu) {
-            *batches_coalesced += count_coalesced_batch_packets(&coalesced);
-            if reliable {
-                let _ = server.send_reliable_game_messages_batch(session, &coalesced);
-            } else {
-                let _ = server.send_unreliable_game_messages_batch(session, &coalesced);
-            }
-        } else if reliable {
-            let _ = server.send_reliable_game_messages_batch(session, framed);
+        if let Ok(batches_created) =
+            Self::coalesce_items_into_scratch(framed.iter().map(Vec::as_slice), mtu, scratch)
+        {
+            *batches_coalesced += batches_created;
+            Self::dispatch_coalesced_scratch(scratch, server, session, reliable)
         } else {
-            let _ = server.send_unreliable_game_messages_batch(session, framed);
+            let res = if reliable {
+                server.send_reliable_game_messages_batch(session, framed)
+            } else {
+                server.send_unreliable_game_messages_batch(session, framed)
+            };
+            match res {
+                Ok(wire_bytes) => (framed.len() as u64, wire_bytes as u64),
+                Err(_) => (0, 0),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_coalesced_slab_ranges<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        scratch: &mut CoalesceScratch,
+        batches_coalesced: &mut u64,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        session: SessionId,
+        pkt_slab: &[u8],
+        ranges: &[Range<usize>],
+        mtu: usize,
+        reliable: bool,
+    ) -> (u64, u64) {
+        if ranges.is_empty() {
+            return (0, 0);
+        }
+        if ranges.len() == 1 {
+            let pkt = &pkt_slab[ranges[0].clone()];
+            let res = if reliable {
+                server.send_reliable_game_message(session, pkt)
+            } else {
+                server.send_unreliable_game_message(session, pkt)
+            };
+            return match res {
+                Ok(wire_bytes) => (1, wire_bytes as u64),
+                Err(_) => (0, 0),
+            };
+        }
+        if let Ok(batches_created) = Self::coalesce_items_into_scratch(
+            ranges.iter().map(|r| &pkt_slab[r.clone()]),
+            mtu,
+            scratch,
+        ) {
+            *batches_coalesced += batches_created;
+            Self::dispatch_coalesced_scratch(scratch, server, session, reliable)
+        } else {
+            let mut total_wire = 0u64;
+            let mut total_pkts = 0u64;
+            for r in ranges {
+                let pkt = &pkt_slab[r.clone()];
+                let res = if reliable {
+                    server.send_reliable_game_message(session, pkt)
+                } else {
+                    server.send_unreliable_game_message(session, pkt)
+                };
+                if let Ok(w) = res {
+                    total_pkts += 1;
+                    total_wire += w as u64;
+                }
+            }
+            (total_pkts, total_wire)
         }
     }
 
@@ -9472,7 +10483,33 @@ impl Stage4Coordinator {
         }
 
         // 3. Advance mission logout countdowns and flush expired logouts & world objects non-blockingly.
-        self.sync_all_active_player_inventories_to_sim();
+        let any_logout_pending = self.sessions.values().any(|s| s.logout_pending);
+        if any_logout_pending {
+            let mut logout_sids = core::mem::take(&mut self.auth_sessions_buf);
+            logout_sids.clear();
+            for (&sid, sess) in &self.sessions {
+                if sess.logout_pending && sess.inventory_dirty {
+                    logout_sids.push(sid);
+                }
+            }
+            for &sid in &logout_sids {
+                self.sync_player_inventory_to_sim(sid);
+            }
+            logout_sids.clear();
+            self.auth_sessions_buf = logout_sids;
+        }
+        let db_flush_due = self.players_db.as_ref().is_some_and(|db| {
+            (self.db_dirty || db.is_dirty())
+                && now_ms.saturating_sub(self.last_db_flush_ms) >= DB_FLUSH_CADENCE_MS
+        });
+        let world_store_flush_due = self.world_store.is_some()
+            && now_ms.saturating_sub(self.last_world_store_flush_ms) >= DB_FLUSH_CADENCE_MS;
+        let persist_start = (any_logout_pending || db_flush_due || world_store_flush_due)
+            .then(Instant::now);
+        let mut did_persist_work = false;
+        if db_flush_due {
+            self.sync_dirty_player_inventories_to_sim();
+        }
         if let Some(db) = self.players_db.as_mut() {
             if let Ok(flushed) = self.gameplay_rpc.tick_logouts(
                 &mut self.enforce_mission,
@@ -9481,6 +10518,7 @@ impl Stage4Coordinator {
                 DEFAULT_SCRIPT_VERSION,
             ) && !flushed.is_empty()
             {
+                did_persist_work = true;
                 for done in flushed {
                     if let Some(session) = self.uid_to_session.remove(&done.uid) {
                         let _ = server.disconnect_after_output(session, 0);
@@ -9489,17 +10527,21 @@ impl Stage4Coordinator {
                         self.session_stamina_sync_state.remove(&session);
                         self.session_hands_item.remove(&session);
                         self.recent_firearm_shots.remove(&session);
+                        self.session_creature_lod.remove(&session);
+                        self.session_creature_synced.remove(&session);
                         self.field.roasting.remove(&session);
                         if let Some(old) = self.sessions.remove(&session) {
-                            if let Some(p_oid) = old.world_object_id
-                                && let Some((veh_net_id, seat_idx)) =
+                            if let Some(p_oid) = old.world_object_id {
+                                self.object_id_to_dpnid.remove(&p_oid);
+                                if let Some((veh_net_id, seat_idx)) =
                                     self.player_vehicle_seat.remove(&p_oid)
-                                && let Some(v) = self.vehicles.get_mut(&veh_net_id)
-                            {
-                                v.remove_occupant(p_oid);
-                                if seat_idx == 0 {
-                                    self.vehicle_driver_inputs.remove(&veh_net_id);
-                                    v.stop_engine();
+                                    && let Some(v) = self.vehicles.get_mut(&veh_net_id)
+                                {
+                                    v.remove_occupant(p_oid);
+                                    if seat_idx == 0 {
+                                        self.vehicle_driver_inputs.remove(&veh_net_id);
+                                        v.stop_engine();
+                                    }
                                 }
                             }
                             let dpnid_u32 = old.dpnid.max(1) as u32;
@@ -9528,6 +10570,7 @@ impl Stage4Coordinator {
             if (self.db_dirty || db.is_dirty())
                 && now_ms.saturating_sub(self.last_db_flush_ms) >= DB_FLUSH_CADENCE_MS
             {
+                did_persist_work = true;
                 for sess in self.sessions.values() {
                     if sess.client_state >= 9 {
                         let _ = self.enforce_mission.save_player_to_db(
@@ -9545,28 +10588,36 @@ impl Stage4Coordinator {
             let _ = self.enforce_mission.on_update((dt_ms as f32) / 1000.0);
         }
 
-        if self.world_store.is_some() && now_ms.saturating_sub(self.last_world_store_flush_ms) >= DB_FLUSH_CADENCE_MS {
+        if world_store_flush_due {
             self.checkpoint_camp();
         }
         if let Some(store) = self.world_store.as_mut()
             && (self.world_store_dirty || store.is_dirty())
             && now_ms.saturating_sub(self.last_world_store_flush_ms) >= DB_FLUSH_CADENCE_MS
         {
+            did_persist_work = true;
             let _ = store.submit_if_dirty();
             self.world_objects_persisted = store.len() as u64;
             self.world_store_dirty = false;
             self.last_world_store_flush_ms = now_ms;
+        }
+        if did_persist_work && let Some(started) = persist_start {
+            let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.persistence_timing.record_us(us);
         }
 
         // 4. Multi-client NetworkBubble replication tick (parallel >= 16 clients) + MTU coalescing.
         let force_refresh = core::mem::take(&mut self.force_replication_refresh);
         if !self.sessions.is_empty() {
             let mut batches = core::mem::take(&mut self.replication_batches_buf);
-            if self
+            let rep_start = Instant::now();
+            let rep_ok = self
                 .world_runtime
                 .tick_replication_parallel_into(now_secs, force_refresh, &mut batches)
-                .is_ok()
-            {
+                .is_ok();
+            let rep_us = rep_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.replication_tick_timing.record_us(rep_us);
+            if rep_ok {
                 self.dispatch_replication_batches(server, &mut batches, 9, true);
             }
             self.replication_batches_buf = batches;
@@ -9603,15 +10654,33 @@ impl Stage4Coordinator {
                 VoiceDevice::None
             }
         };
-        let steam = sender.steam_id.to_string();
+        let mut steam_buf = [0u8; 20];
+        let steam_str: &str = {
+            let mut v = sender.steam_id;
+            let mut pos = steam_buf.len();
+            if v == 0 {
+                pos -= 1;
+                steam_buf[pos] = b'0';
+            } else {
+                while v > 0 {
+                    pos -= 1;
+                    steam_buf[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                }
+            }
+            std::str::from_utf8(&steam_buf[pos..]).unwrap_or("")
+        };
         self.von_relay.route_speech(
             frame, now_us, sender.voice_level, equipment(session),
             |dpnid| {
                 let sid = *self.dpnid_to_session.get(&dpnid)?;
                 let peer = self.sessions.get(&sid)?;
-                if peer.von_muted || [&sender.uid, &steam].iter().any(|id| {
-                    peer.blocked_ids.contains(*id) || peer.muted_ids.contains(*id)
-                }) {
+                if peer.von_muted
+                    || peer.blocked_ids.contains(sender.uid.as_str())
+                    || peer.muted_ids.contains(sender.uid.as_str())
+                    || peer.blocked_ids.contains(steam_str)
+                    || peer.muted_ids.contains(steam_str)
+                {
                     return None;
                 }
                 Some(equipment(sid))
@@ -9698,13 +10767,21 @@ impl Stage4Coordinator {
                         self.von_tx_seq = self.von_tx_seq.wrapping_add(1).max(1);
 
                         let mut guard = bridge.borrow_mut();
-                        for &target_dpnid in &self.von_recipients_buf {
-                            if let Some(&dest_addr) = self.dpnid_to_addr.get(&target_dpnid)
-                                && guard.tx.len() < 256
-                            {
-                                guard
-                                    .tx
-                                    .push_back((dest_addr, self.von_udp_scratch.clone()));
+                        if let Some(sock) = guard.tx_socket.as_ref() {
+                            for &target_dpnid in &self.von_recipients_buf {
+                                if let Some(&dest_addr) = self.dpnid_to_addr.get(&target_dpnid) {
+                                    let _ = sock.send_to(&self.von_udp_scratch, dest_addr);
+                                }
+                            }
+                        } else {
+                            for &target_dpnid in &self.von_recipients_buf {
+                                if let Some(&dest_addr) = self.dpnid_to_addr.get(&target_dpnid)
+                                    && guard.tx.len() < 256
+                                {
+                                    guard
+                                        .tx
+                                        .push_back((dest_addr, self.von_udp_scratch.clone()));
+                                }
                             }
                         }
                     }
@@ -9766,15 +10843,18 @@ impl Stage4Coordinator {
         }
         let dt_secs = ((dt_ms as f32) / 1000.0).clamp(0.01, 0.25);
         let peer_count = self.synthetic_peers.len();
+        let mut uid_buf = core::mem::take(&mut self.synth_uid_buf);
         for idx in 0..peer_count {
-            let (dpnid, uid, next_pos, yaw, radius_angle) = {
+            let (dpnid, next_pos, yaw, radius_angle) = {
                 let peer = &self.synthetic_peers[idx];
                 let next_angle = (peer.angle_rad + 0.65 * dt_secs) % std::f32::consts::TAU;
                 let nx = peer.anchor_pos[0] + 5.0 + 3.0 * next_angle.cos();
                 let nz = peer.anchor_pos[2] + 5.0 + 3.0 * next_angle.sin();
                 let pos = self.snap_pos_to_terrain(nx, peer.pos[1], nz);
                 let yaw = (next_angle + std::f32::consts::FRAC_PI_2) % std::f32::consts::TAU;
-                (peer.dpnid, peer.uid.clone(), pos, yaw, next_angle)
+                uid_buf.clear();
+                uid_buf.push_str(&peer.uid);
+                (peer.dpnid, pos, yaw, next_angle)
             };
             let peer = &mut self.synthetic_peers[idx];
             peer.angle_rad = radius_angle;
@@ -9791,8 +10871,9 @@ impl Stage4Coordinator {
                     dt_secs,
                 );
             }
-            self.sync_mission_player_pose(&uid, next_pos, Some(yaw));
+            self.sync_mission_player_pose(&uid_buf, next_pos, Some(yaw));
         }
+        self.synth_uid_buf = uid_buf;
 
         if self.synthetic_last_action_ms == 0
             || now_ms.saturating_sub(self.synthetic_last_action_ms) >= SYNTHETIC_ACTION_INTERVAL_MS
@@ -11283,6 +12364,7 @@ impl Stage4Coordinator {
                                 }
                                 let _ = server.send_reliable_game_message(session, &hier_pkt);
                                 self.inventory_ops_applied += 1;
+                self.mark_inventory_dirty(session);
                                 self.db_dirty = true;
                             }
                         }
@@ -11811,6 +12893,7 @@ impl Stage4Coordinator {
                     let _ = server.send_reliable_game_message(session, &pkt);
                 }
                 self.inventory_ops_applied += 1;
+                self.mark_inventory_dirty(session);
                 resolved_desc = "inventory_udt_synced";
             }
             DecodedUdt::ItemManipulation { .. } => {
@@ -11910,6 +12993,7 @@ impl Stage4Coordinator {
                     let _ = server.send_reliable_game_message(session, &pkt);
                 }
                 self.inventory_ops_applied += 1;
+                self.mark_inventory_dirty(session);
                 resolved_desc = "item_manipulation_synced";
             }
             DecodedUdt::HandRemoteEvent { raw } | DecodedUdt::InventoryCheck { raw } => {
@@ -11925,6 +13009,7 @@ impl Stage4Coordinator {
                     let _ = server.send_reliable_game_message(session, &pkt);
                 }
                 self.inventory_ops_applied += 1;
+                self.mark_inventory_dirty(session);
                 resolved_desc = "inventory_udt_synced";
             }
             DecodedUdt::MeleeTarget { hit_pos, .. } => {
@@ -12443,6 +13528,9 @@ impl Stage4Coordinator {
             Ok(outcome) => {
                 self.db_dirty = true;
                 self.inventory_ops_applied += 1;
+                if let Some(session) = session_opt {
+                    self.mark_inventory_dirty(session);
+                }
                 let world_move_copy = world_move.as_ref().map(|(nid, loc)| (*nid, *loc));
                 let item_cls = world_move_copy
                     .and_then(|(nid, _)| self.world_runtime.registry().get(nid))
@@ -12697,6 +13785,7 @@ impl Stage4Coordinator {
             .map_or(ArmorProfile::none(), |nid| self.compute_armor_profile_for_player(nid));
         if let Some(sess) = self.sessions.get_mut(&session) {
             sess.armor = armor;
+            sess.inventory_dirty = true;
         }
     }
 
@@ -12719,34 +13808,39 @@ impl Stage4Coordinator {
         };
         for (src, loc) in [(true, mv.src.as_ref()), (false, Some(&mv.dst))] {
             let Some(loc) = loc else { continue };
-            let parent = match loc {
+            let (parent, parent_obj) = match loc {
                 Vehicle {
                     parent_oid, idx, ..
                 } => {
-                    if !(0..=255).contains(idx)
-                        || !reg
-                            .get_by_object_id(*parent_oid)
-                            .is_some_and(|o| o.kind == EntityKind::Vehicle)
-                    {
+                    let Some(p) = reg.get_by_object_id(*parent_oid) else {
+                        return false;
+                    };
+                    if !(0..=255).contains(idx) || p.kind != EntityKind::Vehicle {
                         return false;
                     }
-                    *parent_oid
+                    (*parent_oid, Some(p))
                 }
                 Attachment { parent_oid, .. }
                 | Cargo { parent_oid, .. }
-                | ProxyCargo { parent_oid, .. } => *parent_oid,
+                | ProxyCargo { parent_oid, .. } => (*parent_oid, reg.get_by_object_id(*parent_oid)),
                 _ => continue,
             };
-            let Some(root) = self.vehicle_root(parent) else {
+            let Some(parent_obj) = parent_obj else {
                 continue;
             };
+            let Some((root, kind, _)) = self.root_entity_of(parent_obj.net_id) else {
+                continue;
+            };
+            if kind != EntityKind::Vehicle {
+                continue;
+            }
             let Some(v) = reg.get(root) else { return false };
+            let dx = pos[0] - v.position[0];
+            let dy = pos[1] - v.position[1];
+            let dz = pos[2] - v.position[2];
             if !v.is_active()
                 || loc.item_oid().is_some_and(|oid| oid != mv.item_oid)
-                || (pos[0] - v.position[0])
-                    .hypot(pos[2] - v.position[2])
-                    .hypot(pos[1] - v.position[1])
-                    > 4.5
+                || !(dx * dx + dy * dy + dz * dz <= 20.25)
             {
                 return false;
             }
@@ -12757,35 +13851,35 @@ impl Stage4Coordinator {
                 if src && self.player_vehicle_seat.get(&player) != Some(&(root, *idx as usize)) {
                     return false;
                 }
+                let tracked = self.vehicles.get(&root);
                 if !src
                     && !self.player_vehicle_seat.contains_key(&player)
-                    && self
-                        .vehicles
-                        .get(&root)
-                        .is_some_and(|v| v.speed_ms.abs() > 3.)
+                    && tracked.is_some_and(|v| v.speed_ms.abs() > 3.)
                 {
                     return false;
                 }
-                if !src
-                    && (*idx as usize
-                        >= dayz_enforce::VehicleSpec::for_classname(&v.shape).seat_count
+                if !src {
+                    let seat_count = tracked
+                        .map(|veh| veh.spec.seat_count)
+                        .unwrap_or_else(|| {
+                            dayz_enforce::VehicleSpec::for_classname(&v.shape).seat_count
+                        });
+                    if *idx as usize >= seat_count
                         || self
                             .player_vehicle_seat
                             .get(&player)
                             .is_some_and(|(id, _)| *id != root)
-                        || self
-                            .vehicles
-                            .get(&root)
-                            .is_some_and(|v| v.seats[*idx as usize].is_some()))
-                {
-                    return false;
+                        || tracked.is_some_and(|v| v.seats[*idx as usize].is_some())
+                    {
+                        return false;
+                    }
                 }
                 continue;
             }
             if item.kind != EntityKind::Item {
                 return false;
             }
-            if src && item.parent_net_id != reg.get_by_object_id(parent).map(|o| o.net_id) {
+            if src && item.parent_net_id != Some(parent_obj.net_id) {
                 return false;
             }
             if parent == v.object_id
@@ -12797,8 +13891,14 @@ impl Stage4Coordinator {
                         return false;
                     }
                 } else {
-                    let spec = dayz_enforce::VehicleSpec::for_classname(&v.shape);
-                    if !dayz_enforce::VehiclePartsState::accepts(&spec, &item.shape) {
+                    let fallback_spec;
+                    let spec = if let Some(veh) = self.vehicles.get(&root) {
+                        &veh.spec
+                    } else {
+                        fallback_spec = dayz_enforce::VehicleSpec::for_classname(&v.shape);
+                        &fallback_spec
+                    };
+                    if !dayz_enforce::VehiclePartsState::accepts(spec, &item.shape) {
                         return false;
                     }
                     let mut same_part = 0;
@@ -13455,11 +14555,14 @@ impl Stage4Coordinator {
                 let _ = server.send_reliable_game_message(session, &delete_pkt);
             }
             if let Some(s) = self.sessions.get_mut(&session) {
+                if let Some(old_oid) = s.world_object_id.take() {
+                    self.object_id_to_dpnid.remove(&old_oid);
+                }
                 s.world_net_id = None;
-                s.world_object_id = None;
                 s.spawn_pos = pos;
                 s.spawn_yaw = yaw;
                 s.new_character = true;
+                s.inventory_dirty = true;
                 s.armor = ArmorProfile::none();
                 s.stamina = MAX_STAMINA;
                 s.last_synced_health = 0.0;
@@ -13526,6 +14629,7 @@ impl Stage4Coordinator {
         logout_type: i32,
         journal: &Journal,
     ) {
+        self.sync_player_inventory_to_sim(session);
         let Some(sess) = self.sessions.get(&session).cloned() else {
             return;
         };
@@ -13923,40 +15027,58 @@ impl Stage4Coordinator {
                         } else {
                             None
                         };
-                        let seated_info = self
-                            .sessions
-                            .get(&session)
-                            .and_then(|s| s.seated_vehicle_oid.zip(s.seated_seat_index));
+                        let seated_info = self.sessions.get(&session).and_then(|s| {
+                            Some((
+                                s.seated_vehicle_oid?,
+                                s.seated_seat_index?,
+                                s.spawn_pos,
+                                s.spawn_yaw,
+                                s.activity,
+                            ))
+                        });
                         let mut handled_vehicle_input = false;
-                        if let Some((veh_oid, seat_idx)) = seated_info
-                            && let Some(veh_net_id) = self.vehicle_by_object_id.get(&veh_oid).copied()
-                            && let Some((seat_pos, veh_yaw)) = self
-                                .vehicles
-                                .get(&veh_net_id)
-                                .map(|v| (v.seat_world_position(seat_idx), v.yaw))
+                        if let Some((veh_oid, seat_idx, prev_seat_pos, prev_seat_yaw, prev_activity)) =
+                            seated_info
+                            && let Some(veh_net_id) =
+                                self.vehicle_by_object_id.get(&veh_oid).copied()
+                            && let Some((seat_pos, veh_yaw, driver_oid)) =
+                                self.vehicles.get(&veh_net_id).map(|v| {
+                                    (v.seat_world_position(seat_idx), v.yaw, v.driver_oid())
+                                })
                         {
-                            if seat_idx == 0 && self.can_act(session, 0)
-                                && self.vehicles[&veh_net_id].driver_oid() == world_oid
+                            if seat_idx == 0
+                                && driver_oid == world_oid
+                                && self.can_act(session, 0)
                                 && let Some(&(_, chunk)) = window.chunks.last()
                             {
-                                self.vehicle_driver_inputs.insert(veh_net_id, vehicle_world::controls(last_frame, chunk));
+                                self.vehicle_driver_inputs.insert(
+                                    veh_net_id,
+                                    vehicle_world::controls(last_frame, chunk),
+                                );
                             }
-                            self.sync_mission_player_pose(&uid, seat_pos, Some(veh_yaw));
-                            self.movement_validator
-                                .register_player(u64::from(dpnid_u32), seat_pos);
-                            let _ = self.world_runtime.update_player_state(
-                                dpnid_u32,
-                                seat_pos,
-                                veh_yaw,
-                                0,
-                                now_ms,
-                            );
-                            self.von_relay.update_peer_position(dpnid_u32, seat_pos);
+                            let pose_changed = prev_seat_pos != seat_pos
+                                || prev_seat_yaw != veh_yaw
+                                || prev_activity != ActivityLevel::Idle;
+                            if pose_changed {
+                                self.sync_mission_player_pose(&uid, seat_pos, Some(veh_yaw));
+                                self.movement_validator
+                                    .register_player(u64::from(dpnid_u32), seat_pos);
+                                let _ = self.world_runtime.update_player_state(
+                                    dpnid_u32,
+                                    seat_pos,
+                                    veh_yaw,
+                                    0,
+                                    now_ms,
+                                );
+                                self.von_relay.update_peer_position(dpnid_u32, seat_pos);
+                            }
                             if let Some(sess_mut) = self.sessions.get_mut(&session) {
-                                sess_mut.spawn_pos = seat_pos;
-                                sess_mut.spawn_yaw = veh_yaw;
+                                if pose_changed {
+                                    sess_mut.spawn_pos = seat_pos;
+                                    sess_mut.spawn_yaw = veh_yaw;
+                                    sess_mut.activity = ActivityLevel::Idle;
+                                }
                                 sess_mut.last_input_ms = now_ms;
-                                sess_mut.activity = ActivityLevel::Idle;
                             }
                             handled_vehicle_input = true;
                         }
@@ -15400,6 +16522,7 @@ fn apply_deferred_poll_action<N: ControlNotifier, C: ProcessedServices<Error = &
     journal: &Journal,
     source: SocketAddr,
     refresh_session: Option<SessionId>,
+    poll_now: Instant,
     action: DeferredOutcomeAction,
     msg_buf: &[u8],
     disconnects: &mut usize,
@@ -15407,7 +16530,7 @@ fn apply_deferred_poll_action<N: ControlNotifier, C: ProcessedServices<Error = &
     if let Some(session) = refresh_session {
         let _ = server
             .admission_policy_mut()
-            .refresh_lease(session, Instant::now());
+            .refresh_lease(session, poll_now);
     }
     match action {
         DeferredOutcomeAction::None => {}
@@ -15441,374 +16564,387 @@ pub(super) fn drain_game_datagrams<N: ControlNotifier, C: ProcessedServices<Erro
 ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     let mut packets_drained = 0usize;
     let mut disconnects = 0usize;
-    let mut msg_buf = Vec::with_capacity(2048);
+    let mut msg_buf = core::mem::take(&mut stage4.datagram_msg_buf);
+    msg_buf.clear();
+    let mut poll_now: Option<Instant> = None;
 
-    // Process step's first datagram, then zero-copy borrow-drain remaining ready UDP packets.
-    let first_received = match first_input {
-        Ok(poll) => {
-            let (receipt, result) = poll.into_parts();
-            let is_received = matches!(receipt, DatagramPoll::Received { .. });
-            if let Some(res) = result {
-                match res {
-                    Ok(outcome) => {
-                        let verified_session = if outcome.input.receive.local.path
-                            == dayz_transport::local_receive::LocalReceivePath::KnownTransformed
-                            && outcome.input.receive.transform_status == Some(0)
-                        {
-                            outcome.input.receive.selected.map(|(_, s)| s)
-                        } else {
-                            None
-                        };
-                        let refresh = !matches!(
-                            outcome.disposition,
-                            OutputDisposition::MatchedControl {
-                                disposition: MatchedControlDisposition::DuplicateOrBelowFloorDropped
-                                    | MatchedControlDisposition::BypassControlDropped,
-                                ..
-                            } | OutputDisposition::ClientDisconnect { .. }
-                                | OutputDisposition::NoData
-                        );
-                        let refresh_session = if refresh { verified_session } else { None };
-                        if let DatagramPoll::Received { source, .. } = receipt {
-                            packets_drained += 1;
-                            let action = match outcome.disposition {
+    let res = (|| -> Result<(usize, usize), Box<dyn std::error::Error>> {
+        // Process step's first datagram, then zero-copy borrow-drain remaining ready UDP packets.
+        let first_received = match first_input {
+            Ok(poll) => {
+                let (receipt, result) = poll.into_parts();
+                let is_received = matches!(receipt, DatagramPoll::Received { .. });
+                if let Some(res) = result {
+                    match res {
+                        Ok(outcome) => {
+                            let verified_session = if outcome.input.receive.local.path
+                                == dayz_transport::local_receive::LocalReceivePath::KnownTransformed
+                                && outcome.input.receive.transform_status == Some(0)
+                            {
+                                outcome.input.receive.selected.map(|(_, s)| s)
+                            } else {
+                                None
+                            };
+                            let refresh = !matches!(
+                                outcome.disposition,
                                 OutputDisposition::MatchedControl {
-                                    header,
-                                    disposition,
-                                    reply,
-                                } => {
-                                    if record_transport_events {
-                                        record(
-                                            journal,
-                                            matched_control_event(
-                                                source,
+                                    disposition: MatchedControlDisposition::DuplicateOrBelowFloorDropped
+                                        | MatchedControlDisposition::BypassControlDropped,
+                                    ..
+                                } | OutputDisposition::ClientDisconnect { .. }
+                                    | OutputDisposition::NoData
+                            );
+                            let refresh_session = if refresh { verified_session } else { None };
+                            if let DatagramPoll::Received { source, .. } = receipt {
+                                let now = *poll_now.get_or_insert_with(Instant::now);
+                                packets_drained += 1;
+                                let action = match outcome.disposition {
+                                    OutputDisposition::MatchedControl {
+                                        header,
+                                        disposition,
+                                        reply,
+                                    } => {
+                                        if record_transport_events {
+                                            record(
+                                                journal,
+                                                matched_control_event(
+                                                    source,
+                                                    header,
+                                                    disposition,
+                                                    reply,
+                                                ),
+                                            );
+                                        }
+                                        DeferredOutcomeAction::None
+                                    }
+                                    OutputDisposition::ClientDisconnect {
+                                        session,
+                                        close_flag,
+                                        ..
+                                    } => {
+                                        if record_transport_events {
+                                            record(journal, client_disconnect_event(source, close_flag));
+                                        }
+                                        DeferredOutcomeAction::Disconnect { session }
+                                    }
+                                    OutputDisposition::SegmentedData { session, summary } => {
+                                        if record_transport_events {
+                                            record(journal, segmented_data_event(source, summary));
+                                        }
+                                        DeferredOutcomeAction::SegmentedData { session }
+                                    }
+                                    OutputDisposition::GameMessage {
+                                        session, payload, ..
+                                    } => {
+                                        msg_buf.clear();
+                                        msg_buf.extend_from_slice(&payload);
+                                        DeferredOutcomeAction::Game { session }
+                                    }
+                                    OutputDisposition::AuthTicketFragment {
+                                        len,
+                                        mask,
+                                        complete,
+                                        ..
+                                    } => {
+                                        if record_transport_events {
+                                            record(
+                                                journal,
+                                                Event {
+                                                    stage: "auth_ticket_fragment",
+                                                    length: len as usize,
+                                                    source: Some(source),
+                                                    sha256: None,
+                                                    classification: Some(if complete {
+                                                        "already_complete"
+                                                    } else {
+                                                        "fragment_buffered"
+                                                    }),
+                                                    matched_header: Some(serde_json::json!({
+                                                        "mask": format!("{mask:#010x}"),
+                                                        "complete": complete,
+                                                    })),
+                                                },
+                                            );
+                                        }
+                                        DeferredOutcomeAction::None
+                                    }
+                                    OutputDisposition::AuthTicketComplete {
+                                        request,
+                                        aux_len,
+                                        ticket,
+                                        ..
+                                    } => {
+                                        let ticket_len = ticket.len();
+                                        let begin_result = steam_auth.as_mut().map(|gs| {
+                                            gs.begin_auth_session(
+                                                ticket.as_slice(),
+                                                request.expected_steam_id,
+                                            )
+                                        });
+                                        drop(ticket);
+                                        if record_transport_events {
+                                            let (classification, begin_code) = match begin_result {
+                                                Some(Ok(())) => ("begin_auth_session_ok", Some(0)),
+                                                Some(Err(code)) => {
+                                                    ("begin_auth_session_err", Some(code))
+                                                }
+                                                None => ("steam_auth_unavailable", None),
+                                            };
+                                            record(
+                                                journal,
+                                                Event {
+                                                    stage: "auth_ticket_complete",
+                                                    length: ticket_len,
+                                                    source: Some(source),
+                                                    sha256: None,
+                                                    classification: Some(classification),
+                                                    matched_header: Some(serde_json::json!({
+                                                        "aux_len": aux_len,
+                                                        "ticket_len": ticket_len,
+                                                        "request_id": request.request_id.get(),
+                                                        "begin_code": begin_code,
+                                                    })),
+                                                },
+                                            );
+                                        }
+                                        DeferredOutcomeAction::None
+                                    }
+                                    _ => DeferredOutcomeAction::None,
+                                };
+                                apply_deferred_poll_action(
+                                    server,
+                                    stage4,
+                                    journal,
+                                    source,
+                                    refresh_session,
+                                    now,
+                                    action,
+                                    &msg_buf,
+                                    &mut disconnects,
+                                );
+                            } else if let Some(session) = refresh_session {
+                                let now = *poll_now.get_or_insert_with(Instant::now);
+                                let _ = server
+                                    .admission_policy_mut()
+                                    .refresh_lease(session, now);
+                            }
+                        }
+                        Err(error) => record(journal, manager_failure_event(&error)),
+                    }
+                }
+                is_received
+            }
+            Err(DriverReceiveError::Receive(error)) => return Err(error.into()),
+            Err(_) => return Err("input extent or custody refusal".into()),
+        };
+
+        if !first_received {
+            return Ok((packets_drained, disconnects));
+        }
+
+        let drain_now = *poll_now.get_or_insert_with(Instant::now);
+        for _ in 0..max_extra_datagrams {
+            if record_transport_events && journal.borrow().len() >= EVENT_LIMIT {
+                break;
+            }
+            let mut received_source = None;
+            let mut refresh_session = None;
+            let mut action = DeferredOutcomeAction::None;
+            let received = {
+                let current: DriverResultRef<'_, N, Io, C> = server
+                    .input_mut()
+                    .poll_borrowed(crypto)
+                    .map_err(|_| "input stopped")?;
+                match current {
+                    Ok(poll) => {
+                        let (receipt, result) = poll.into_parts();
+                        let is_received = matches!(receipt, DatagramPoll::Received { .. });
+                        if let Some(res) = result {
+                            match res {
+                                Ok(outcome) => {
+                                    let verified_session = if outcome.input.receive.local.path
+                                        == dayz_transport::local_receive::LocalReceivePath::KnownTransformed
+                                        && outcome.input.receive.transform_status == Some(0)
+                                    {
+                                        outcome.input.receive.selected.map(|(_, s)| s)
+                                    } else {
+                                        None
+                                    };
+                                    let refresh = !matches!(
+                                        outcome.disposition,
+                                        OutputDispositionRef::MatchedControl {
+                                            disposition: MatchedControlDisposition::DuplicateOrBelowFloorDropped
+                                                | MatchedControlDisposition::BypassControlDropped,
+                                            ..
+                                        } | OutputDispositionRef::ClientDisconnect { .. }
+                                            | OutputDispositionRef::NoData
+                                    );
+                                    if refresh {
+                                        refresh_session = verified_session;
+                                    }
+                                    if let DatagramPoll::Received { source, .. } = receipt {
+                                        received_source = Some(source);
+                                        packets_drained += 1;
+                                        action = match outcome.disposition {
+                                            OutputDispositionRef::MatchedControl {
                                                 header,
                                                 disposition,
                                                 reply,
-                                            ),
-                                        );
-                                    }
-                                    DeferredOutcomeAction::None
-                                }
-                                OutputDisposition::ClientDisconnect {
-                                    session,
-                                    close_flag,
-                                    ..
-                                } => {
-                                    if record_transport_events {
-                                        record(journal, client_disconnect_event(source, close_flag));
-                                    }
-                                    DeferredOutcomeAction::Disconnect { session }
-                                }
-                                OutputDisposition::SegmentedData { session, summary } => {
-                                    if record_transport_events {
-                                        record(journal, segmented_data_event(source, summary));
-                                    }
-                                    DeferredOutcomeAction::SegmentedData { session }
-                                }
-                                OutputDisposition::GameMessage {
-                                    session, payload, ..
-                                } => {
-                                    msg_buf.clear();
-                                    msg_buf.extend_from_slice(&payload);
-                                    DeferredOutcomeAction::Game { session }
-                                }
-                                OutputDisposition::AuthTicketFragment {
-                                    len,
-                                    mask,
-                                    complete,
-                                    ..
-                                } => {
-                                    if record_transport_events {
-                                        record(
-                                            journal,
-                                            Event {
-                                                stage: "auth_ticket_fragment",
-                                                length: len as usize,
-                                                source: Some(source),
-                                                sha256: None,
-                                                classification: Some(if complete {
-                                                    "already_complete"
-                                                } else {
-                                                    "fragment_buffered"
-                                                }),
-                                                matched_header: Some(serde_json::json!({
-                                                    "mask": format!("{mask:#010x}"),
-                                                    "complete": complete,
-                                                })),
-                                            },
-                                        );
-                                    }
-                                    DeferredOutcomeAction::None
-                                }
-                                OutputDisposition::AuthTicketComplete {
-                                    request,
-                                    aux_len,
-                                    ticket,
-                                    ..
-                                } => {
-                                    let ticket_len = ticket.len();
-                                    let begin_result = steam_auth.as_mut().map(|gs| {
-                                        gs.begin_auth_session(
-                                            ticket.as_slice(),
-                                            request.expected_steam_id,
-                                        )
-                                    });
-                                    drop(ticket);
-                                    if record_transport_events {
-                                        let (classification, begin_code) = match begin_result {
-                                            Some(Ok(())) => ("begin_auth_session_ok", Some(0)),
-                                            Some(Err(code)) => {
-                                                ("begin_auth_session_err", Some(code))
+                                            } => {
+                                                if record_transport_events {
+                                                    record(
+                                                        journal,
+                                                        matched_control_event(
+                                                            source,
+                                                            header,
+                                                            disposition,
+                                                            reply,
+                                                        ),
+                                                    );
+                                                }
+                                                DeferredOutcomeAction::None
                                             }
-                                            None => ("steam_auth_unavailable", None),
+                                            OutputDispositionRef::ClientDisconnect {
+                                                session,
+                                                close_flag,
+                                                ..
+                                            } => {
+                                                if record_transport_events {
+                                                    record(
+                                                        journal,
+                                                        client_disconnect_event(source, close_flag),
+                                                    );
+                                                }
+                                                DeferredOutcomeAction::Disconnect { session }
+                                            }
+                                            OutputDispositionRef::SegmentedData { session, summary } => {
+                                                if record_transport_events {
+                                                    record(
+                                                        journal,
+                                                        segmented_data_event(source, summary),
+                                                    );
+                                                }
+                                                DeferredOutcomeAction::SegmentedData { session }
+                                            }
+                                            OutputDispositionRef::GameMessage {
+                                                session, payload, ..
+                                            } => {
+                                                msg_buf.clear();
+                                                msg_buf.extend_from_slice(&payload);
+                                                DeferredOutcomeAction::Game { session }
+                                            }
+                                            OutputDispositionRef::AuthTicketFragment {
+                                                len,
+                                                mask,
+                                                complete,
+                                                ..
+                                            } => {
+                                                if record_transport_events {
+                                                    record(
+                                                        journal,
+                                                        Event {
+                                                            stage: "auth_ticket_fragment",
+                                                            length: len as usize,
+                                                            source: Some(source),
+                                                            sha256: None,
+                                                            classification: Some(if complete {
+                                                                "already_complete"
+                                                            } else {
+                                                                "fragment_buffered"
+                                                            }),
+                                                            matched_header: Some(serde_json::json!({
+                                                                "mask": format!("{mask:#010x}"),
+                                                                "complete": complete,
+                                                            })),
+                                                        },
+                                                    );
+                                                }
+                                                DeferredOutcomeAction::None
+                                            }
+                                            OutputDispositionRef::AuthTicketComplete {
+                                                request,
+                                                aux_len,
+                                                ticket,
+                                                ..
+                                            } => {
+                                                let ticket_len = ticket.len();
+                                                let begin_result = steam_auth.as_mut().map(|gs| {
+                                                    gs.begin_auth_session(
+                                                        ticket.as_slice(),
+                                                        request.expected_steam_id,
+                                                    )
+                                                });
+                                                drop(ticket);
+                                                if record_transport_events {
+                                                    let (classification, begin_code) =
+                                                        match begin_result {
+                                                            Some(Ok(())) => {
+                                                                ("begin_auth_session_ok", Some(0))
+                                                            }
+                                                            Some(Err(code)) => {
+                                                                ("begin_auth_session_err", Some(code))
+                                                            }
+                                                            None => ("steam_auth_unavailable", None),
+                                                        };
+                                                    record(
+                                                        journal,
+                                                        Event {
+                                                            stage: "auth_ticket_complete",
+                                                            length: ticket_len,
+                                                            source: Some(source),
+                                                            sha256: None,
+                                                            classification: Some(classification),
+                                                            matched_header: Some(serde_json::json!({
+                                                                "aux_len": aux_len,
+                                                                "ticket_len": ticket_len,
+                                                                "request_id": request.request_id.get(),
+                                                                "begin_code": begin_code,
+                                                            })),
+                                                        },
+                                                    );
+                                                }
+                                                DeferredOutcomeAction::None
+                                            }
+                                            _ => DeferredOutcomeAction::None,
                                         };
-                                        record(
-                                            journal,
-                                            Event {
-                                                stage: "auth_ticket_complete",
-                                                length: ticket_len,
-                                                source: Some(source),
-                                                sha256: None,
-                                                classification: Some(classification),
-                                                matched_header: Some(serde_json::json!({
-                                                    "aux_len": aux_len,
-                                                    "ticket_len": ticket_len,
-                                                    "request_id": request.request_id.get(),
-                                                    "begin_code": begin_code,
-                                                })),
-                                            },
-                                        );
                                     }
-                                    DeferredOutcomeAction::None
                                 }
-                                _ => DeferredOutcomeAction::None,
-                            };
-                            apply_deferred_poll_action(
-                                server,
-                                stage4,
-                                journal,
-                                source,
-                                refresh_session,
-                                action,
-                                &msg_buf,
-                                &mut disconnects,
-                            );
-                        } else if let Some(session) = refresh_session {
-                            let _ = server
-                                .admission_policy_mut()
-                                .refresh_lease(session, Instant::now());
-                        }
-                    }
-                    Err(error) => record(journal, manager_failure_event(&error)),
-                }
-            }
-            is_received
-        }
-        Err(DriverReceiveError::Receive(error)) => return Err(error.into()),
-        Err(_) => return Err("input extent or custody refusal".into()),
-    };
-
-    if !first_received {
-        return Ok((packets_drained, disconnects));
-    }
-
-    for _ in 0..max_extra_datagrams {
-        if record_transport_events && journal.borrow().len() >= EVENT_LIMIT {
-            break;
-        }
-        let mut received_source = None;
-        let mut refresh_session = None;
-        let mut action = DeferredOutcomeAction::None;
-        let received = {
-            let current: DriverResultRef<'_, N, Io, C> = server
-                .input_mut()
-                .poll_borrowed(crypto)
-                .map_err(|_| "input stopped")?;
-            match current {
-                Ok(poll) => {
-                    let (receipt, result) = poll.into_parts();
-                    let is_received = matches!(receipt, DatagramPoll::Received { .. });
-                    if let Some(res) = result {
-                        match res {
-                            Ok(outcome) => {
-                                let verified_session = if outcome.input.receive.local.path
-                                    == dayz_transport::local_receive::LocalReceivePath::KnownTransformed
-                                    && outcome.input.receive.transform_status == Some(0)
-                                {
-                                    outcome.input.receive.selected.map(|(_, s)| s)
-                                } else {
-                                    None
-                                };
-                                let refresh = !matches!(
-                                    outcome.disposition,
-                                    OutputDispositionRef::MatchedControl {
-                                        disposition: MatchedControlDisposition::DuplicateOrBelowFloorDropped
-                                            | MatchedControlDisposition::BypassControlDropped,
-                                        ..
-                                    } | OutputDispositionRef::ClientDisconnect { .. }
-                                        | OutputDispositionRef::NoData
-                                );
-                                if refresh {
-                                    refresh_session = verified_session;
-                                }
-                                if let DatagramPoll::Received { source, .. } = receipt {
-                                    received_source = Some(source);
-                                    packets_drained += 1;
-                                    action = match outcome.disposition {
-                                        OutputDispositionRef::MatchedControl {
-                                            header,
-                                            disposition,
-                                            reply,
-                                        } => {
-                                            if record_transport_events {
-                                                record(
-                                                    journal,
-                                                    matched_control_event(
-                                                        source,
-                                                        header,
-                                                        disposition,
-                                                        reply,
-                                                    ),
-                                                );
-                                            }
-                                            DeferredOutcomeAction::None
-                                        }
-                                        OutputDispositionRef::ClientDisconnect {
-                                            session,
-                                            close_flag,
-                                            ..
-                                        } => {
-                                            if record_transport_events {
-                                                record(
-                                                    journal,
-                                                    client_disconnect_event(source, close_flag),
-                                                );
-                                            }
-                                            DeferredOutcomeAction::Disconnect { session }
-                                        }
-                                        OutputDispositionRef::SegmentedData { session, summary } => {
-                                            if record_transport_events {
-                                                record(
-                                                    journal,
-                                                    segmented_data_event(source, summary),
-                                                );
-                                            }
-                                            DeferredOutcomeAction::SegmentedData { session }
-                                        }
-                                        OutputDispositionRef::GameMessage {
-                                            session, payload, ..
-                                        } => {
-                                            msg_buf.clear();
-                                            msg_buf.extend_from_slice(&payload);
-                                            DeferredOutcomeAction::Game { session }
-                                        }
-                                        OutputDispositionRef::AuthTicketFragment {
-                                            len,
-                                            mask,
-                                            complete,
-                                            ..
-                                        } => {
-                                            if record_transport_events {
-                                                record(
-                                                    journal,
-                                                    Event {
-                                                        stage: "auth_ticket_fragment",
-                                                        length: len as usize,
-                                                        source: Some(source),
-                                                        sha256: None,
-                                                        classification: Some(if complete {
-                                                            "already_complete"
-                                                        } else {
-                                                            "fragment_buffered"
-                                                        }),
-                                                        matched_header: Some(serde_json::json!({
-                                                            "mask": format!("{mask:#010x}"),
-                                                            "complete": complete,
-                                                        })),
-                                                    },
-                                                );
-                                            }
-                                            DeferredOutcomeAction::None
-                                        }
-                                        OutputDispositionRef::AuthTicketComplete {
-                                            request,
-                                            aux_len,
-                                            ticket,
-                                            ..
-                                        } => {
-                                            let ticket_len = ticket.len();
-                                            let begin_result = steam_auth.as_mut().map(|gs| {
-                                                gs.begin_auth_session(
-                                                    ticket.as_slice(),
-                                                    request.expected_steam_id,
-                                                )
-                                            });
-                                            drop(ticket);
-                                            if record_transport_events {
-                                                let (classification, begin_code) =
-                                                    match begin_result {
-                                                        Some(Ok(())) => {
-                                                            ("begin_auth_session_ok", Some(0))
-                                                        }
-                                                        Some(Err(code)) => {
-                                                            ("begin_auth_session_err", Some(code))
-                                                        }
-                                                        None => ("steam_auth_unavailable", None),
-                                                    };
-                                                record(
-                                                    journal,
-                                                    Event {
-                                                        stage: "auth_ticket_complete",
-                                                        length: ticket_len,
-                                                        source: Some(source),
-                                                        sha256: None,
-                                                        classification: Some(classification),
-                                                        matched_header: Some(serde_json::json!({
-                                                            "aux_len": aux_len,
-                                                            "ticket_len": ticket_len,
-                                                            "request_id": request.request_id.get(),
-                                                            "begin_code": begin_code,
-                                                        })),
-                                                    },
-                                                );
-                                            }
-                                            DeferredOutcomeAction::None
-                                        }
-                                        _ => DeferredOutcomeAction::None,
-                                    };
-                                }
+                                Err(error) => record(journal, manager_failure_event(&error)),
                             }
-                            Err(error) => record(journal, manager_failure_event(&error)),
                         }
+                        is_received
                     }
-                    is_received
+                    Err(DriverReceiveError::Receive(error)) => return Err(error.into()),
+                    Err(_) => return Err("input extent or custody refusal".into()),
                 }
-                Err(DriverReceiveError::Receive(error)) => return Err(error.into()),
-                Err(_) => return Err("input extent or custody refusal".into()),
+            };
+            if let Some(source) = received_source {
+                apply_deferred_poll_action(
+                    server,
+                    stage4,
+                    journal,
+                    source,
+                    refresh_session,
+                    drain_now,
+                    action,
+                    &msg_buf,
+                    &mut disconnects,
+                );
+            } else if let Some(session) = refresh_session {
+                let _ = server
+                    .admission_policy_mut()
+                    .refresh_lease(session, drain_now);
             }
-        };
-        if let Some(source) = received_source {
-            apply_deferred_poll_action(
-                server,
-                stage4,
-                journal,
-                source,
-                refresh_session,
-                action,
-                &msg_buf,
-                &mut disconnects,
-            );
-        } else if let Some(session) = refresh_session {
-            let _ = server
-                .admission_policy_mut()
-                .refresh_lease(session, Instant::now());
+            if !received {
+                break;
+            }
         }
-        if !received {
-            break;
-        }
-    }
-    Ok((packets_drained, disconnects))
+        Ok((packets_drained, disconnects))
+    })();
+
+    msg_buf.clear();
+    stage4.datagram_msg_buf = msg_buf;
+    res
 }
 
 fn read_qstream_tagged_params(rd: &mut QStreamReader<'_>) -> Vec<ModParamValue> {

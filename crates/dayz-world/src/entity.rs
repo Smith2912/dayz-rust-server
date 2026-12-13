@@ -1,9 +1,19 @@
 //! `NetworkObject` lifecycle and `EntityRegistry` matching `.423` `0x1408710E0` / `0x140871210`
 //! and `DeleteObject(32)` (`0x140843031`).
 
+use crate::fast_hash::FxHashMap;
 use crate::net_id::{MAX_VALID_OBJECT_ID, NetId, NetIdAllocator, NetIdError};
-use std::collections::HashMap;
 use std::fmt;
+
+pub(crate) const DIRTY_TRANSFORM: u8 = 1 << 0;
+pub(crate) const DIRTY_HEALTH: u8 = 1 << 1;
+pub(crate) const DIRTY_QUEUED: u8 = 1 << 2;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HotEntityMeta {
+    pub(crate) dirty_flags: u8,
+    pub(crate) tracker_count: u32,
+}
 
 /// Minimum `serverState` required to create/register network objects (`0x140871210`).
 pub const MIN_SERVER_STATE_FOR_CREATE: u32 = 7;
@@ -148,12 +158,13 @@ pub struct EntityRegistry {
     net_ids: NetIdAllocator,
     object_ids: NetIdAllocator,
     objects: Vec<NetworkObject>,
-    by_net_id: HashMap<NetId, usize>,
+    hot_meta: Vec<HotEntityMeta>,
+    by_net_id: FxHashMap<NetId, usize>,
     active_count: usize,
     total_count: usize,
     revision: u64,
-    by_object_id: HashMap<u64, NetId>,
-    children_by_parent: HashMap<NetId, Vec<NetId>>,
+    by_object_id: FxHashMap<u64, NetId>,
+    children_by_parent: FxHashMap<NetId, Vec<NetId>>,
 }
 
 impl Default for EntityRegistry {
@@ -162,24 +173,61 @@ impl Default for EntityRegistry {
     }
 }
 
+#[inline(always)]
+fn is_finite_f32(v: f32) -> bool {
+    (v.to_bits() & 0x7F80_0000) != 0x7F80_0000
+}
+
+#[inline(always)]
+fn all_finite_f32<const N: usize>(vals: &[f32; N]) -> bool {
+    let mut ok = true;
+    for &v in vals {
+        ok &= is_finite_f32(v);
+    }
+    ok
+}
+
 impl EntityRegistry {
     pub fn new() -> Self {
         Self {
             net_ids: NetIdAllocator::new(),
             object_ids: NetIdAllocator::with_start(2).expect("2 >= 1"),
             objects: Vec::new(),
-            by_net_id: HashMap::new(),
+            hot_meta: Vec::new(),
+            by_net_id: FxHashMap::default(),
             active_count: 0,
             total_count: 0,
             revision: 0,
-            by_object_id: HashMap::new(),
-            children_by_parent: HashMap::new(),
+            by_object_id: FxHashMap::default(),
+            children_by_parent: FxHashMap::default(),
         }
     }
 
     #[inline]
-    fn slot_index(&self, net_id: NetId) -> Option<usize> {
+    pub(crate) fn slot_index(&self, net_id: NetId) -> Option<usize> {
         self.by_net_id.get(&net_id).copied()
+    }
+
+    /// Resolve `net_id`'s dense slot index in O(1) without hashing when `slot_hint` still matches.
+    #[inline]
+    pub(crate) fn resolve_slot(&self, net_id: NetId, slot_hint: u32) -> Option<usize> {
+        let hint = slot_hint as usize;
+        if let Some(obj) = self.objects.get(hint)
+            && obj.net_id == net_id
+        {
+            return Some(hint);
+        }
+        self.slot_index(net_id)
+    }
+
+    #[inline]
+    pub(crate) fn get_by_slot(&self, idx: usize) -> Option<&NetworkObject> {
+        self.objects.get(idx)
+    }
+
+    #[inline]
+    pub(crate) fn hot_meta_at(&self, idx: usize) -> HotEntityMeta {
+        self.hot_meta[idx]
     }
 
     /// Number of dense backing storage entries currently held in `EntityRegistry`.
@@ -203,12 +251,65 @@ impl EntityRegistry {
         &self.net_ids
     }
 
+    /// Returns `true` iff any active/tracked entity currently has parented children.
+    #[inline]
+    pub fn has_any_children(&self) -> bool {
+        !self.children_by_parent.is_empty()
+    }
+
+    /// Number of distinct parent entities currently owning at least one child.
+    #[inline]
+    pub(crate) fn parent_count(&self) -> usize {
+        self.children_by_parent.len()
+    }
+
     /// Attached child `NetId`s directly parented to `parent` (`O(1)` lookup).
     #[inline]
     pub fn children_of(&self, parent: NetId) -> &[NetId] {
+        if self.children_by_parent.is_empty() {
+            return &[];
+        }
         self.children_by_parent
             .get(&parent)
             .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn inc_tracker(&mut self, net_id: NetId) {
+        if let Some(idx) = self.slot_index(net_id) {
+            self.hot_meta[idx].tracker_count = self.hot_meta[idx].tracker_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dec_tracker(&mut self, net_id: NetId) {
+        if let Some(idx) = self.slot_index(net_id) {
+            self.hot_meta[idx].tracker_count = self.hot_meta[idx].tracker_count.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tracker_count(&self, net_id: NetId) -> u32 {
+        self.slot_index(net_id)
+            .map_or(0, |idx| self.hot_meta[idx].tracker_count)
+    }
+
+    /// OR `flag | DIRTY_QUEUED` into `net_id`'s hot metadata; returns `Some((slot_idx, newly_queued))`
+    /// where `newly_queued` is `true` iff `DIRTY_QUEUED` was NOT previously set.
+    #[inline]
+    pub(crate) fn mark_dirty_flags(&mut self, net_id: NetId, flag: u8) -> Option<(usize, bool)> {
+        let idx = self.slot_index(net_id)?;
+        let meta = &mut self.hot_meta[idx];
+        let newly_queued = (meta.dirty_flags & DIRTY_QUEUED) == 0;
+        meta.dirty_flags |= flag | DIRTY_QUEUED;
+        Some((idx, newly_queued))
+    }
+
+    #[inline]
+    pub(crate) fn clear_dirty_flags_at(&mut self, idx: usize) {
+        if let Some(meta) = self.hot_meta.get_mut(idx) {
+            meta.dirty_flags = 0;
+        }
     }
 
     /// Advance and return the monotonic state revision for `net_id`.
@@ -279,6 +380,7 @@ impl EntityRegistry {
         };
         let idx = self.objects.len();
         self.objects.push(obj);
+        self.hot_meta.push(HotEntityMeta::default());
         self.by_net_id.insert(net_id, idx);
         self.active_count += 1;
         self.total_count += 1;
@@ -333,11 +435,11 @@ impl EntityRegistry {
         orientation: Option<[f32; 9]>,
         now_ms: u64,
     ) -> Result<(), EntityError> {
-        if !position.iter().all(|v| v.is_finite()) {
+        if !all_finite_f32(&position) {
             return Err(EntityError::NonFiniteTransform);
         }
         if let Some(m) = orientation
-            && !m.iter().all(|v| v.is_finite())
+            && !all_finite_f32(&m)
         {
             return Err(EntityError::NonFiniteTransform);
         }
@@ -354,6 +456,91 @@ impl EntityRegistry {
         obj.revision = rev;
         self.revision = rev;
         Ok(())
+    }
+
+    /// Single-lookup active child position update for moving-vehicle child propagation where
+    /// `position` has already been verified finite for the parent vehicle.
+    /// Returns `true` iff `net_id` exists and is active (and was updated).
+    #[inline]
+    pub(crate) fn update_active_child_position_finite(
+        &mut self,
+        net_id: NetId,
+        position: [f32; 3],
+        now_ms: u64,
+    ) -> bool {
+        let Some(idx) = self.slot_index(net_id) else {
+            return false;
+        };
+        let obj = &mut self.objects[idx];
+        if !obj.is_active() {
+            return false;
+        }
+        let rev = self.revision + 1;
+        obj.position = position;
+        obj.last_update_ms = now_ms;
+        obj.revision = rev;
+        self.revision = rev;
+        true
+    }
+
+    /// Single-lookup transform update + `DIRTY_TRANSFORM | DIRTY_QUEUED` mark for `WorldReplicationRuntime`.
+    /// Returns `(kind, slot_idx, newly_queued)`.
+    #[inline]
+    pub(crate) fn update_transform_and_mark_dirty(
+        &mut self,
+        net_id: NetId,
+        position: [f32; 3],
+        orientation: Option<[f32; 9]>,
+        now_ms: u64,
+    ) -> Result<(EntityKind, usize, bool), EntityError> {
+        self.update_transform_and_mark_dirty_with_hint(
+            net_id,
+            u32::MAX,
+            position,
+            orientation,
+            now_ms,
+        )
+    }
+
+    /// Slot-hint accelerated transform update + `DIRTY_TRANSFORM | DIRTY_QUEUED` mark.
+    /// Avoids `by_net_id` hash lookup when `slot_hint` still points to `net_id`.
+    #[inline]
+    pub(crate) fn update_transform_and_mark_dirty_with_hint(
+        &mut self,
+        net_id: NetId,
+        slot_hint: u32,
+        position: [f32; 3],
+        orientation: Option<[f32; 9]>,
+        now_ms: u64,
+    ) -> Result<(EntityKind, usize, bool), EntityError> {
+        if !all_finite_f32(&position) {
+            return Err(EntityError::NonFiniteTransform);
+        }
+        if let Some(m) = orientation
+            && !all_finite_f32(&m)
+        {
+            return Err(EntityError::NonFiniteTransform);
+        }
+        let idx = self
+            .resolve_slot(net_id, slot_hint)
+            .ok_or(EntityError::NotFound)?;
+        let obj = &mut self.objects[idx];
+        if !obj.is_active() {
+            return Err(EntityError::ObjectDeletedOrPending);
+        }
+        let rev = self.revision + 1;
+        obj.position = position;
+        if let Some(m) = orientation {
+            obj.orientation = m;
+        }
+        obj.last_update_ms = now_ms;
+        obj.revision = rev;
+        let kind = obj.kind;
+        self.revision = rev;
+        let meta = &mut self.hot_meta[idx];
+        let newly_queued = (meta.dirty_flags & DIRTY_QUEUED) == 0;
+        meta.dirty_flags |= DIRTY_TRANSFORM | DIRTY_QUEUED;
+        Ok((kind, idx, newly_queued))
     }
 
     /// Re-parent an active object (`new_parent == None` moves it back to world/ground), maintaining
@@ -427,6 +614,33 @@ impl EntityRegistry {
         Ok(())
     }
 
+    /// Single-lookup health update + `DIRTY_HEALTH | DIRTY_QUEUED` mark for `WorldReplicationRuntime`.
+    /// Returns `(slot_idx, newly_queued)`.
+    #[inline]
+    pub(crate) fn set_health_and_mark_dirty(
+        &mut self,
+        net_id: NetId,
+        global_health_level: i32,
+        is_destroyed: bool,
+        now_ms: u64,
+    ) -> Result<(usize, bool), EntityError> {
+        let idx = self.slot_index(net_id).ok_or(EntityError::NotFound)?;
+        let obj = &mut self.objects[idx];
+        if !obj.is_active() {
+            return Err(EntityError::ObjectDeletedOrPending);
+        }
+        let rev = self.revision + 1;
+        obj.global_health_level = global_health_level;
+        obj.is_destroyed = is_destroyed;
+        obj.last_update_ms = now_ms;
+        obj.revision = rev;
+        self.revision = rev;
+        let meta = &mut self.hot_meta[idx];
+        let newly_queued = (meta.dirty_flags & DIRTY_QUEUED) == 0;
+        meta.dirty_flags |= DIRTY_HEALTH | DIRTY_QUEUED;
+        Ok((idx, newly_queued))
+    }
+
     /// Mark an object pending deletion (`FLAG_PENDING_DELETE`).
     pub fn mark_pending_delete(&mut self, net_id: NetId) -> Result<(), EntityError> {
         let rev = self.revision + 1;
@@ -477,8 +691,9 @@ impl EntityRegistry {
                 actual: server_state,
             });
         }
+        let idx = self.slot_index(net_id).ok_or(EntityError::NotFound)?;
         let rev = self.revision + 1;
-        let obj = self.get_mut(net_id).ok_or(EntityError::NotFound)?;
+        let obj = &mut self.objects[idx];
         if obj.lifecycle == EntityLifecycle::Deleted {
             return Err(EntityError::ObjectDeletedOrPending);
         }
@@ -487,10 +702,47 @@ impl EntityRegistry {
         obj.lifecycle = EntityLifecycle::Deleted;
         obj.revision = rev;
         self.revision = rev;
+        self.hot_meta[idx].dirty_flags = 0;
         if was_active {
             self.active_count -= 1;
         }
         Ok(())
+    }
+
+    /// Single-lookup delete for `WorldReplicationRuntime::despawn_world_object`:
+    /// marks `net_id` deleted, clears its dirty flags, and returns `(object_id, kind, tracker_count)`.
+    #[inline]
+    pub(crate) fn delete_and_inspect(
+        &mut self,
+        server_state: u32,
+        net_id: NetId,
+    ) -> Result<(u64, EntityKind, u32), EntityError> {
+        if server_state < MIN_SERVER_STATE_FOR_DELETE {
+            return Err(EntityError::ServerStateTooLow {
+                required: MIN_SERVER_STATE_FOR_DELETE,
+                actual: server_state,
+            });
+        }
+        let idx = self.slot_index(net_id).ok_or(EntityError::NotFound)?;
+        let obj = &mut self.objects[idx];
+        if obj.lifecycle == EntityLifecycle::Deleted {
+            return Err(EntityError::ObjectDeletedOrPending);
+        }
+        let rev = self.revision + 1;
+        let was_active = obj.is_active();
+        let object_id = obj.object_id;
+        let kind = obj.kind;
+        obj.flags |= FLAG_DELETED;
+        obj.lifecycle = EntityLifecycle::Deleted;
+        obj.revision = rev;
+        self.revision = rev;
+        let meta = &mut self.hot_meta[idx];
+        meta.dirty_flags = 0;
+        let tracker_count = meta.tracker_count;
+        if was_active {
+            self.active_count -= 1;
+        }
+        Ok((object_id, kind, tracker_count))
     }
 
     /// Purge tombstone records only after all clients have observed deletion.
@@ -504,21 +756,24 @@ impl EntityRegistry {
             return None;
         }
         let obj = self.objects.swap_remove(idx);
+        let _ = self.hot_meta.swap_remove(idx);
         self.by_net_id.remove(&net_id);
         if let Some(moved) = self.objects.get(idx) {
             self.by_net_id.insert(moved.net_id, idx);
         }
         self.total_count -= 1;
         self.by_object_id.remove(&obj.object_id);
-        self.children_by_parent.remove(&net_id);
-        if let Some(parent) = obj.parent_net_id
-            && let Some(children) = self.children_by_parent.get_mut(&parent)
-        {
-            if let Some(pos) = children.iter().position(|&id| id == net_id) {
-                children.swap_remove(pos);
-            }
-            if children.is_empty() {
-                self.children_by_parent.remove(&parent);
+        if !self.children_by_parent.is_empty() {
+            self.children_by_parent.remove(&net_id);
+            if let Some(parent) = obj.parent_net_id
+                && let Some(children) = self.children_by_parent.get_mut(&parent)
+            {
+                if let Some(pos) = children.iter().position(|&id| id == net_id) {
+                    children.swap_remove(pos);
+                }
+                if children.is_empty() {
+                    self.children_by_parent.remove(&parent);
+                }
             }
         }
         Some(obj)

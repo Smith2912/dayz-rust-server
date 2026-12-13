@@ -133,6 +133,8 @@ pub struct TerrainHeightfield {
     inv_cell_size: f64,
     max_x: f32,
     max_z: f32,
+    min_height: f32,
+    max_height: f32,
     heights: Vec<f32>,
 }
 
@@ -172,10 +174,18 @@ impl TerrainHeightfield {
         }
 
         let mut heights = Vec::with_capacity(expected);
+        let mut min_height = f32::INFINITY;
+        let mut max_height = f32::NEG_INFINITY;
         for &bits in &candidate.height_words {
             let y = f32::from_bits(bits);
             if !y.is_finite() {
                 return Err(TerrainError::NonFiniteHeight);
+            }
+            if y < min_height {
+                min_height = y;
+            }
+            if y > max_height {
+                max_height = y;
             }
             heights.push(y);
         }
@@ -195,6 +205,8 @@ impl TerrainHeightfield {
             inv_cell_size: 1.0 / (cell_size as f64),
             max_x,
             max_z,
+            min_height,
+            max_height,
             heights,
         })
     }
@@ -218,9 +230,17 @@ impl TerrainHeightfield {
         if heights.len() != expected {
             return Err(TerrainError::SampleCountMismatch);
         }
+        let mut min_height = f32::INFINITY;
+        let mut max_height = f32::NEG_INFINITY;
         for &y in &heights {
             if !y.is_finite() {
                 return Err(TerrainError::NonFiniteHeight);
+            }
+            if y < min_height {
+                min_height = y;
+            }
+            if y > max_height {
+                max_height = y;
             }
         }
         let max_x = ((columns as f64) * (cell_size as f64)) as f32;
@@ -238,6 +258,8 @@ impl TerrainHeightfield {
             inv_cell_size: 1.0 / (cell_size as f64),
             max_x,
             max_z,
+            min_height,
+            max_height,
             heights,
         })
     }
@@ -259,12 +281,7 @@ impl TerrainHeightfield {
     /// Returns `true` if `(x, z)` is finite and inside [`Self::world_bounds`].
     #[inline]
     pub fn contains(&self, x: f32, z: f32) -> bool {
-        x.is_finite()
-            && z.is_finite()
-            && x >= 0.0
-            && z >= 0.0
-            && x <= self.max_x
-            && z <= self.max_z
+        x >= 0.0 && x <= self.max_x && z >= 0.0 && z <= self.max_z
     }
 
     pub fn columns(&self) -> usize {
@@ -296,21 +313,13 @@ impl TerrainHeightfield {
     }
 
     /// Minimum and maximum elevation values across all grid vertices.
+    #[inline]
     pub fn height_range(&self) -> (f32, f32) {
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for &y in &self.heights {
-            if y < min_y {
-                min_y = y;
-            }
-            if y > max_y {
-                max_y = y;
-            }
-        }
-        (min_y, max_y)
+        (self.min_height, self.max_height)
     }
 
     /// Return the exact vertex elevation at grid index `(col, row)`.
+    #[inline]
     pub fn sample_grid(&self, col: usize, row: usize) -> Result<f32, TerrainError> {
         if col >= self.columns || row >= self.rows {
             return Err(TerrainError::GridIndexOutOfRange);
@@ -328,8 +337,8 @@ impl TerrainHeightfield {
         }
         let gx_f64 = (x as f64) * self.inv_cell_size;
         let gz_f64 = (z as f64) * self.inv_cell_size;
-        let col = (gx_f64.floor() as usize).min(self.columns - 1);
-        let row = (gz_f64.floor() as usize).min(self.rows - 1);
+        let col = (gx_f64 as usize).min(self.columns - 1);
+        let row = (gz_f64 as usize).min(self.rows - 1);
         let u = (gx_f64 - col as f64).clamp(0.0, 1.0) as f32;
         let v = (gz_f64 - row as f64).clamp(0.0, 1.0) as f32;
         Ok(GridCoord {
@@ -372,11 +381,12 @@ impl TerrainHeightfield {
         x: f32,
         z: f32,
     ) -> Result<(usize, usize, usize, usize, f64, f64), TerrainError> {
-        if !x.is_finite() || !z.is_finite() {
-            return Err(TerrainError::NonFiniteCoordinate);
-        }
-        if x < 0.0 || z < 0.0 || x > self.max_x || z > self.max_z {
-            return Err(TerrainError::OutOfBounds);
+        if !(x >= 0.0 && x <= self.max_x && z >= 0.0 && z <= self.max_z) {
+            return if !x.is_finite() || !z.is_finite() {
+                Err(TerrainError::NonFiniteCoordinate)
+            } else {
+                Err(TerrainError::OutOfBounds)
+            };
         }
 
         let (c0, c1, u) = axis_cell(x, self.columns, self.inv_cell_size);
@@ -415,6 +425,267 @@ impl TerrainHeightfield {
         let h0 = c.h00 + (c.h10 - c.h00) * c.u;
         let h1 = c.h01 + (c.h11 - c.h01) * c.u;
         Ok((h0 + (h1 - h0) * c.v) as f32)
+    }
+
+    /// Fast grid-space ridge occlusion check for line-of-sight segments `(origin -> origin + d)`.
+    /// Evaluates interior samples `i in 1..steps`, returning `true` iff any terrain sample rises
+    /// strictly above `sy + clearance`, matching `height_at(sx, sz) > sy + clearance`.
+    #[inline]
+    pub(crate) fn segment_occluded(
+        &self,
+        origin: [f32; 3],
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        steps: usize,
+        clearance: f32,
+    ) -> bool {
+        if steps <= 1 {
+            return false;
+        }
+        let min_ray_y = origin[1].min(origin[1] + dy) + clearance;
+        if self.max_height <= min_ray_y - 1e-4 {
+            return false;
+        }
+        let cols = self.columns;
+        let rows = self.rows;
+        let tx = origin[0] + dx;
+        let tz = origin[2] + dz;
+        if cols >= 2
+            && rows >= 2
+            && origin[0] >= 0.0
+            && tx >= 0.0
+            && origin[2] >= 0.0
+            && tz >= 0.0
+        {
+            let gx0 = (origin[0] as f64) * self.inv_cell_size;
+            let gx1 = (tx as f64) * self.inv_cell_size;
+            let gz0 = (origin[2] as f64) * self.inv_cell_size;
+            let gz1 = (tz as f64) * self.inv_cell_size;
+            let max_col = (cols - 1) as f64;
+            let max_row = (rows - 1) as f64;
+            if gx0 < max_col && gx1 < max_col && gz0 < max_row && gz1 < max_row {
+                let inv_steps_f64 = 1.0_f64 / (steps as f64);
+                let inv_steps_f32 = 1.0_f32 / (steps as f32);
+                let dgx = (gx1 - gx0) * inv_steps_f64;
+                let dgz = (gz1 - gz0) * inv_steps_f64;
+                let inv_dgx = if dgx.abs() > 1e-12 { 1.0 / dgx } else { 0.0 };
+                let inv_dgz = if dgz.abs() > 1e-12 { 1.0 / dgz } else { 0.0 };
+                let heights = self.heights.as_slice();
+                let max_c0 = cols - 2;
+                let max_r0 = rows - 2;
+                let safe_y_thresh = min_ray_y - 1e-4;
+
+                let mut prev_c0 = usize::MAX;
+                let mut prev_r0 = usize::MAX;
+                let mut h00 = 0.0f64;
+                let mut h01 = 0.0f64;
+                let mut dx0 = 0.0f64;
+                let mut dx1 = 0.0f64;
+                let mut cell_safe = false;
+
+                let mut i = 1usize;
+                while i < steps {
+                    let if64 = i as f64;
+                    let gx = gx0 + dgx * if64;
+                    let gz = gz0 + dgz * if64;
+                    let c0 = (gx as usize).min(max_c0);
+                    let r0 = (gz as usize).min(max_r0);
+                    if c0 != prev_c0 || r0 != prev_r0 {
+                        prev_c0 = c0;
+                        prev_r0 = r0;
+                        let row0 = r0 * cols;
+                        let row1 = row0 + cols;
+                        let a = heights[row0 + c0];
+                        let b = heights[row0 + c0 + 1];
+                        let c = heights[row1 + c0];
+                        let d = heights[row1 + c0 + 1];
+                        let cell_max = a.max(b).max(c).max(d);
+                        cell_safe = cell_max <= safe_y_thresh;
+                        if cell_safe {
+                            let jx = if dgx > 1e-12 {
+                                ((((c0 + 1) as f64 - gx0) * inv_dgx - 1e-9).max(0.0) as usize) + 1
+                            } else if dgx < -1e-12 {
+                                (((c0 as f64 - gx0) * inv_dgx - 1e-9).max(0.0) as usize) + 1
+                            } else {
+                                steps
+                            };
+                            let jz = if dgz > 1e-12 {
+                                ((((r0 + 1) as f64 - gz0) * inv_dgz - 1e-9).max(0.0) as usize) + 1
+                            } else if dgz < -1e-12 {
+                                (((r0 as f64 - gz0) * inv_dgz - 1e-9).max(0.0) as usize) + 1
+                            } else {
+                                steps
+                            };
+                            let jump = jx.min(jz);
+                            i = if jump > i { jump } else { i + 1 };
+                            continue;
+                        }
+                        h00 = a as f64;
+                        h01 = c as f64;
+                        dx0 = (b as f64) - h00;
+                        dx1 = (d as f64) - h01;
+                    }
+                    if !cell_safe {
+                        let u = (gx - c0 as f64).clamp(0.0, 1.0);
+                        let v = (gz - r0 as f64).clamp(0.0, 1.0);
+                        let h0 = h00 + dx0 * u;
+                        let h1 = h01 + dx1 * u;
+                        let th = (h0 + (h1 - h0) * v) as f32;
+                        let sy = origin[1] + dy * ((i as f32) * inv_steps_f32);
+                        if th > sy + clearance {
+                            return true;
+                        }
+                    }
+                    i += 1;
+                }
+                return false;
+            }
+        }
+
+        let inv_steps_f32 = 1.0_f32 / (steps as f32);
+        for i in 1..steps {
+            let t = (i as f32) * inv_steps_f32;
+            let sx = origin[0] + dx * t;
+            let sy = origin[1] + dy * t;
+            let sz = origin[2] + dz * t;
+            if let Ok(th) = self.height_at(sx, sz)
+                && th > sy + clearance
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fast grid-space ray truncation helper for terrain-aware raycasts.
+    /// Evaluates samples `i in 1..=steps` at `t = max_dist * (i / steps)`, returning the first `t`
+    /// where terrain height exceeds `sy + clearance`.
+    #[inline]
+    pub(crate) fn first_ray_hit_t(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        steps: usize,
+        clearance: f32,
+    ) -> Option<f32> {
+        let dx = dir[0] * max_dist;
+        let dy = dir[1] * max_dist;
+        let dz = dir[2] * max_dist;
+        let min_ray_y = origin[1].min(origin[1] + dy) + clearance;
+        if self.max_height <= min_ray_y - 1e-4 {
+            return None;
+        }
+        let cols = self.columns;
+        let rows = self.rows;
+        let tx = origin[0] + dx;
+        let tz = origin[2] + dz;
+        let inv_steps_f32 = 1.0_f32 / (steps as f32);
+        if cols >= 2
+            && rows >= 2
+            && origin[0] >= 0.0
+            && tx >= 0.0
+            && origin[2] >= 0.0
+            && tz >= 0.0
+        {
+            let gx0 = (origin[0] as f64) * self.inv_cell_size;
+            let gx1 = (tx as f64) * self.inv_cell_size;
+            let gz0 = (origin[2] as f64) * self.inv_cell_size;
+            let gz1 = (tz as f64) * self.inv_cell_size;
+            let max_col = (cols - 1) as f64;
+            let max_row = (rows - 1) as f64;
+            if gx0 < max_col && gx1 < max_col && gz0 < max_row && gz1 < max_row {
+                let inv_steps_f64 = 1.0_f64 / (steps as f64);
+                let dgx = (gx1 - gx0) * inv_steps_f64;
+                let dgz = (gz1 - gz0) * inv_steps_f64;
+                let inv_dgx = if dgx.abs() > 1e-12 { 1.0 / dgx } else { 0.0 };
+                let inv_dgz = if dgz.abs() > 1e-12 { 1.0 / dgz } else { 0.0 };
+                let heights = self.heights.as_slice();
+                let max_c0 = cols - 2;
+                let max_r0 = rows - 2;
+                let safe_y_thresh = min_ray_y - 1e-4;
+
+                let mut prev_c0 = usize::MAX;
+                let mut prev_r0 = usize::MAX;
+                let mut h00 = 0.0f64;
+                let mut h01 = 0.0f64;
+                let mut dx0 = 0.0f64;
+                let mut dx1 = 0.0f64;
+                let mut cell_safe = false;
+
+                let mut i = 1usize;
+                while i <= steps {
+                    let if64 = i as f64;
+                    let gx = gx0 + dgx * if64;
+                    let gz = gz0 + dgz * if64;
+                    let c0 = (gx as usize).min(max_c0);
+                    let r0 = (gz as usize).min(max_r0);
+                    if c0 != prev_c0 || r0 != prev_r0 {
+                        prev_c0 = c0;
+                        prev_r0 = r0;
+                        let row0 = r0 * cols;
+                        let row1 = row0 + cols;
+                        let a = heights[row0 + c0];
+                        let b = heights[row0 + c0 + 1];
+                        let c = heights[row1 + c0];
+                        let d = heights[row1 + c0 + 1];
+                        let cell_max = a.max(b).max(c).max(d);
+                        cell_safe = cell_max <= safe_y_thresh;
+                        if cell_safe {
+                            let jx = if dgx > 1e-12 {
+                                ((((c0 + 1) as f64 - gx0) * inv_dgx - 1e-9).max(0.0) as usize) + 1
+                            } else if dgx < -1e-12 {
+                                (((c0 as f64 - gx0) * inv_dgx - 1e-9).max(0.0) as usize) + 1
+                            } else {
+                                steps + 1
+                            };
+                            let jz = if dgz > 1e-12 {
+                                ((((r0 + 1) as f64 - gz0) * inv_dgz - 1e-9).max(0.0) as usize) + 1
+                            } else if dgz < -1e-12 {
+                                (((r0 as f64 - gz0) * inv_dgz - 1e-9).max(0.0) as usize) + 1
+                            } else {
+                                steps + 1
+                            };
+                            let jump = jx.min(jz);
+                            i = if jump > i { jump } else { i + 1 };
+                            continue;
+                        }
+                        h00 = a as f64;
+                        h01 = c as f64;
+                        dx0 = (b as f64) - h00;
+                        dx1 = (d as f64) - h01;
+                    }
+                    if !cell_safe {
+                        let u = (gx - c0 as f64).clamp(0.0, 1.0);
+                        let v = (gz - r0 as f64).clamp(0.0, 1.0);
+                        let h0 = h00 + dx0 * u;
+                        let h1 = h01 + dx1 * u;
+                        let th = (h0 + (h1 - h0) * v) as f32;
+                        let t = max_dist * ((i as f32) * inv_steps_f32);
+                        let sy = origin[1] + dir[1] * t;
+                        if th > sy + clearance {
+                            return Some(t);
+                        }
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+        }
+
+        for i in 1..=steps {
+            let t = max_dist * ((i as f32) * inv_steps_f32);
+            let sx = origin[0] + dir[0] * t;
+            let sy = origin[1] + dir[1] * t;
+            let sz = origin[2] + dir[2] * t;
+            if let Ok(th) = self.height_at(sx, sz)
+                && th > sy + clearance
+            {
+                return Some(t);
+            }
+        }
+        None
     }
 
     /// Evaluate height, unit upward normal, and slope angles at world `(x, z)` meters.
@@ -500,7 +771,8 @@ fn axis_cell(coord: f32, count: usize, inv_cell_size: f64) -> (usize, usize, f64
     let g = (coord as f64) * inv_cell_size;
     let max_sample_g = last_sample_idx as f64;
     if g < max_sample_g {
-        let i0 = (g.floor() as usize).min(last_sample_idx - 1);
+        // `coord >= 0.0` is validated by caller, so truncation equals `floor`.
+        let i0 = (g as usize).min(last_sample_idx - 1);
         let u = (g - i0 as f64).clamp(0.0, 1.0);
         (i0, i0 + 1, u)
     } else if g == max_sample_g {

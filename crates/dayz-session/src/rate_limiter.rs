@@ -153,20 +153,25 @@ impl RateLimitStats {
     }
 }
 
+const UNINITIALIZED_US: u64 = u64::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TokenBucket {
     tokens_micro: u64,
-    last_refill_us: Option<u64>,
+    last_refill_us: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<TokenBucket>() == 16);
 
 impl TokenBucket {
     pub(crate) const fn new(cfg: ChannelBucketConfig) -> Self {
         Self {
             tokens_micro: (cfg.burst as u64).saturating_mul(MICRO_PER_TOKEN),
-            last_refill_us: None,
+            last_refill_us: UNINITIALIZED_US,
         }
     }
 
+    #[inline]
     pub(crate) fn sync_cap(&mut self, cfg: ChannelBucketConfig) {
         let cap = (cfg.burst as u64).saturating_mul(MICRO_PER_TOKEN);
         if self.tokens_micro > cap {
@@ -174,23 +179,23 @@ impl TokenBucket {
         }
     }
 
+    #[inline]
     pub(crate) fn refill(&mut self, cfg: ChannelBucketConfig, now_us: u64) {
-        let cap_micro = (cfg.burst as u64).saturating_mul(MICRO_PER_TOKEN);
-        match self.last_refill_us {
-            None => {
-                self.tokens_micro = cap_micro;
-                self.last_refill_us = Some(now_us);
-            }
-            Some(prev_us) => {
-                let elapsed_us = now_us.saturating_sub(prev_us);
-                if elapsed_us > 0 {
-                    // 1 microsecond at R tokens/sec adds R micro-tokens (exact, zero division).
-                    let added = u128::from(elapsed_us).saturating_mul(u128::from(cfg.rate_per_sec));
-                    let total = u128::from(self.tokens_micro).saturating_add(added);
-                    self.tokens_micro = u64::try_from(total).unwrap_or(u64::MAX).min(cap_micro);
-                    self.last_refill_us = Some(now_us);
-                }
-            }
+        let cap_micro = u64::from(cfg.burst).saturating_mul(MICRO_PER_TOKEN);
+        let prev_us = self.last_refill_us;
+        if prev_us == UNINITIALIZED_US {
+            self.tokens_micro = cap_micro;
+            self.last_refill_us = now_us.min(UNINITIALIZED_US - 1);
+            return;
+        }
+        let elapsed_us = now_us.saturating_sub(prev_us);
+        if elapsed_us > 0 {
+            // 1 microsecond at R tokens/sec adds R micro-tokens (exact, zero division).
+            // Since cap_micro <= u32::MAX * 1_000_000 < u64::MAX, saturating 64-bit
+            // arithmetic followed by `.min(cap_micro)` is bit-exact with u128.
+            let added = elapsed_us.saturating_mul(u64::from(cfg.rate_per_sec));
+            self.tokens_micro = self.tokens_micro.saturating_add(added).min(cap_micro);
+            self.last_refill_us = now_us.min(UNINITIALIZED_US - 1);
         }
     }
 
@@ -206,6 +211,7 @@ impl TokenBucket {
         self.tokens_micro = self.tokens_micro.saturating_sub(cost);
     }
 
+    #[inline]
     pub(crate) fn consume_one(&mut self, cfg: ChannelBucketConfig, now_us: u64) -> RateLimitDecision {
         self.refill(cfg, now_us);
         if self.has_units(1) {

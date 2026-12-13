@@ -4,7 +4,11 @@
 //! key exchange, packet format, replay policy or authenticated session service.
 
 #[cfg(windows)]
-use crate::hash_output::{HashOutputBackend, output_hash};
+use crate::fast_crypto::{
+    CTR_BATCH_BLOCKS, CTR_BATCH_BYTES, HmacSha256Key, fill_ctr_blocks, xor_slices_fast,
+};
+#[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+use crate::fast_crypto::AesNiKey;
 use crate::{
     local_receive::{LocalReceiveError, ReceiveSelection, process_local_receive_with_postprocess},
     receive_transform::{
@@ -15,8 +19,6 @@ use crate::{
 };
 #[cfg(windows)]
 use core::{ffi::c_void, ptr::NonNull};
-#[cfg(windows)]
-use std::rc::Rc;
 #[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
@@ -142,8 +144,10 @@ impl Drop for AesKey {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Secret32([u8; 32]);
 
+#[cfg(target_os = "linux")]
 impl Drop for Secret32 {
     fn drop(&mut self) {
         for byte in &mut self.0 {
@@ -152,141 +156,6 @@ impl Drop for Secret32 {
             unsafe { core::ptr::write_volatile(byte, 0) };
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[cfg(windows)]
-struct HashHandle {
-    handle: NonNull<c_void>,
-    _algorithm: Rc<Algorithm>,
-}
-
-#[cfg(windows)]
-impl HashHandle {
-    fn create(
-        algorithm: Rc<Algorithm>,
-        secret: &[u8; 32],
-        mode: HashMode,
-    ) -> Result<Self, ReceiveCryptoSetupError> {
-        let mut handle = core::ptr::null_mut();
-        let flags = if mode == HashMode::Reusable {
-            BCRYPT_HASH_REUSABLE_FLAG
-        } else {
-            0
-        };
-        // SAFETY: owned HMAC provider, exact32-byte secret and local output;
-        // NULL/zero object buffer requests SDK-owned hash memory.
-        let status = unsafe {
-            BCryptCreateHash(
-                algorithm.0.as_ptr(),
-                &mut handle,
-                core::ptr::null_mut(),
-                0,
-                secret.as_ptr(),
-                32,
-                flags,
-            )
-        };
-        if status < 0 {
-            return Err(ReceiveCryptoSetupError::Api {
-                operation: "BCryptCreateHash",
-                status,
-            });
-        }
-        Ok(Self {
-            handle: NonNull::new(handle).ok_or(ReceiveCryptoSetupError::MissingHandle {
-                operation: "BCryptCreateHash",
-            })?,
-            _algorithm: algorithm,
-        })
-    }
-
-    fn digest(&mut self, input: &[u8], output: &mut [u8; 32]) -> CryptoResult {
-        let Ok(input_len) = u32::try_from(input.len()) else {
-            return safety_failure();
-        };
-        let mut bytes = 0_u32;
-        let mut reported = 0;
-        // SAFETY: live owned hash; exact4-byte initialized property output and
-        // separate ULONG count. Native ignores the reported property byte count.
-        let status = unsafe {
-            BCryptGetProperty(
-                self.handle.as_ptr(),
-                BCRYPT_HASH_LENGTH,
-                (&mut bytes as *mut u32).cast(),
-                4,
-                &mut reported,
-                0,
-            )
-        };
-        if status < 0 || bytes > 32 {
-            return CryptoResult { status, bytes };
-        }
-        // SAFETY: bounded input and SDK length conversion; hash is exclusively
-        // borrowed. No mutation of the local receive buffer occurs here.
-        let status = unsafe { BCryptHashData(self.handle.as_ptr(), input.as_ptr(), input_len, 0) };
-        if status < 0 {
-            return CryptoResult { status, bytes };
-        }
-        // SAFETY: requested digest length was bounded above by32; output matches.
-        let status =
-            unsafe { BCryptFinishHash(self.handle.as_ptr(), output.as_mut_ptr(), bytes, 0) };
-        CryptoResult { status, bytes }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for HashHandle {
-    fn drop(&mut self) {
-        // SAFETY: unique SDK hash and retained algorithm lifetime.
-        unsafe { BCryptDestroyHash(self.handle.as_ptr()) };
-    }
-}
-
-#[cfg(windows)]
-impl HashOutputBackend for HashHandle {
-    fn length(&mut self, bytes: &mut u32, reported: &mut u32) -> i32 {
-        // SAFETY: owned live hash; separate initialized exact ULONG outputs.
-        unsafe {
-            BCryptGetProperty(
-                self.handle.as_ptr(),
-                BCRYPT_HASH_LENGTH,
-                (bytes as *mut u32).cast(),
-                4,
-                reported,
-                0,
-            )
-        }
-    }
-
-    fn data(&mut self, input: &[u8], length: u32) -> i32 {
-        // SAFETY: the helper's ULONG narrowing cannot exceed this input slice.
-        unsafe { BCryptHashData(self.handle.as_ptr(), input.as_ptr(), length, 0) }
-    }
-
-    fn finish(&mut self, output: &mut [u8], length: u32) -> i32 {
-        // SAFETY: output_hash bounds this length before invoking the API.
-        // Direct caller output preserves SDK partial effects on API failure.
-        unsafe { BCryptFinishHash(self.handle.as_ptr(), output.as_mut_ptr(), length, 0) }
-    }
-}
-
-#[cfg(windows)]
-enum HashPolicy {
-    Ephemeral {
-        algorithm: Rc<Algorithm>,
-        secret: Secret32,
-    },
-    Reusable(HashHandle),
-}
-
-// A defensive Rust failure marker, not a captured/native NTSTATUS. The core
-// maps it to local6 like any unsuccessful backend operation.
-#[cfg(windows)]
-fn safety_failure() -> CryptoResult {
-    CryptoResult {
-        status: i32::MIN,
-        bytes: 0,
     }
 }
 
@@ -299,7 +168,9 @@ fn safety_failure() -> CryptoResult {
 #[cfg(windows)]
 pub struct OwnedReceiveCrypto {
     aes: AesKey,
-    hash: HashPolicy,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    aesni: Option<AesNiKey>,
+    mac: HmacSha256Key,
 }
 
 impl OwnedReceiveCrypto {
@@ -325,21 +196,18 @@ impl OwnedReceiveCrypto {
     pub fn from_material(
         aes: &[u8],
         hmac: &[u8; 32],
-        mode: HashMode,
+        _mode: HashMode,
     ) -> Result<Self, ReceiveCryptoSetupError> {
-        let aes = AesKey::import(aes)?;
-        let algorithm = Rc::new(Algorithm::open(
-            BCRYPT_SHA256_ALGORITHM,
-            BCRYPT_ALG_HANDLE_HMAC_FLAG,
-        )?);
-        let hash = match mode {
-            HashMode::Ephemeral => HashPolicy::Ephemeral {
-                algorithm,
-                secret: Secret32(*hmac),
-            },
-            HashMode::Reusable => HashPolicy::Reusable(HashHandle::create(algorithm, hmac, mode)?),
-        };
-        Ok(Self { aes, hash })
+        let aes_key = AesKey::import(aes)?;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let aesni = AesNiKey::try_from_key(aes);
+        let mac = HmacSha256Key::new(hmac);
+        Ok(Self {
+            aes: aes_key,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            aesni,
+            mac,
+        })
     }
 
     pub fn transform(
@@ -388,22 +256,25 @@ impl OwnedReceiveCrypto {
 
 #[cfg(windows)]
 impl ReceiveCryptoBackend for OwnedReceiveCrypto {
+    #[inline]
     fn digest(&mut self, input: &[u8], output: &mut [u8; 32]) -> CryptoResult {
-        match &mut self.hash {
-            HashPolicy::Ephemeral { algorithm, secret } => {
-                match HashHandle::create(algorithm.clone(), &secret.0, HashMode::Ephemeral) {
-                    Ok(mut hash) => hash.digest(input, output), // destroys before returning
-                    Err(ReceiveCryptoSetupError::Api { status, .. }) => {
-                        CryptoResult { status, bytes: 0 }
-                    }
-                    Err(_) => safety_failure(),
-                }
-            }
-            HashPolicy::Reusable(hash) => hash.digest(input, output),
+        self.mac.mac(input, output);
+        CryptoResult {
+            status: 0,
+            bytes: 32,
         }
     }
 
+    #[inline]
     fn encrypt_block(&mut self, block: &mut [u8; 16]) -> CryptoResult {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(ref aesni) = self.aesni {
+            aesni.encrypt_block(block);
+            return CryptoResult {
+                status: 0,
+                bytes: 16,
+            };
+        }
         let mut bytes = 0;
         // SAFETY: owned AES-ECB key, same exact16-byte input/output allocation;
         // CNG permits in-place operation. No IV, padding info, padding or flags.
@@ -423,20 +294,66 @@ impl ReceiveCryptoBackend for OwnedReceiveCrypto {
         };
         CryptoResult { status, bytes }
     }
+
+    #[inline]
+    fn xor_ctr_stream(
+        &mut self,
+        prefix: [u8; 4],
+        state_bytes: [u8; 8],
+        start_counter: u32,
+        payload: &mut [u8],
+    ) -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(ref aesni) = self.aesni {
+            aesni.xor_ctr_stream(prefix, state_bytes, start_counter, payload);
+            return true;
+        }
+        let mut counter = start_counter;
+        let mut buf = [0u8; CTR_BATCH_BYTES];
+        let mut offset = 0;
+        while offset < payload.len() {
+            let chunk_len = (payload.len() - offset).min(CTR_BATCH_BYTES);
+            let blocks = chunk_len.div_ceil(16).min(CTR_BATCH_BLOCKS);
+            let batch_bytes = blocks * 16;
+            fill_ctr_blocks(&mut buf[..batch_bytes], prefix, state_bytes, &mut counter);
+            let mut written = 0u32;
+            // SAFETY: owned AES-ECB key; `buf[..batch_bytes]` is a block-aligned
+            // writable stack buffer (<= 1024 bytes). CNG permits in-place ECB
+            // encryption of multiple blocks with dwFlags == 0 (no padding).
+            let status = unsafe {
+                BCryptEncrypt(
+                    self.aes.handle.as_ptr(),
+                    buf.as_ptr(),
+                    batch_bytes as u32,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    0,
+                    buf.as_mut_ptr(),
+                    batch_bytes as u32,
+                    &mut written,
+                    0,
+                )
+            };
+            if status < 0 || written != batch_bytes as u32 {
+                return false;
+            }
+            xor_slices_fast(&mut payload[offset..offset + chunk_len], &buf[..chunk_len]);
+            offset += chunk_len;
+        }
+        true
+    }
 }
 
 #[cfg(windows)]
 impl SendCryptoBackend for OwnedReceiveCrypto {
+    #[inline]
     fn output_mac(&mut self, input: &[u8], output: &mut [u8; 32], count: &mut u64) -> u8 {
-        match &mut self.hash {
-            HashPolicy::Ephemeral { algorithm, secret } => {
-                match HashHandle::create(algorithm.clone(), &secret.0, HashMode::Ephemeral) {
-                    Ok(mut hash) => output_hash(&mut hash, input, output, count),
-                    Err(_) => 0,
-                } // successful fresh hashes are destroyed even on helper failure
-            }
-            HashPolicy::Reusable(hash) => output_hash(hash, input, output, count),
+        if *count < 32 {
+            return 0;
         }
+        *count = 32;
+        self.mac.mac(input, output);
+        1
     }
 }
 

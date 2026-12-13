@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     fmt,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -292,7 +291,7 @@ pub fn validate_classname(classname: &str) -> Result<(), ItemValidationError> {
 /// Slot-scoped allowlist preventing unauthorized or malformed item injection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemValidator {
-    allowed: [HashSet<String>; 19],
+    allowed: [crate::fast_hash::FxHashSet<String>; 19],
 }
 
 impl Default for ItemValidator {
@@ -305,7 +304,7 @@ impl ItemValidator {
     /// Constructs an empty validator with no allowed items.
     pub fn empty() -> Self {
         Self {
-            allowed: std::array::from_fn(|_| HashSet::new()),
+            allowed: std::array::from_fn(|_| crate::fast_hash::FxHashSet::default()),
         }
     }
 

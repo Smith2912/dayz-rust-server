@@ -293,9 +293,47 @@ fn write_string(out: &mut Vec<u8>, value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Encode metadata only. This does not host a query or game service.
-pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, Error> {
-    let mut out = vec![0xff; 4];
+fn reply_encoded_len(reply: &Reply) -> usize {
+    match reply {
+        Reply::Challenge(_) => 9,
+        Reply::Info(info) => {
+            let mut len = 4 + 2
+                + info.name.len() + 1
+                + info.map.len() + 1
+                + info.folder.len() + 1
+                + info.game.len() + 1
+                + 2
+                + 7
+                + info.version.len() + 1;
+            if let Some(extra) = &info.extra {
+                len += 1;
+                if extra.game_port.is_some() {
+                    len += 2;
+                }
+                if extra.steam_id.is_some() {
+                    len += 8;
+                }
+                if let Some(spectator) = &extra.spectator {
+                    len += 2 + spectator.name.len() + 1;
+                }
+                if let Some(keywords) = &extra.keywords {
+                    len += keywords.len() + 1;
+                }
+                if extra.game_id.is_some() {
+                    len += 8;
+                }
+            }
+            len
+        }
+    }
+}
+
+/// Encode metadata into a reusable caller-owned buffer without redundant reallocations.
+pub fn encode_reply_into(reply: &Reply, out: &mut Vec<u8>) -> Result<(), Error> {
+    out.clear();
+    let est = reply_encoded_len(reply).min(MAX_DATAGRAM + 1);
+    out.reserve(est);
+    out.extend_from_slice(&[0xff; 4]);
     match reply {
         Reply::Challenge(challenge) => {
             out.push(0x41);
@@ -310,7 +348,7 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, Error> {
             }
             out.extend_from_slice(&[0x49, info.protocol]);
             for value in [&info.name, &info.map, &info.folder, &info.game] {
-                write_string(&mut out, value)?;
+                write_string(out, value)?;
             }
             out.extend_from_slice(&info.app_id.to_le_bytes());
             out.extend_from_slice(&[
@@ -322,7 +360,7 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, Error> {
                 u8::from(info.password_protected),
                 u8::from(info.secure),
             ]);
-            write_string(&mut out, &info.version)?;
+            write_string(out, &info.version)?;
             if let Some(extra) = &info.extra {
                 let flags = if extra.game_port.is_some() { 0x80 } else { 0 }
                     | if extra.steam_id.is_some() { 0x10 } else { 0 }
@@ -338,10 +376,10 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, Error> {
                 }
                 if let Some(spectator) = &extra.spectator {
                     out.extend_from_slice(&spectator.port.to_le_bytes());
-                    write_string(&mut out, &spectator.name)?;
+                    write_string(out, &spectator.name)?;
                 }
                 if let Some(keywords) = &extra.keywords {
-                    write_string(&mut out, keywords)?;
+                    write_string(out, keywords)?;
                 }
                 if let Some(id) = extra.game_id {
                     out.extend_from_slice(&id.to_le_bytes());
@@ -355,12 +393,20 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, Error> {
             kind: ErrorKind::DatagramTooLarge,
         });
     }
+    Ok(())
+}
+
+/// Encode metadata only. This does not host a query or game service.
+pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    encode_reply_into(reply, &mut out)?;
     Ok(out)
 }
 
 /// The query challenge is opaque public-query data, not a Steam auth ticket.
 pub fn info_request(challenge: Option<[u8; 4]>) -> Vec<u8> {
-    let mut request = INFO_REQUEST.to_vec();
+    let mut request = Vec::with_capacity(if challenge.is_some() { 29 } else { 25 });
+    request.extend_from_slice(INFO_REQUEST);
     if let Some(challenge) = challenge {
         request.extend_from_slice(&challenge);
     }

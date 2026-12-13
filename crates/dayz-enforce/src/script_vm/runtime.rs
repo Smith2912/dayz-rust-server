@@ -6,14 +6,20 @@
 
 use super::{
     ast::*,
-    stdlib,
+    stdlib::{self, GlobalBuiltinKind, MethodBuiltinKind, StaticPropKind},
 };
-use crate::script_vm::{
-    CompiledFunction, DEFAULT_VM_MAX_STEPS, MAX_VM_CALL_DEPTH, ModParamValue, ScriptCompileError,
-    StrId, StringInterner, VmExecContext, VmExecError, VmHookOutcome, VmRuntimeTelemetry,
+use crate::{
+    fast_hash::{FxHashMap, FxHashSet, fx_hash_map_with_capacity},
+    mission_server::config::WorldDate,
+    script_vm::{
+        CfRpcCall, CompiledFunction, DEFAULT_VM_MAX_STEPS, MAX_VM_CALL_DEPTH, ModParamValue,
+        ScriptCompileError, StrId, StringInterner, VmExecContext, VmExecError, VmHookOutcome,
+        VmRuntimeTelemetry,
+    },
 };
 use std::{
-    collections::{HashMap, HashSet},
+    borrow::Cow,
+    collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -28,6 +34,12 @@ pub const MAX_CONTAINER_LEN: usize = 65_536;
 pub const MAX_STRING_LEN: usize = 1024 * 1024;
 const MAX_TYPEDEF_DEPTH: usize = 32;
 
+/// Per-`StrId` compile-time metadata bitflags.
+pub(crate) const STR_FLAG_ANY_METHOD: u8 = 1 << 0;
+pub(crate) const STR_FLAG_ANY_GLOBAL_FN: u8 = 1 << 1;
+pub(crate) const STR_FLAG_MAY_NEED_LVALS: u8 = 1 << 2;
+pub(crate) const STR_FLAG_MUTATES_RECV: u8 = 1 << 3;
+
 static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime handle to an object allocated on the Enforce VM heap.
@@ -41,6 +53,46 @@ pub struct ClassId(pub u32);
 /// Compile-time function / method identifier inside [`RuntimeProgram`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FuncId(pub u32);
+
+/// Pre-bound primitive coercion tag avoiding runtime `&str` type-name matches.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeCoerceKind {
+    None = 0,
+    Void = 1,
+    Int = 2,
+    Float = 3,
+    Bool = 4,
+    String = 5,
+    Vector = 6,
+}
+
+impl TypeCoerceKind {
+    #[inline]
+    pub(crate) fn from_type_name(name: &str) -> Self {
+        match name {
+            "void" => Self::Void,
+            "int" => Self::Int,
+            "float" => Self::Float,
+            "bool" => Self::Bool,
+            "string" => Self::String,
+            "vector" => Self::Vector,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn default_val(self, empty_str_id: StrId) -> Val {
+        match self {
+            Self::Int => Val::Int(0),
+            Self::Float => Val::Float(0.0),
+            Self::Bool => Val::Bool(false),
+            Self::Vector => Val::Vec3([0.0, 0.0, 0.0]),
+            Self::String => Val::StaticStr(empty_str_id),
+            Self::None | Self::Void => Val::Null,
+        }
+    }
+}
 
 /// Lightweight non-allocating built-in singleton or entity handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +135,7 @@ pub enum Val {
 }
 
 impl Val {
+    #[inline]
     pub fn as_i64(self) -> i64 {
         match self {
             Self::Int(i) => i,
@@ -92,6 +145,7 @@ impl Val {
         }
     }
 
+    #[inline]
     pub fn as_f64(self) -> f64 {
         match self {
             Self::Float(f) => f,
@@ -247,6 +301,8 @@ pub struct FieldMeta {
     pub name: String,
     pub name_id: StrId,
     pub resolved_type: TypeRef,
+    pub(crate) coerce_kind: TypeCoerceKind,
+    pub(crate) default_val: Val,
     pub is_array: bool,
     pub array_size: Option<RExpr>,
     pub init: Option<RExpr>,
@@ -257,6 +313,8 @@ pub struct StaticFieldMeta {
     pub slot: usize,
     pub name_id: StrId,
     pub resolved_type: TypeRef,
+    pub(crate) coerce_kind: TypeCoerceKind,
+    pub(crate) default_val: Val,
     pub is_array: bool,
     pub init: Option<RExpr>,
 }
@@ -270,15 +328,17 @@ pub struct ClassInfo {
     pub is_builtin: bool,
     /// Flattened instance fields (base -> derived -> modded).
     pub fields: Vec<FieldMeta>,
-    pub field_index: HashMap<StrId, usize>,
+    /// Precomputed default field values matching `fields` 1-to-1.
+    pub(crate) default_field_vals: Vec<Val>,
+    pub(crate) field_index: FxHashMap<StrId, usize>,
     /// Own static fields mapped to indices in `VmCore::static_slots`.
-    pub static_fields: HashMap<StrId, usize>,
+    pub(crate) static_fields: FxHashMap<StrId, usize>,
     /// Own constructors (non-modded + modded layers).
     pub constructors: Vec<FuncId>,
     /// Own destructors (non-modded + modded layers).
     pub destructors: Vec<FuncId>,
     /// Flattened dispatch chains for every method reachable on this class.
-    pub method_chains: HashMap<StrId, Vec<FuncId>>,
+    pub(crate) method_chains: FxHashMap<StrId, Vec<FuncId>>,
     /// True if script code added fields or modded methods on this class.
     pub has_script_fields: bool,
     pub has_script_methods: bool,
@@ -288,6 +348,8 @@ pub struct ClassInfo {
 pub struct ParamMeta {
     pub slot: u16,
     pub resolved_type: TypeRef,
+    pub(crate) coerce_kind: TypeCoerceKind,
+    pub(crate) default_val: Val,
     pub is_out: bool,
     pub is_inout: bool,
     pub default_value: Option<RExpr>,
@@ -303,9 +365,13 @@ pub struct ResolvedFunc {
     pub kind: MethodKind,
     pub is_proto: bool,
     pub return_type: TypeRef,
+    pub(crate) ret_coerce: TypeCoerceKind,
+    pub(crate) default_ret_val: Val,
+    pub(crate) has_out_params: bool,
     pub params: Vec<ParamMeta>,
     pub local_count: usize,
     pub local_types: Vec<Option<String>>,
+    pub(crate) local_coerce_kinds: Vec<TypeCoerceKind>,
     pub body: Option<Vec<RStmt>>,
     pub node_count: usize,
 }
@@ -317,6 +383,8 @@ pub enum RStmt {
     VarInit {
         slot: u16,
         type_name: String,
+        coerce_kind: TypeCoerceKind,
+        default_val: Val,
         is_array: bool,
         array_size: Option<RExpr>,
         init: Option<RExpr>,
@@ -441,8 +509,76 @@ pub enum RExpr {
     },
     Cast {
         resolved_type: TypeRef,
+        coerce_kind: TypeCoerceKind,
         expr: Box<RExpr>,
     },
+}
+
+/// Compile-time constant parameter for straight-line `SendRPC` superinstructions.
+#[derive(Debug, Clone)]
+pub(crate) enum FastConstParam {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(StrId),
+    Vec3([f32; 3]),
+}
+
+/// Straight-line superinstruction lowered at compile time for pure-effect mission hooks.
+#[derive(Debug, Clone)]
+pub(crate) enum FastOp {
+    SetDate {
+        date: WorldDate,
+    },
+    SendRpcConst {
+        mod_id: StrId,
+        func_id: StrId,
+        params: Vec<FastConstParam>,
+    },
+    CreateInInventoryStatic {
+        item_id: StrId,
+        is_attachment: bool,
+    },
+    HiveInit {
+        online: bool,
+    },
+    PrintConst {
+        msg_id: StrId,
+    },
+}
+
+/// Pre-lowered straight-line execution plan for a `MissionServer` hook chain.
+///
+/// Always preserves exact `executed_layers`, `total_steps`, `max_depth` call-depth checks,
+/// and `max_steps` fuel cutoffs (falling back to the step-by-step interpreter if fuel or
+/// depth limits could trigger, or if dynamic `PlayerBase`/`ItemBase` script overrides exist).
+#[derive(Debug, Clone)]
+pub(crate) struct FastHookPlan {
+    pub(crate) ops: Vec<FastOp>,
+    pub(crate) executed_layers: usize,
+    pub(crate) total_steps: u32,
+    pub(crate) max_depth: usize,
+    pub(crate) needs_builtin_hook_player: bool,
+    pub(crate) uses_static_item: bool,
+}
+
+/// Pre-resolved `MissionServer` lifecycle hook chain for O(1) dispatch without hashing.
+#[derive(Debug, Clone)]
+pub(crate) struct HotHookEntry {
+    pub(crate) method_id: StrId,
+    pub(crate) chain: Vec<FuncId>,
+    pub(crate) fast_plan: Option<FastHookPlan>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HotMissionHooks {
+    pub(crate) on_init: Option<HotHookEntry>,
+    pub(crate) starting_equip_setup: Option<HotHookEntry>,
+    pub(crate) on_client_ready: Option<HotHookEntry>,
+    pub(crate) on_client_disconnected: Option<HotHookEntry>,
+    pub(crate) on_update: Option<HotHookEntry>,
+    pub(crate) create_character: Option<HotHookEntry>,
+    pub(crate) on_event: Option<HotHookEntry>,
 }
 
 /// Complete compiled Enforce Script runtime program.
@@ -451,23 +587,68 @@ pub struct RuntimeProgram {
     pub program_id: u64,
     pub builtins: BuiltinClassIds,
     pub classes: Vec<ClassInfo>,
-    pub class_by_name: HashMap<String, ClassId>,
-    pub class_by_str: HashMap<StrId, ClassId>,
+    pub(crate) class_by_name: FxHashMap<String, ClassId>,
+    pub(crate) class_by_str: FxHashMap<StrId, ClassId>,
     pub functions: Vec<ResolvedFunc>,
-    pub global_functions: HashMap<StrId, Vec<FuncId>>,
+    pub(crate) global_functions: FxHashMap<StrId, Vec<FuncId>>,
     pub global_vars: Vec<StaticFieldMeta>,
-    pub global_var_index: HashMap<StrId, usize>,
+    pub(crate) global_var_index: FxHashMap<StrId, usize>,
     pub static_fields: Vec<StaticFieldMeta>,
-    pub typedefs: HashMap<String, TypeRef>,
-    pub scoped_enums: HashMap<(String, String), i64>,
-    pub unscoped_enums: HashMap<String, i64>,
-    pub unscoped_enums_by_str: HashMap<StrId, i64>,
+    pub(crate) typedefs: FxHashMap<String, TypeRef>,
+    pub(crate) scoped_enums: FxHashMap<(StrId, StrId), i64>,
+    pub(crate) unscoped_enums_by_str: FxHashMap<StrId, i64>,
     pub mission_class: ClassId,
     pub create_custom_mission_fn: Option<FuncId>,
     pub total_nodes: usize,
+    pub(crate) empty_str_id: StrId,
+    pub(crate) cf_str_id: Option<StrId>,
+    pub(crate) rpc_manager_str_id: Option<StrId>,
+    pub(crate) global_builtin_by_str: Vec<GlobalBuiltinKind>,
+    pub(crate) method_builtin_by_str: Vec<MethodBuiltinKind>,
+    pub(crate) str_flags: Vec<u8>,
+    pub(crate) builtin_ns_by_str: Vec<Option<BuiltinRef>>,
+    pub(crate) static_prop_by_str: Vec<StaticPropKind>,
+    pub(crate) hot_hooks: HotMissionHooks,
+    pub(crate) player_base_has_script: bool,
+    pub(crate) item_base_has_script: bool,
 }
 
 impl RuntimeProgram {
+    #[inline]
+    pub(crate) fn global_builtin(&self, id: StrId) -> GlobalBuiltinKind {
+        self.global_builtin_by_str
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(GlobalBuiltinKind::None)
+    }
+
+    #[inline]
+    pub(crate) fn method_builtin(&self, id: StrId) -> MethodBuiltinKind {
+        self.method_builtin_by_str
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(MethodBuiltinKind::None)
+    }
+
+    #[inline]
+    pub(crate) fn str_flags(&self, id: StrId) -> u8 {
+        self.str_flags.get(id.0 as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn builtin_ns(&self, id: StrId) -> Option<BuiltinRef> {
+        self.builtin_ns_by_str.get(id.0 as usize).copied().flatten()
+    }
+
+    #[inline]
+    pub(crate) fn static_prop(&self, id: StrId) -> StaticPropKind {
+        self.static_prop_by_str
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(StaticPropKind::None)
+    }
+
+    #[inline]
     pub fn is_subclass_of(&self, sub: ClassId, target: ClassId) -> bool {
         let mut cur = Some(sub);
         let mut guard = 0usize;
@@ -484,6 +665,7 @@ impl RuntimeProgram {
         false
     }
 
+    #[inline]
     pub fn lookup_class(&self, name: &str) -> Option<ClassId> {
         if let Some(&cid) = self.class_by_name.get(name) {
             return Some(cid);
@@ -499,6 +681,7 @@ impl RuntimeProgram {
         resolve_typedef_type_depth(ty, &self.typedefs, 0)
     }
 
+    #[inline]
     pub fn find_static_field(&self, class_id: ClassId, field_id: StrId) -> Option<usize> {
         let mut cur = Some(class_id);
         let mut guard = 0usize;
@@ -516,6 +699,7 @@ impl RuntimeProgram {
         None
     }
 
+    #[inline]
     pub fn resolve_method_chain(&self, class_id: ClassId, method_id: StrId) -> &[FuncId] {
         self.classes
             .get(class_id.0 as usize)
@@ -546,9 +730,9 @@ pub fn build_runtime_program(
     legacy_functions: &mut Vec<CompiledFunction>,
     legacy_chains: &mut HashMap<(String, String), Vec<usize>>,
 ) -> Result<RuntimeProgram, ScriptCompileError> {
-    let _ = interner.intern("");
+    let empty_str_id = interner.intern("");
     let mut pending_classes: Vec<PendingClass> = Vec::new();
-    let mut class_by_name: HashMap<String, ClassId> = HashMap::new();
+    let mut class_by_name: FxHashMap<String, ClassId> = FxHashMap::default();
 
     let mut add_builtin = |name: &str, base: Option<&str>| -> ClassId {
         let id = ClassId(pending_classes.len() as u32);
@@ -633,8 +817,8 @@ pub fn build_runtime_program(
     };
 
     // Standard DayZ engine enums & constants (user scripts may override)
-    let mut scoped_enums: HashMap<(String, String), i64> = HashMap::new();
-    let mut unscoped_enums: HashMap<String, i64> = HashMap::new();
+    let mut raw_scoped_enums: FxHashMap<(String, String), i64> = FxHashMap::default();
+    let mut unscoped_enums: FxHashMap<String, i64> = FxHashMap::default();
     for (k, v) in [
         ("CALL_CATEGORY_SYSTEM", 0i64),
         ("CALL_CATEGORY_GUI", 1),
@@ -665,10 +849,10 @@ pub fn build_runtime_program(
         ("CallType", "Server", 0),
         ("CallType", "Client", 1),
     ] {
-        scoped_enums.insert((en.to_string(), k.to_string()), v);
+        raw_scoped_enums.insert((en.to_string(), k.to_string()), v);
     }
 
-    let mut typedefs: HashMap<String, TypeRef> = HashMap::new();
+    let mut typedefs: FxHashMap<String, TypeRef> = FxHashMap::default();
     let mut non_modded_enums: Vec<EnumDecl> = Vec::new();
     let mut modded_enums: Vec<EnumDecl> = Vec::new();
     let mut modded_classes: Vec<(String, ClassDecl)> = Vec::new();
@@ -808,7 +992,7 @@ pub fn build_runtime_program(
     validate_typedefs_acyclic(&typedefs)?;
 
     // Evaluate enums (non-modded first, then modded)
-    let mut enum_last_val: HashMap<String, i64> = HashMap::new();
+    let mut enum_last_val: FxHashMap<String, i64> = FxHashMap::default();
     for en in non_modded_enums.iter().chain(modded_enums.iter()) {
         let mut next_val = if en.is_modded {
             enum_last_val
@@ -825,12 +1009,12 @@ pub fn build_runtime_program(
         };
         for variant in &en.variants {
             let val = if let Some(ref expr) = variant.value {
-                eval_const_enum_expr(expr, &scoped_enums, &unscoped_enums)
+                eval_const_enum_expr(expr, &raw_scoped_enums, &unscoped_enums)
             } else {
                 next_val
             };
             if !en.name.is_empty() {
-                scoped_enums.insert((en.name.clone(), variant.name.clone()), val);
+                raw_scoped_enums.insert((en.name.clone(), variant.name.clone()), val);
             }
             unscoped_enums.insert(variant.name.clone(), val);
             next_val = val.wrapping_add(1);
@@ -838,7 +1022,15 @@ pub fn build_runtime_program(
         }
     }
 
-    let mut unscoped_enums_by_str = HashMap::with_capacity(unscoped_enums.len());
+    let mut scoped_enums: FxHashMap<(StrId, StrId), i64> =
+        fx_hash_map_with_capacity(raw_scoped_enums.len());
+    for ((en, var), val) in raw_scoped_enums {
+        let eid = interner.intern(&en);
+        let vid = interner.intern(&var);
+        scoped_enums.insert((eid, vid), val);
+    }
+
+    let mut unscoped_enums_by_str = fx_hash_map_with_capacity(unscoped_enums.len());
     for (k, &v) in &unscoped_enums {
         let id = interner.intern(k);
         unscoped_enums_by_str.insert(id, v);
@@ -860,7 +1052,7 @@ pub fn build_runtime_program(
     }
     for i in 0..pending_classes.len() {
         let mut cur = base_ids[i];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         seen.insert(ClassId(i as u32));
         while let Some(cid) = cur {
             if !seen.insert(cid) {
@@ -877,7 +1069,7 @@ pub fn build_runtime_program(
     }
 
     // Build initial ClassInfo shells
-    let mut class_by_str = HashMap::with_capacity(pending_classes.len());
+    let mut class_by_str = fx_hash_map_with_capacity(pending_classes.len());
     let mut classes: Vec<ClassInfo> = pending_classes
         .iter()
         .map(|pc| {
@@ -890,11 +1082,12 @@ pub fn build_runtime_program(
                 base: base_ids[pc.id.0 as usize],
                 is_builtin: pc.is_builtin,
                 fields: Vec::new(),
-                field_index: HashMap::new(),
-                static_fields: HashMap::new(),
+                default_field_vals: Vec::new(),
+                field_index: FxHashMap::default(),
+                static_fields: FxHashMap::default(),
                 constructors: Vec::new(),
                 destructors: Vec::new(),
-                method_chains: HashMap::new(),
+                method_chains: FxHashMap::default(),
                 has_script_fields: pc.has_script_fields,
                 has_script_methods: pc.has_script_methods,
             }
@@ -918,24 +1111,29 @@ pub fn build_runtime_program(
     // Compile static fields, global vars, instance fields, methods & functions
     let mut resolved_functions: Vec<ResolvedFunc> = Vec::new();
     let mut static_fields: Vec<StaticFieldMeta> = Vec::new();
-    let mut own_methods_map: Vec<HashMap<StrId, Vec<FuncId>>> = vec![HashMap::new(); classes.len()];
+    let mut own_methods_map: Vec<FxHashMap<StrId, Vec<FuncId>>> =
+        vec![FxHashMap::default(); classes.len()];
 
     // Global variables
     let mut global_vars = Vec::new();
-    let mut global_var_index = HashMap::new();
+    let mut global_var_index = FxHashMap::default();
     for gv in &raw_global_vars {
         let resolved_ty = resolve_typedef_type(&gv.ty, &typedefs);
+        let coerce_kind = TypeCoerceKind::from_type_name(&resolved_ty.name);
+        let default_val = coerce_kind.default_val(empty_str_id);
         for decl in &gv.declarators {
             let slot = global_vars.len();
             let name_id = interner.intern(&decl.name);
             let init = decl
                 .init
                 .as_ref()
-                .map(|e| bind_standalone_expr(e, interner, &typedefs));
+                .map(|e| bind_standalone_expr(e, interner, &typedefs, empty_str_id));
             global_vars.push(StaticFieldMeta {
                 slot,
                 name_id,
                 resolved_type: resolved_ty.clone(),
+                coerce_kind,
+                default_val,
                 is_array: decl.is_array,
                 init,
             });
@@ -948,26 +1146,32 @@ pub fn build_runtime_program(
     let topo = topo_sort_classes(&classes);
     for &cid in &topo {
         let mut fields = Vec::new();
-        let mut field_index = HashMap::new();
+        let mut default_field_vals = Vec::new();
+        let mut field_index = FxHashMap::default();
         if let Some(bid) = classes[cid.0 as usize].base {
             fields = classes[bid.0 as usize].fields.clone();
+            default_field_vals = classes[bid.0 as usize].default_field_vals.clone();
             field_index = classes[bid.0 as usize].field_index.clone();
         }
         let pc = &pending_classes[cid.0 as usize];
         for (fdecl, _) in &pc.own_fields {
             let resolved_ty = resolve_typedef_type(&fdecl.ty, &typedefs);
+            let coerce_kind = TypeCoerceKind::from_type_name(&resolved_ty.name);
+            let default_val = coerce_kind.default_val(empty_str_id);
             for decl in &fdecl.declarators {
                 let name_id = interner.intern(&decl.name);
                 let init = decl
                     .init
                     .as_ref()
-                    .map(|e| bind_standalone_expr(e, interner, &typedefs));
+                    .map(|e| bind_standalone_expr(e, interner, &typedefs, empty_str_id));
                 if fdecl.modifiers.is_static || fdecl.modifiers.is_const {
                     let slot = static_fields.len();
                     static_fields.push(StaticFieldMeta {
                         slot,
                         name_id,
                         resolved_type: resolved_ty.clone(),
+                        coerce_kind,
+                        default_val,
                         is_array: decl.is_array,
                         init,
                     });
@@ -976,31 +1180,44 @@ pub fn build_runtime_program(
                     let array_size = decl
                         .array_size
                         .as_ref()
-                        .map(|e| bind_standalone_expr(e, interner, &typedefs));
+                        .map(|e| bind_standalone_expr(e, interner, &typedefs, empty_str_id));
                     let fmeta = FieldMeta {
                         name: decl.name.clone(),
                         name_id,
                         resolved_type: resolved_ty.clone(),
+                        coerce_kind,
+                        default_val,
                         is_array: decl.is_array,
                         array_size,
                         init,
                     };
                     if let Some(&existing_idx) = field_index.get(&name_id) {
                         fields[existing_idx] = fmeta;
+                        default_field_vals[existing_idx] = default_val;
                     } else {
                         let idx = fields.len();
                         fields.push(fmeta);
+                        default_field_vals.push(default_val);
                         field_index.insert(name_id, idx);
                     }
                 }
             }
         }
         classes[cid.0 as usize].fields = fields;
+        classes[cid.0 as usize].default_field_vals = default_field_vals;
         classes[cid.0 as usize].field_index = field_index;
 
         for (origin, mdecl) in &pc.own_methods {
             let func_id = FuncId(resolved_functions.len() as u32);
-            let rf = bind_function(func_id, origin, Some(cid), mdecl, interner, &typedefs);
+            let rf = bind_function(
+                func_id,
+                origin,
+                Some(cid),
+                mdecl,
+                interner,
+                &typedefs,
+                empty_str_id,
+            );
             let name_id = rf.name_id;
             match mdecl.kind {
                 MethodKind::Constructor => classes[cid.0 as usize].constructors.push(func_id),
@@ -1018,23 +1235,35 @@ pub fn build_runtime_program(
 
     // Flatten method dispatch chains (base -> derived -> modded layers)
     for &cid in &topo {
-        let mut chains: HashMap<StrId, Vec<FuncId>> = if let Some(bid) = classes[cid.0 as usize].base {
-            classes[bid.0 as usize].method_chains.clone()
-        } else {
-            HashMap::new()
-        };
+        let mut chains: FxHashMap<StrId, Vec<FuncId>> =
+            if let Some(bid) = classes[cid.0 as usize].base {
+                classes[bid.0 as usize].method_chains.clone()
+            } else {
+                FxHashMap::default()
+            };
         for (&mid, own_layers) in &own_methods_map[cid.0 as usize] {
-            chains.entry(mid).or_default().extend(own_layers.iter().copied());
+            chains
+                .entry(mid)
+                .or_default()
+                .extend(own_layers.iter().copied());
         }
         classes[cid.0 as usize].method_chains = chains;
     }
 
     // Global functions
-    let mut global_functions: HashMap<StrId, Vec<FuncId>> = HashMap::new();
+    let mut global_functions: FxHashMap<StrId, Vec<FuncId>> = FxHashMap::default();
     let mut create_custom_mission_fn: Option<FuncId> = None;
     for (origin, fdecl) in &raw_global_funcs {
         let func_id = FuncId(resolved_functions.len() as u32);
-        let rf = bind_function(func_id, origin, None, fdecl, interner, &typedefs);
+        let rf = bind_function(
+            func_id,
+            origin,
+            None,
+            fdecl,
+            interner,
+            &typedefs,
+            empty_str_id,
+        );
         let name_id = rf.name_id;
         if fdecl.name == "CreateCustomMission" {
             create_custom_mission_fn = Some(func_id);
@@ -1092,13 +1321,19 @@ pub fn build_runtime_program(
     // Populate legacy_chains for all classes & globals & normalized MissionServer
     for (mid, fids) in &global_functions {
         let mname = interner.get(*mid).to_string();
-        let indices: Vec<usize> = fids.iter().map(|f| func_to_legacy_idx[f.0 as usize]).collect();
+        let indices: Vec<usize> = fids
+            .iter()
+            .map(|f| func_to_legacy_idx[f.0 as usize])
+            .collect();
         legacy_chains.insert(("Global".to_string(), mname), indices);
     }
     for cls in &classes {
         for (&mid, fids) in &cls.method_chains {
             let mname = interner.get(mid).to_string();
-            let indices: Vec<usize> = fids.iter().map(|f| func_to_legacy_idx[f.0 as usize]).collect();
+            let indices: Vec<usize> = fids
+                .iter()
+                .map(|f| func_to_legacy_idx[f.0 as usize])
+                .collect();
             if !indices.is_empty() {
                 legacy_chains.insert((cls.name.clone(), mname.clone()), indices.clone());
                 if cls.id == mission_class {
@@ -1107,6 +1342,102 @@ pub fn build_runtime_program(
             }
         }
     }
+
+    // Build dense O(1) StrId-indexed lookup tables for builtins, namespaces, static props, and call flags
+    let str_count = interner.len();
+    let mut global_builtin_by_str = Vec::with_capacity(str_count);
+    let mut method_builtin_by_str = Vec::with_capacity(str_count);
+    let mut str_flags = Vec::with_capacity(str_count);
+    let mut builtin_ns_by_str = Vec::with_capacity(str_count);
+    let mut static_prop_by_str = Vec::with_capacity(str_count);
+    for raw_id in 0..str_count {
+        let s = interner.get(StrId(raw_id as u32));
+        let gk = GlobalBuiltinKind::from_name(s);
+        let mk = MethodBuiltinKind::from_name(s);
+        let sp = StaticPropKind::from_name(s);
+        let ns = match s {
+            "Math" => Some(BuiltinRef::Math),
+            "Class" => Some(BuiltinRef::ClassNs),
+            "vector" => Some(BuiltinRef::VectorNs),
+            "string" => Some(BuiltinRef::StringNs),
+            _ => None,
+        };
+        let mut flags = 0u8;
+        if mk.may_need_lvals() || gk == GlobalBuiltinKind::CastTo {
+            flags |= STR_FLAG_MAY_NEED_LVALS;
+        }
+        if mk.mutates_receiver() {
+            flags |= STR_FLAG_MUTATES_RECV;
+        }
+        global_builtin_by_str.push(gk);
+        method_builtin_by_str.push(mk);
+        static_prop_by_str.push(sp);
+        builtin_ns_by_str.push(ns);
+        str_flags.push(flags);
+    }
+
+    for cls in &classes {
+        for (&mid, fids) in &cls.method_chains {
+            if !fids.is_empty()
+                && let Some(cell) = str_flags.get_mut(mid.0 as usize)
+            {
+                *cell |= STR_FLAG_ANY_METHOD;
+                if fids.iter().any(|f| resolved_functions[f.0 as usize].has_out_params) {
+                    *cell |= STR_FLAG_MAY_NEED_LVALS;
+                }
+            }
+        }
+    }
+    for (&gid, fids) in &global_functions {
+        if !fids.is_empty()
+            && let Some(cell) = str_flags.get_mut(gid.0 as usize)
+        {
+            *cell |= STR_FLAG_ANY_GLOBAL_FN;
+            if fids.iter().any(|f| resolved_functions[f.0 as usize].has_out_params) {
+                *cell |= STR_FLAG_MAY_NEED_LVALS;
+            }
+        }
+    }
+
+    let resolve_hot = |name: &str, has_player_param0: bool| -> Option<HotHookEntry> {
+        let mid = interner.get_id(name)?;
+        let chain = classes[mission_class.0 as usize].method_chains.get(&mid)?;
+        if chain.is_empty() {
+            None
+        } else {
+            let fast_plan = compile_fast_hook_plan(
+                mid,
+                chain,
+                has_player_param0,
+                &resolved_functions,
+                &global_builtin_by_str,
+                &method_builtin_by_str,
+                &str_flags,
+                interner,
+            );
+            Some(HotHookEntry {
+                method_id: mid,
+                chain: chain.clone(),
+                fast_plan,
+            })
+        }
+    };
+    let hot_hooks = HotMissionHooks {
+        on_init: resolve_hot("OnInit", false),
+        starting_equip_setup: resolve_hot("StartingEquipSetup", true),
+        on_client_ready: resolve_hot("OnClientReady", false),
+        on_client_disconnected: resolve_hot("OnClientDisconnected", false),
+        on_update: resolve_hot("OnUpdate", false),
+        create_character: resolve_hot("CreateCharacter", false),
+        on_event: resolve_hot("OnEvent", false),
+    };
+
+    let player_base_has_script = classes[player_base.0 as usize].has_script_fields
+        || classes[player_base.0 as usize].has_script_methods;
+    let item_base_has_script = classes[item_base.0 as usize].has_script_fields
+        || classes[item_base.0 as usize].has_script_methods;
+    let cf_str_id = interner.get_id("CF");
+    let rpc_manager_str_id = interner.get_id("RPCManager");
 
     let program_id = NEXT_PROGRAM_ID.fetch_add(1, Ordering::Relaxed);
     Ok(RuntimeProgram {
@@ -1122,11 +1453,404 @@ pub fn build_runtime_program(
         static_fields,
         typedefs,
         scoped_enums,
-        unscoped_enums,
         unscoped_enums_by_str,
         mission_class,
         create_custom_mission_fn,
         total_nodes,
+        empty_str_id,
+        cf_str_id,
+        rpc_manager_str_id,
+        global_builtin_by_str,
+        method_builtin_by_str,
+        str_flags,
+        builtin_ns_by_str,
+        static_prop_by_str,
+        hot_hooks,
+        player_base_has_script,
+        item_base_has_script,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_fast_hook_plan(
+    hook_method_id: StrId,
+    chain: &[FuncId],
+    has_player_param0: bool,
+    functions: &[ResolvedFunc],
+    global_builtin_by_str: &[GlobalBuiltinKind],
+    method_builtin_by_str: &[MethodBuiltinKind],
+    str_flags: &[u8],
+    interner: &StringInterner,
+) -> Option<FastHookPlan> {
+    struct PlanBuilder<'a> {
+        hook_method_id: StrId,
+        chain: &'a [FuncId],
+        has_player_param0: bool,
+        functions: &'a [ResolvedFunc],
+        global_builtin_by_str: &'a [GlobalBuiltinKind],
+        method_builtin_by_str: &'a [MethodBuiltinKind],
+        str_flags: &'a [u8],
+        interner: &'a StringInterner,
+        ops: Vec<FastOp>,
+        executed_layers: usize,
+        total_steps: u32,
+        max_depth: usize,
+        needs_builtin_hook_player: bool,
+        uses_static_item: bool,
+    }
+
+    impl PlanBuilder<'_> {
+        fn bump(&mut self, n: u32) -> Option<()> {
+            self.total_steps = self.total_steps.checked_add(n)?;
+            Some(())
+        }
+
+        fn is_pure_global_builtin(&self, expr: &RExpr, kind: GlobalBuiltinKind) -> bool {
+            let RExpr::Call { callee, args } = expr else {
+                return false;
+            };
+            if !args.is_empty() {
+                return false;
+            }
+            let RExpr::Name(id) = callee.as_ref() else {
+                return false;
+            };
+            let idx = id.0 as usize;
+            let flags = self.str_flags.get(idx).copied().unwrap_or(0);
+            (flags & (STR_FLAG_ANY_METHOD | STR_FLAG_ANY_GLOBAL_FN)) == 0
+                && self.global_builtin_by_str.get(idx).copied() == Some(kind)
+        }
+
+        fn is_pure_scalar_literal(expr: &RExpr) -> bool {
+            matches!(
+                expr,
+                RExpr::Null
+                    | RExpr::Bool(_)
+                    | RExpr::Int(_)
+                    | RExpr::Float(_)
+                    | RExpr::VecLit(_)
+                    | RExpr::Str(_)
+            )
+        }
+
+        fn literal_as_i32(expr: &RExpr) -> Option<i32> {
+            match expr {
+                RExpr::Int(i) => Some(*i as i32),
+                RExpr::Float(f) => Some((*f as i64) as i32),
+                RExpr::Bool(b) => Some(i32::from(*b)),
+                _ => None,
+            }
+        }
+
+        fn literal_as_fast_param(expr: &RExpr) -> Option<FastConstParam> {
+            match expr {
+                RExpr::Bool(b) => Some(FastConstParam::Bool(*b)),
+                RExpr::Int(i) => Some(FastConstParam::Int(*i)),
+                RExpr::Float(f) => Some(FastConstParam::Float(*f)),
+                RExpr::Str(id) => Some(FastConstParam::Str(*id)),
+                RExpr::VecLit(v) => Some(FastConstParam::Vec3(*v)),
+                _ => None,
+            }
+        }
+
+        fn lower_layer(&mut self, pos: usize, depth: usize) -> Option<()> {
+            let fid = *self.chain.get(pos)?;
+            let func = self.functions.get(fid.0 as usize)?;
+            if func.has_out_params {
+                return None;
+            }
+            let Some(ref body) = func.body else {
+                // Stub without body: returns default without bumping layers_run or steps.
+                return Some(());
+            };
+            if self.has_player_param0 {
+                if func.params.len() > 2 {
+                    return None;
+                }
+                if let Some(p0) = func.params.first()
+                    && (p0.coerce_kind != TypeCoerceKind::None || p0.default_value.is_some())
+                {
+                    return None;
+                }
+                if let Some(p1) = func.params.get(1)
+                    && (p1.default_value.is_some()
+                        || !matches!(
+                            p1.coerce_kind,
+                            TypeCoerceKind::Bool | TypeCoerceKind::Int | TypeCoerceKind::None
+                        ))
+                {
+                    return None;
+                }
+            } else if !func.params.is_empty() {
+                return None;
+            }
+
+            self.executed_layers += 1;
+            self.max_depth = self.max_depth.max(depth);
+            let player_slot = if self.has_player_param0 {
+                func.params.first().map(|p| p.slot)
+            } else {
+                None
+            };
+            let second_param_slot = if self.has_player_param0 {
+                func.params.get(1).map(|p| p.slot)
+            } else {
+                None
+            };
+
+            for stmt in body {
+                match stmt {
+                    RStmt::Empty => self.bump(1)?,
+                    RStmt::Return(None) => {
+                        self.bump(1)?;
+                        break;
+                    }
+                    RStmt::VarInit {
+                        slot,
+                        coerce_kind,
+                        is_array: false,
+                        init,
+                        ..
+                    } => {
+                        if Some(*slot) == player_slot
+                            || Some(*slot) == second_param_slot
+                            || *coerce_kind == TypeCoerceKind::String
+                        {
+                            return None;
+                        }
+                        if let Some(init_expr) = init
+                            && !Self::is_pure_scalar_literal(init_expr)
+                        {
+                            return None;
+                        }
+                        self.bump(1)?;
+                    }
+                    RStmt::ExprStmt(expr) => {
+                        self.bump(1)?;
+                        match expr {
+                            RExpr::SuperCall { method, args } if *method == self.hook_method_id => {
+                                let args_ok = if args.is_empty() {
+                                    true
+                                } else if self.has_player_param0 && args.len() == 2 {
+                                    matches!(args[0], RExpr::Local(s) if Some(s) == player_slot)
+                                        && matches!(args[1], RExpr::Local(s) if Some(s) == second_param_slot)
+                                } else {
+                                    false
+                                };
+                                if !args_ok {
+                                    return None;
+                                }
+                                self.bump(1)?;
+                                if pos > 0 {
+                                    self.lower_layer(pos - 1, depth + 1)?;
+                                } else {
+                                    let mkind = self
+                                        .method_builtin_by_str
+                                        .get(method.0 as usize)
+                                        .copied()
+                                        .unwrap_or(MethodBuiltinKind::None);
+                                    if mkind != MethodBuiltinKind::None {
+                                        return None;
+                                    }
+                                }
+                            }
+                            RExpr::MethodCall {
+                                object,
+                                method,
+                                args,
+                            } => {
+                                let midx = method.0 as usize;
+                                let mkind = self
+                                    .method_builtin_by_str
+                                    .get(midx)
+                                    .copied()
+                                    .unwrap_or(MethodBuiltinKind::None);
+                                let mflags = self.str_flags.get(midx).copied().unwrap_or(0);
+                                if (mflags & (STR_FLAG_MAY_NEED_LVALS | STR_FLAG_MUTATES_RECV)) != 0
+                                {
+                                    return None;
+                                }
+                                match mkind {
+                                    MethodBuiltinKind::SetDate => {
+                                        let RExpr::MethodCall {
+                                            object: game_expr,
+                                            method: gw_mid,
+                                            args: gw_args,
+                                        } = object.as_ref()
+                                        else {
+                                            return None;
+                                        };
+                                        if !gw_args.is_empty()
+                                            || self
+                                                .method_builtin_by_str
+                                                .get(gw_mid.0 as usize)
+                                                .copied()
+                                                != Some(MethodBuiltinKind::GetWorld)
+                                            || !self.is_pure_global_builtin(
+                                                game_expr,
+                                                GlobalBuiltinKind::GetGame,
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        if args.len() < 5
+                                            || !args.iter().all(Self::is_pure_scalar_literal)
+                                        {
+                                            return None;
+                                        }
+                                        let date = WorldDate::new(
+                                            Self::literal_as_i32(&args[0])?,
+                                            Self::literal_as_i32(&args[1])?,
+                                            Self::literal_as_i32(&args[2])?,
+                                            Self::literal_as_i32(&args[3])?,
+                                            Self::literal_as_i32(&args[4])?,
+                                        );
+                                        self.bump(3)?;
+                                        if date.is_valid() {
+                                            self.ops.push(FastOp::SetDate { date });
+                                        }
+                                    }
+                                    MethodBuiltinKind::SendRpc => {
+                                        if !self.is_pure_global_builtin(
+                                            object,
+                                            GlobalBuiltinKind::GetRpcManager,
+                                        ) {
+                                            return None;
+                                        }
+                                        if args.len() < 2 {
+                                            return None;
+                                        }
+                                        let RExpr::Str(mod_id) = args[0] else {
+                                            return None;
+                                        };
+                                        let RExpr::Str(func_id) = args[1] else {
+                                            return None;
+                                        };
+                                        let mut params = Vec::with_capacity(args.len() - 2);
+                                        for a in &args[2..] {
+                                            params.push(Self::literal_as_fast_param(a)?);
+                                        }
+                                        self.bump(2)?;
+                                        if !self.interner.get(mod_id).is_empty()
+                                            && !self.interner.get(func_id).is_empty()
+                                        {
+                                            self.ops.push(FastOp::SendRpcConst {
+                                                mod_id,
+                                                func_id,
+                                                params,
+                                            });
+                                        }
+                                    }
+                                    MethodBuiltinKind::CreateInInventory
+                                    | MethodBuiltinKind::CreateAttachment => {
+                                        if !self.has_player_param0 || args.len() != 1 {
+                                            return None;
+                                        }
+                                        let RExpr::Str(item_id) = args[0] else {
+                                            return None;
+                                        };
+                                        let RExpr::MethodCall {
+                                            object: p_expr,
+                                            method: gi_mid,
+                                            args: gi_args,
+                                        } = object.as_ref()
+                                        else {
+                                            return None;
+                                        };
+                                        if !gi_args.is_empty()
+                                            || self
+                                                .method_builtin_by_str
+                                                .get(gi_mid.0 as usize)
+                                                .copied()
+                                                != Some(MethodBuiltinKind::GetInventory)
+                                            || !matches!(p_expr.as_ref(), RExpr::Local(s) if Some(*s) == player_slot)
+                                        {
+                                            return None;
+                                        }
+                                        self.needs_builtin_hook_player = true;
+                                        self.uses_static_item = true;
+                                        self.bump(2)?;
+                                        if !self.interner.get(item_id).is_empty() {
+                                            self.ops.push(FastOp::CreateInInventoryStatic {
+                                                item_id,
+                                                is_attachment: mkind
+                                                    == MethodBuiltinKind::CreateAttachment,
+                                            });
+                                        }
+                                    }
+                                    MethodBuiltinKind::InitOffline
+                                    | MethodBuiltinKind::InitOnline => {
+                                        if !args.is_empty()
+                                            || !self.is_pure_global_builtin(
+                                                object,
+                                                GlobalBuiltinKind::GetHive,
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        self.bump(2)?;
+                                        self.ops.push(FastOp::HiveInit {
+                                            online: mkind == MethodBuiltinKind::InitOnline,
+                                        });
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                            RExpr::Call { callee, args } => {
+                                let RExpr::Name(fn_id) = callee.as_ref() else {
+                                    return None;
+                                };
+                                let idx = fn_id.0 as usize;
+                                let flags = self.str_flags.get(idx).copied().unwrap_or(0);
+                                if (flags & (STR_FLAG_ANY_METHOD | STR_FLAG_ANY_GLOBAL_FN)) == 0
+                                    && self.global_builtin_by_str.get(idx).copied()
+                                        == Some(GlobalBuiltinKind::Print)
+                                    && args.len() == 1
+                                    && let RExpr::Str(msg_id) = args[0]
+                                {
+                                    self.bump(1)?;
+                                    self.ops.push(FastOp::PrintConst { msg_id });
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+    }
+
+    if chain.is_empty() {
+        return None;
+    }
+    let mut builder = PlanBuilder {
+        hook_method_id,
+        chain,
+        has_player_param0,
+        functions,
+        global_builtin_by_str,
+        method_builtin_by_str,
+        str_flags,
+        interner,
+        ops: Vec::new(),
+        executed_layers: 0,
+        total_steps: 0,
+        max_depth: 0,
+        needs_builtin_hook_player: false,
+        uses_static_item: false,
+    };
+    builder.lower_layer(chain.len() - 1, 0)?;
+    Some(FastHookPlan {
+        ops: builder.ops,
+        executed_layers: builder.executed_layers,
+        total_steps: builder.total_steps,
+        max_depth: builder.max_depth,
+        needs_builtin_hook_player: builder.needs_builtin_hook_player,
+        uses_static_item: builder.uses_static_item,
     })
 }
 
@@ -1165,7 +1889,7 @@ fn topo_sort_classes(classes: &[ClassInfo]) -> Vec<ClassId> {
     order
 }
 
-fn resolve_typedef_name(name: &str, typedefs: &HashMap<String, TypeRef>) -> String {
+fn resolve_typedef_name(name: &str, typedefs: &FxHashMap<String, TypeRef>) -> String {
     let mut cur = name.to_string();
     for _ in 0..MAX_TYPEDEF_DEPTH {
         if let Some(mapped) = typedefs.get(&cur) {
@@ -1178,13 +1902,13 @@ fn resolve_typedef_name(name: &str, typedefs: &HashMap<String, TypeRef>) -> Stri
 }
 
 fn validate_typedefs_acyclic(
-    typedefs: &HashMap<String, TypeRef>,
+    typedefs: &FxHashMap<String, TypeRef>,
 ) -> Result<(), ScriptCompileError> {
     fn check_type(
         ty: &TypeRef,
-        typedefs: &HashMap<String, TypeRef>,
-        visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
+        typedefs: &FxHashMap<String, TypeRef>,
+        visiting: &mut FxHashSet<String>,
+        visited: &mut FxHashSet<String>,
         depth: usize,
     ) -> Result<(), ScriptCompileError> {
         if depth > MAX_TYPEDEF_DEPTH {
@@ -1213,8 +1937,8 @@ fn validate_typedefs_acyclic(
         Ok(())
     }
 
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut visiting = FxHashSet::default();
+    let mut visited = FxHashSet::default();
     for (alias, target) in typedefs {
         if visited.contains(alias) {
             continue;
@@ -1227,13 +1951,13 @@ fn validate_typedefs_acyclic(
     Ok(())
 }
 
-fn resolve_typedef_type(ty: &TypeRef, typedefs: &HashMap<String, TypeRef>) -> TypeRef {
+fn resolve_typedef_type(ty: &TypeRef, typedefs: &FxHashMap<String, TypeRef>) -> TypeRef {
     resolve_typedef_type_depth(ty, typedefs, 0)
 }
 
 fn resolve_typedef_type_depth(
     ty: &TypeRef,
-    typedefs: &HashMap<String, TypeRef>,
+    typedefs: &FxHashMap<String, TypeRef>,
     depth: usize,
 ) -> TypeRef {
     if depth >= MAX_TYPEDEF_DEPTH {
@@ -1268,8 +1992,8 @@ fn resolve_typedef_type_depth(
 
 fn eval_const_enum_expr(
     expr: &Expr,
-    scoped: &HashMap<(String, String), i64>,
-    unscoped: &HashMap<String, i64>,
+    scoped: &FxHashMap<(String, String), i64>,
+    unscoped: &FxHashMap<String, i64>,
 ) -> i64 {
     match expr {
         Expr::Int(v) => *v,
@@ -1336,26 +2060,39 @@ fn eval_const_enum_expr(
 
 struct FnBinder<'a> {
     interner: &'a mut StringInterner,
-    typedefs: &'a HashMap<String, TypeRef>,
-    scopes: Vec<HashMap<String, u16>>,
+    typedefs: &'a FxHashMap<String, TypeRef>,
+    empty_str_id: StrId,
+    scopes: Vec<FxHashMap<String, u16>>,
     local_types: Vec<Option<String>>,
+    local_coerce_kinds: Vec<TypeCoerceKind>,
     node_count: usize,
 }
 
 impl<'a> FnBinder<'a> {
-    fn new(interner: &'a mut StringInterner, typedefs: &'a HashMap<String, TypeRef>) -> Self {
+    fn new(
+        interner: &'a mut StringInterner,
+        typedefs: &'a FxHashMap<String, TypeRef>,
+        empty_str_id: StrId,
+    ) -> Self {
         Self {
             interner,
             typedefs,
-            scopes: vec![HashMap::new()],
+            empty_str_id,
+            scopes: vec![FxHashMap::default()],
             local_types: Vec::new(),
+            local_coerce_kinds: Vec::new(),
             node_count: 0,
         }
     }
 
     fn declare(&mut self, name: &str, type_name: Option<String>) -> u16 {
         let slot = self.local_types.len() as u16;
+        let coerce = type_name
+            .as_deref()
+            .map(TypeCoerceKind::from_type_name)
+            .unwrap_or(TypeCoerceKind::None);
         self.local_types.push(type_name);
+        self.local_coerce_kinds.push(coerce);
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string(), slot);
         }
@@ -1372,7 +2109,7 @@ impl<'a> FnBinder<'a> {
     }
 
     fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(FxHashMap::default());
     }
 
     fn pop_scope(&mut self) {
@@ -1406,10 +2143,14 @@ impl<'a> FnBinder<'a> {
                     } else {
                         resolved_ty.name.clone()
                     };
+                    let coerce_kind = TypeCoerceKind::from_type_name(&effective_type);
+                    let default_val = coerce_kind.default_val(self.empty_str_id);
                     let slot = self.declare(&d.name, Some(effective_type.clone()));
                     inits.push(RStmt::VarInit {
                         slot,
                         type_name: effective_type,
+                        coerce_kind,
+                        default_val,
                         is_array: d.is_array,
                         array_size,
                         init,
@@ -1614,10 +2355,15 @@ impl<'a> FnBinder<'a> {
                 op: *op,
                 target: Box::new(self.bind_expr(target)),
             },
-            Expr::Cast { ty, expr } => RExpr::Cast {
-                resolved_type: resolve_typedef_type(ty, self.typedefs),
-                expr: Box::new(self.bind_expr(expr)),
-            },
+            Expr::Cast { ty, expr } => {
+                let resolved_type = resolve_typedef_type(ty, self.typedefs);
+                let coerce_kind = TypeCoerceKind::from_type_name(&resolved_type.name);
+                RExpr::Cast {
+                    resolved_type,
+                    coerce_kind,
+                    expr: Box::new(self.bind_expr(expr)),
+                }
+            }
         }
     }
 }
@@ -1625,9 +2371,10 @@ impl<'a> FnBinder<'a> {
 fn bind_standalone_expr(
     expr: &Expr,
     interner: &mut StringInterner,
-    typedefs: &HashMap<String, TypeRef>,
+    typedefs: &FxHashMap<String, TypeRef>,
+    empty_str_id: StrId,
 ) -> RExpr {
-    let mut b = FnBinder::new(interner, typedefs);
+    let mut b = FnBinder::new(interner, typedefs, empty_str_id);
     b.bind_expr(expr)
 }
 
@@ -1637,20 +2384,31 @@ fn bind_function(
     owner_class: Option<ClassId>,
     decl: &FunctionDecl,
     interner: &mut StringInterner,
-    typedefs: &HashMap<String, TypeRef>,
+    typedefs: &FxHashMap<String, TypeRef>,
+    empty_str_id: StrId,
 ) -> ResolvedFunc {
     let name_id = interner.intern(&decl.name);
     let return_type = resolve_typedef_type(&decl.return_type, typedefs);
-    let mut binder = FnBinder::new(interner, typedefs);
+    let ret_coerce = TypeCoerceKind::from_type_name(&return_type.name);
+    let default_ret_val = ret_coerce.default_val(empty_str_id);
+    let mut binder = FnBinder::new(interner, typedefs, empty_str_id);
 
     let mut params = Vec::with_capacity(decl.params.len());
+    let mut has_out_params = false;
     for p in &decl.params {
         let resolved_type = resolve_typedef_type(&p.ty, typedefs);
+        let coerce_kind = TypeCoerceKind::from_type_name(&resolved_type.name);
+        let default_val = coerce_kind.default_val(empty_str_id);
         let default_value = p.default_value.as_ref().map(|e| binder.bind_expr(e));
         let slot = binder.declare(&p.name, Some(resolved_type.name.clone()));
+        if p.modifiers.is_out || p.modifiers.is_inout {
+            has_out_params = true;
+        }
         params.push(ParamMeta {
             slot,
             resolved_type,
+            coerce_kind,
+            default_val,
             is_out: p.modifiers.is_out,
             is_inout: p.modifiers.is_inout,
             default_value,
@@ -1660,6 +2418,7 @@ fn bind_function(
     let body = decl.body.as_ref().map(|stmts| binder.bind_stmts(stmts));
     let local_count = binder.local_types.len();
     let local_types = binder.local_types;
+    let local_coerce_kinds = binder.local_coerce_kinds;
     let node_count = binder.node_count;
 
     ResolvedFunc {
@@ -1671,9 +2430,13 @@ fn bind_function(
         kind: decl.kind,
         is_proto: decl.modifiers.is_proto || decl.modifiers.is_native || decl.modifiers.is_external,
         return_type,
+        ret_coerce,
+        default_ret_val,
+        has_out_params,
         params,
         local_count,
         local_types,
+        local_coerce_kinds,
         body,
         node_count,
     }
@@ -1702,13 +2465,31 @@ enum Flow {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CallFrameContext {
-    this_val: Val,
-    this_class: Option<ClassId>,
-    defining_class: Option<ClassId>,
-    active_chain_class: Option<ClassId>,
-    active_method: Option<StrId>,
-    active_layer_pos: usize,
+pub(crate) struct CallFrameContext<'a> {
+    pub(crate) this_val: Val,
+    pub(crate) this_class: Option<ClassId>,
+    pub(crate) defining_class: Option<ClassId>,
+    pub(crate) active_chain_class: Option<ClassId>,
+    pub(crate) active_chain: &'a [FuncId],
+    pub(crate) active_method: Option<StrId>,
+    pub(crate) active_layer_pos: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameEnv<'a> {
+    pub(crate) local_base: usize,
+    pub(crate) local_types: &'a [Option<String>],
+    pub(crate) local_coerce_kinds: &'a [TypeCoerceKind],
+    pub(crate) frame: CallFrameContext<'a>,
+    pub(crate) depth: usize,
+}
+
+pub(crate) struct ExecEnv<'a, 'b> {
+    pub(crate) program: &'a RuntimeProgram,
+    pub(crate) interner: &'a StringInterner,
+    pub(crate) ctx: &'b mut VmExecContext,
+    pub(crate) steps_used: u32,
+    pub(crate) layers_run: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1734,10 +2515,15 @@ pub struct VmCore {
     pub max_dyn_strs: usize,
     pub max_dyn_str_bytes: usize,
     dyn_str_limit_error: Option<(usize, usize)>,
-    locals_pool: Vec<Vec<Val>>,
+    /// Flat contiguous register window for all live call frames (scanned directly by GC).
+    locals_stack: Vec<Val>,
+    active_frames: usize,
+    /// Reusable LValue scratch pool used only on calls whose callee may inspect `arg_lvalues`.
+    lvals_pool: Vec<Vec<Option<LValue>>>,
     pub global_slots: Vec<Val>,
     pub static_slots: Vec<Val>,
     pub mission_instance: Option<ObjId>,
+    mission_class: Option<ClassId>,
     pub hook_player_obj: Option<ObjId>,
     pub hook_identity_obj: Option<ObjId>,
     pub players: Vec<ObjId>,
@@ -1746,9 +2532,6 @@ pub struct VmCore {
     pub rpc_handlers: Vec<RegisteredRpc>,
     /// Active temporary roots (this, in-flight call args / array lit elements / dynamic strings).
     active_roots: Vec<GcRoot>,
-    /// Per-call-frame local variable ObjId / DynStr roots so GC tracks every live local across all frames.
-    frame_local_roots: Vec<Vec<Option<GcRoot>>>,
-    frame_roots_pool: Vec<Vec<Option<GcRoot>>>,
 }
 
 impl Default for VmCore {
@@ -1775,10 +2558,13 @@ impl VmCore {
             max_dyn_strs: DEFAULT_MAX_DYN_STRS,
             max_dyn_str_bytes: DEFAULT_MAX_DYN_STR_BYTES,
             dyn_str_limit_error: None,
-            locals_pool: Vec::with_capacity(8),
+            locals_stack: Vec::with_capacity(64),
+            active_frames: 0,
+            lvals_pool: Vec::new(),
             global_slots: Vec::new(),
             static_slots: Vec::new(),
             mission_instance: None,
+            mission_class: None,
             hook_player_obj: None,
             hook_identity_obj: None,
             players: Vec::new(),
@@ -1786,8 +2572,6 @@ impl VmCore {
             call_queue: Vec::new(),
             rpc_handlers: Vec::new(),
             active_roots: Vec::with_capacity(32),
-            frame_local_roots: Vec::with_capacity(8),
-            frame_roots_pool: Vec::with_capacity(8),
         }
     }
 
@@ -1801,9 +2585,12 @@ impl VmCore {
         self.live_dyn_strs = 0;
         self.live_dyn_str_bytes = 0;
         self.dyn_str_limit_error = None;
+        self.locals_stack.clear();
+        self.active_frames = 0;
         self.global_slots.clear();
         self.static_slots.clear();
         self.mission_instance = None;
+        self.mission_class = None;
         self.hook_player_obj = None;
         self.hook_identity_obj = None;
         self.players.clear();
@@ -1811,39 +2598,20 @@ impl VmCore {
         self.call_queue.clear();
         self.rpc_handlers.clear();
         self.active_roots.clear();
-        self.frame_local_roots.clear();
     }
 
-    #[inline]
-    fn push_frame_roots(&mut self, local_count: usize) {
-        let mut r = self.frame_roots_pool.pop().unwrap_or_default();
-        r.clear();
-        r.resize(local_count, None);
-        self.frame_local_roots.push(r);
+    #[inline(always)]
+    fn get_local(&self, local_base: usize, slot: u16) -> Val {
+        self.locals_stack
+            .get(local_base + usize::from(slot))
+            .copied()
+            .unwrap_or(Val::Null)
     }
 
-    #[inline]
-    fn pop_frame_roots(&mut self) {
-        if let Some(mut r) = self.frame_local_roots.pop() {
-            r.clear();
-            self.frame_roots_pool.push(r);
-        }
-    }
-
-    #[inline]
-    fn set_local_root(&mut self, slot: u16, val: Val) {
-        if let Some(top) = self.frame_local_roots.last_mut()
-            && let Some(cell) = top.get_mut(usize::from(slot))
-        {
-            *cell = match val {
-                Val::Obj(id) | Val::Builtin(BuiltinRef::Inventory(Some(id))) => {
-                    Some(GcRoot::Obj(id))
-                }
-                Val::DynStr(idx) | Val::Builtin(BuiltinRef::DynItem(idx)) => {
-                    Some(GcRoot::DynStr(idx))
-                }
-                _ => None,
-            };
+    #[inline(always)]
+    fn set_local(&mut self, local_base: usize, slot: u16, val: Val) {
+        if let Some(cell) = self.locals_stack.get_mut(local_base + usize::from(slot)) {
+            *cell = val;
         }
     }
 
@@ -1937,11 +2705,32 @@ impl VmCore {
         Val::DynStr(self.alloc_dyn_str_idx(s))
     }
 
+    #[inline]
     pub fn get_str<'a>(&'a self, val: Val, interner: &'a StringInterner) -> Option<&'a str> {
         match val {
             Val::StaticStr(id) => Some(interner.get(id)),
             Val::DynStr(idx) => self.get_dyn_str(idx),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn val_to_cow_str<'a>(
+        &'a self,
+        val: Val,
+        interner: &'a StringInterner,
+        program: &'a RuntimeProgram,
+    ) -> Cow<'a, str> {
+        match val {
+            Val::StaticStr(id) => Cow::Borrowed(interner.get(id)),
+            Val::DynStr(idx) => Cow::Borrowed(self.get_dyn_str(idx).unwrap_or("")),
+            Val::Builtin(BuiltinRef::StaticItem(id)) => Cow::Borrowed(interner.get(id)),
+            Val::Builtin(BuiltinRef::DynItem(idx)) => {
+                Cow::Borrowed(self.get_dyn_str(idx).unwrap_or(""))
+            }
+            Val::Null => Cow::Borrowed(""),
+            Val::Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
+            _ => Cow::Owned(self.val_to_string(val, interner, program)),
         }
     }
 
@@ -2179,17 +2968,8 @@ impl VmCore {
                 }
             }
         }
-        for frame_roots in &self.frame_local_roots {
-            for root in frame_roots.iter().flatten() {
-                match *root {
-                    GcRoot::Obj(id) => worklist.push(id),
-                    GcRoot::DynStr(idx) => {
-                        if let Some(slot) = marked_strs.get_mut(idx as usize) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
+        for &v in &self.locals_stack {
+            push_val(v, &mut worklist, &mut marked_strs);
         }
         for sc in &self.call_queue {
             if let Some(id) = sc.target {
@@ -2291,6 +3071,7 @@ impl VmCore {
         }
     }
 
+    #[inline]
     pub fn ensure_initialized(
         &mut self,
         program: &RuntimeProgram,
@@ -2300,68 +3081,94 @@ impl VmCore {
         if self.bound_program_id == Some(program.program_id) {
             return Ok(());
         }
+        self.initialize_for_program(program, interner, ctx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn initialize_for_program(
+        &mut self,
+        program: &RuntimeProgram,
+        interner: &StringInterner,
+        ctx: &mut VmExecContext,
+    ) -> Result<(), VmExecError> {
         self.reset_for_program(program.program_id);
         self.global_slots = vec![Val::Null; program.global_vars.len()];
         self.static_slots = vec![Val::Null; program.static_fields.len()];
 
         // Initialize globals & statics
-        let mut init_steps = 0u32;
-        let mut init_layers = 0usize;
-        let dummy_frame = CallFrameContext {
-            this_val: Val::Null,
-            this_class: None,
-            defining_class: None,
-            active_chain_class: None,
-            active_method: None,
-            active_layer_pos: 0,
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: 0,
+            layers_run: 0,
         };
-        let empty_types: Vec<Option<String>> = Vec::new();
-        let mut empty_locals: Vec<Val> = Vec::new();
+        let dummy_fenv = FrameEnv {
+            local_base: self.locals_stack.len(),
+            local_types: &[],
+            local_coerce_kinds: &[],
+            frame: CallFrameContext {
+                this_val: Val::Null,
+                this_class: None,
+                defining_class: None,
+                active_chain_class: None,
+                active_chain: &[],
+                active_method: None,
+                active_layer_pos: 0,
+            },
+            depth: 0,
+        };
 
         for gv in &program.global_vars {
             let val = if let Some(ref init_expr) = gv.init {
-                let raw = self.eval_expr(
-                    init_expr,
-                    &mut empty_locals,
-                    &empty_types,
-                    dummy_frame,
-                    program,
-                    interner,
-                    0,
-                    &mut init_steps,
-                    &mut init_layers,
-                    ctx,
-                )?;
-                self.coerce_for_type(raw, &gv.resolved_type.name, interner)
+                let raw = self.eval_expr(init_expr, &dummy_fenv, &mut env)?;
+                self.coerce_for_kind(raw, gv.coerce_kind, interner, program.empty_str_id)
             } else {
-                default_val_for_type(&gv.resolved_type.name, interner)
+                gv.default_val
             };
             self.global_slots[gv.slot] = val;
         }
         for sf in &program.static_fields {
             let val = if let Some(ref init_expr) = sf.init {
-                let raw = self.eval_expr(
-                    init_expr,
-                    &mut empty_locals,
-                    &empty_types,
-                    dummy_frame,
-                    program,
-                    interner,
-                    0,
-                    &mut init_steps,
-                    &mut init_layers,
-                    ctx,
-                )?;
-                self.coerce_for_type(raw, &sf.resolved_type.name, interner)
+                let raw = self.eval_expr(init_expr, &dummy_fenv, &mut env)?;
+                self.coerce_for_kind(raw, sf.coerce_kind, interner, program.empty_str_id)
             } else {
-                default_val_for_type(&sf.resolved_type.name, interner)
+                sf.default_val
             };
             self.static_slots[sf.slot] = val;
         }
         Ok(())
     }
 
+    #[inline]
     pub fn ensure_mission_instance(
+        &mut self,
+        program: &RuntimeProgram,
+        interner: &StringInterner,
+        mission_path: &str,
+        ctx: &mut VmExecContext,
+        steps_used: &mut u32,
+        layers_run: &mut usize,
+    ) -> Result<ObjId, VmExecError> {
+        if self.bound_program_id == Some(program.program_id)
+            && let Some(id) = self.mission_instance
+        {
+            return Ok(id);
+        }
+        self.ensure_mission_instance_slow(
+            program,
+            interner,
+            mission_path,
+            ctx,
+            steps_used,
+            layers_run,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_mission_instance_slow(
         &mut self,
         program: &RuntimeProgram,
         interner: &StringInterner,
@@ -2374,43 +3181,64 @@ impl VmCore {
         if let Some(id) = self.mission_instance {
             return Ok(id);
         }
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: *steps_used,
+            layers_run: *layers_run,
+        };
         if let Some(ccm_fn) = program.create_custom_mission_fn {
+            let root_mark = self.active_roots.len();
             let path_val = self.push_dyn_str(mission_path.to_string());
-            let ret = self.exec_func_by_id(
+            self.pin_val(path_val);
+            let ret = self.exec_func_inner(
                 ccm_fn,
                 &[path_val],
+                &[],
+                None,
                 Val::Null,
                 None,
                 None,
+                &[],
                 None,
                 0,
-                program,
-                interner,
                 0,
-                steps_used,
-                layers_run,
-                ctx,
-            )?;
-            if let Val::Obj(oid) = ret {
+                &mut env,
+            );
+            self.active_roots.truncate(root_mark);
+            *steps_used = env.steps_used;
+            *layers_run = env.layers_run;
+            if let Val::Obj(oid) = ret? {
                 self.mission_instance = Some(oid);
+                self.mission_class = self.val_runtime_class(Val::Obj(oid), program);
                 return Ok(oid);
             }
         }
-        let oid = self.instantiate_class(
-            program.mission_class,
-            &[],
-            program,
-            interner,
-            0,
-            steps_used,
-            layers_run,
-            ctx,
-        )?;
+        let oid = self.instantiate_class_inner(program.mission_class, &[], 0, &mut env)?;
+        *steps_used = env.steps_used;
+        *layers_run = env.layers_run;
         self.mission_instance = Some(oid);
+        self.mission_class = Some(program.mission_class);
         Ok(oid)
     }
 
+    #[inline]
     pub fn ensure_hook_player(
+        &mut self,
+        program: &RuntimeProgram,
+        interner: &StringInterner,
+        ctx: &mut VmExecContext,
+    ) -> Result<Val, VmExecError> {
+        if self.hook_player_obj.is_none() && !program.player_base_has_script {
+            return Ok(Val::Builtin(BuiltinRef::HookPlayer));
+        }
+        self.ensure_hook_player_slow(program, interner, ctx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_hook_player_slow(
         &mut self,
         program: &RuntimeProgram,
         interner: &StringInterner,
@@ -2425,7 +3253,7 @@ impl VmCore {
             return Ok(Val::Obj(pid));
         }
         let pb_cls = &program.classes[program.builtins.player_base.0 as usize];
-        if !pb_cls.has_script_fields && !pb_cls.has_script_methods {
+        if !program.player_base_has_script {
             return Ok(Val::Builtin(BuiltinRef::HookPlayer));
         }
         let ident_id = if let Some(iid) = self.hook_identity_obj {
@@ -2453,11 +3281,7 @@ impl VmCore {
             self.hook_identity_obj = Some(id);
             id
         };
-        let field_count = pb_cls.fields.len();
-        let mut fields = vec![Val::Null; field_count];
-        for (idx, f) in pb_cls.fields.iter().enumerate() {
-            fields[idx] = default_val_for_type(&f.resolved_type.name, interner);
-        }
+        let fields = pb_cls.default_field_vals.clone();
         let pid = self.alloc_obj(HeapObject::GameEntity(GameEntityObj {
             class_id: program.builtins.player_base,
             classname: "SurvivorM_Mirek".to_string(),
@@ -2492,20 +3316,15 @@ impl VmCore {
         if !cls.has_script_fields && cls.constructors.is_empty() {
             return Ok(());
         }
-        let mut init_steps = 0u32;
-        let mut init_layers = 0usize;
-        self.pin_obj(oid);
-        let res = self.init_instance_fields_and_ctors(
-            oid,
-            class_id,
-            &[],
+        let mut env = ExecEnv {
             program,
             interner,
-            0,
-            &mut init_steps,
-            &mut init_layers,
             ctx,
-        );
+            steps_used: 0,
+            layers_run: 0,
+        };
+        self.pin_obj(oid);
+        let res = self.init_instance_fields_and_ctors(oid, class_id, &[], 0, &mut env);
         self.active_roots.pop();
         res
     }
@@ -2520,6 +3339,7 @@ impl VmCore {
         self.ensure_initialized(program, interner, ctx)?;
         self.dyn_str_limit_error = None;
         self.mission_instance = None;
+        self.mission_class = None;
         self.telemetry.hooks_executed += 1;
         let mut steps_used = 0u32;
         let mut layers_run = 0usize;
@@ -2665,26 +3485,98 @@ impl VmCore {
         };
 
         self.telemetry.hooks_executed += 1;
-        let mut steps_used = 0u32;
-        let mut layers_run = 0usize;
-        let res = self.exec_func_by_id(
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: 0,
+            layers_run: 0,
+        };
+        let res = self.exec_func_inner(
             top_fn,
             &[],
+            &[],
+            None,
             Val::Null,
             None,
             None,
+            &[],
             Some(main_id),
             0,
-            program,
-            interner,
             0,
-            &mut steps_used,
-            &mut layers_run,
-            ctx,
+            &mut env,
         );
+        let (layers_run, steps_used) = (env.layers_run, env.steps_used);
         self.finalize_outcome(res.map(|_| ()), layers_run, steps_used)
     }
 
+    #[inline]
+    fn exec_fast_hook_plan(
+        &mut self,
+        plan: &FastHookPlan,
+        interner: &StringInterner,
+        ctx: &mut VmExecContext,
+    ) -> VmHookOutcome {
+        for op in &plan.ops {
+            match op {
+                FastOp::SetDate { date } => {
+                    ctx.world_date = *date;
+                    ctx.date_changed = true;
+                }
+                FastOp::SendRpcConst {
+                    mod_id,
+                    func_id,
+                    params,
+                } => {
+                    let mut out = Vec::with_capacity(params.len());
+                    for p in params {
+                        out.push(match p {
+                            FastConstParam::Bool(b) => ModParamValue::Bool(*b),
+                            FastConstParam::Int(i) => ModParamValue::Int(*i),
+                            FastConstParam::Float(f) => ModParamValue::Float(*f),
+                            FastConstParam::Str(id) => {
+                                ModParamValue::Str(interner.get(*id).to_owned())
+                            }
+                            FastConstParam::Vec3(v) => ModParamValue::Vec3(*v),
+                        });
+                    }
+                    ctx.emitted_cf_rpcs.push(CfRpcCall {
+                        mod_name: interner.get(*mod_id).to_owned(),
+                        func_name: interner.get(*func_id).to_owned(),
+                        params: out,
+                    });
+                }
+                FastOp::CreateInInventoryStatic {
+                    item_id,
+                    is_attachment,
+                } => {
+                    let name = interner.get(*item_id);
+                    if *is_attachment {
+                        ctx.player_attachments
+                            .push((name.to_owned(), name.to_owned()));
+                    } else {
+                        ctx.starting_inventory.push(name.to_owned());
+                    }
+                }
+                FastOp::HiveInit { online } => {
+                    ctx.hive_initialized = true;
+                    ctx.hive_online = *online;
+                }
+                FastOp::PrintConst { msg_id } => {
+                    ctx.print_log.push(interner.get(*msg_id).to_owned());
+                }
+            }
+        }
+        self.telemetry.hooks_executed += 1;
+        self.telemetry.steps_executed += u64::from(plan.total_steps);
+        self.maybe_post_hook_gc();
+        VmHookOutcome {
+            executed_layers: plan.executed_layers,
+            steps_used: plan.total_steps,
+        }
+    }
+
+    #[inline]
     pub fn run_mission_hook(
         &mut self,
         program: &RuntimeProgram,
@@ -2693,98 +3585,363 @@ impl VmCore {
         explicit_args: Option<&[Val]>,
         ctx: &mut VmExecContext,
     ) -> Result<VmHookOutcome, VmExecError> {
-        self.ensure_initialized(program, interner, ctx)?;
-        self.dyn_str_limit_error = None;
-        let mut init_steps = 0u32;
-        let mut init_layers = 0usize;
-        let mission_obj = self.ensure_mission_instance(
-            program,
-            interner,
-            "mpmissions\\dayzOffline.chernarusplus",
-            ctx,
-            &mut init_steps,
-            &mut init_layers,
-        )?;
-        let mission_cls = self
-            .val_runtime_class(Val::Obj(mission_obj), program)
-            .unwrap_or(program.mission_class);
+        if self.dyn_str_limit_error.is_some() {
+            self.dyn_str_limit_error = None;
+        }
+        if self.bound_program_id == Some(program.program_id)
+            && self.mission_instance.is_some()
+            && self.mission_class == Some(program.mission_class)
+            && explicit_args.is_none()
+        {
+            let hot_entry: Option<&HotHookEntry> = match method_name.len() {
+                6 if method_name == "OnInit" => match program.hot_hooks.on_init.as_ref() {
+                    Some(h) => Some(h),
+                    None => {
+                        return Ok(VmHookOutcome {
+                            executed_layers: 0,
+                            steps_used: 0,
+                        });
+                    }
+                },
+                18 if method_name == "StartingEquipSetup" => {
+                    match program.hot_hooks.starting_equip_setup.as_ref() {
+                        Some(h) => Some(h),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    }
+                }
+                8 if method_name == "OnUpdate" => match program.hot_hooks.on_update.as_ref() {
+                    Some(h) => Some(h),
+                    None => {
+                        return Ok(VmHookOutcome {
+                            executed_layers: 0,
+                            steps_used: 0,
+                        });
+                    }
+                },
+                13 if method_name == "OnClientReady" => {
+                    match program.hot_hooks.on_client_ready.as_ref() {
+                        Some(h) => Some(h),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    }
+                }
+                20 if method_name == "OnClientDisconnected" => {
+                    match program.hot_hooks.on_client_disconnected.as_ref() {
+                        Some(h) => Some(h),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    }
+                }
+                15 if method_name == "CreateCharacter" => {
+                    match program.hot_hooks.create_character.as_ref() {
+                        Some(h) => Some(h),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    }
+                }
+                7 if method_name == "OnEvent" => match program.hot_hooks.on_event.as_ref() {
+                    Some(h) => Some(h),
+                    None => {
+                        return Ok(VmHookOutcome {
+                            executed_layers: 0,
+                            steps_used: 0,
+                        });
+                    }
+                },
+                _ => None,
+            };
+            if let Some(h) = hot_entry
+                && let Some(ref plan) = h.fast_plan
+                && plan.total_steps <= self.max_steps
+                && plan.max_depth < self.max_call_depth
+                && (!plan.needs_builtin_hook_player
+                    || (self.hook_player_obj.is_none() && !program.player_base_has_script))
+                && (!plan.uses_static_item || !program.item_base_has_script)
+            {
+                return Ok(self.exec_fast_hook_plan(plan, interner, ctx));
+            }
+        }
+        self.run_mission_hook_general(program, interner, method_name, explicit_args, ctx)
+    }
 
-        let Some(mid) = interner.get_id(method_name) else {
-            return Ok(VmHookOutcome {
-                executed_layers: 0,
-                steps_used: 0,
-            });
-        };
-        let chain = program.resolve_method_chain(mission_cls, mid);
-        if chain.is_empty() {
-            return Ok(VmHookOutcome {
-                executed_layers: 0,
-                steps_used: 0,
-            });
+    fn run_mission_hook_general(
+        &mut self,
+        program: &RuntimeProgram,
+        interner: &StringInterner,
+        method_name: &str,
+        explicit_args: Option<&[Val]>,
+        ctx: &mut VmExecContext,
+    ) -> Result<VmHookOutcome, VmExecError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum HotMissionHook {
+            OnInit,
+            StartingEquipSetup,
+            OnClientReady,
+            OnClientDisconnected,
+            OnUpdate,
+            CreateCharacter,
+            OnEvent,
+            Other,
         }
 
+        #[inline]
+        fn classify_hook_icase(method_name: &str) -> HotMissionHook {
+            if method_name.eq_ignore_ascii_case("StartingEquipSetup") {
+                HotMissionHook::StartingEquipSetup
+            } else if method_name.eq_ignore_ascii_case("OnClientReady") {
+                HotMissionHook::OnClientReady
+            } else if method_name.eq_ignore_ascii_case("OnClientDisconnected") {
+                HotMissionHook::OnClientDisconnected
+            } else if method_name.eq_ignore_ascii_case("OnUpdate") {
+                HotMissionHook::OnUpdate
+            } else if method_name.eq_ignore_ascii_case("CreateCharacter") {
+                HotMissionHook::CreateCharacter
+            } else {
+                HotMissionHook::Other
+            }
+        }
+
+        self.ensure_initialized(program, interner, ctx)?;
+        let mission_obj = if let Some(id) = self.mission_instance {
+            id
+        } else {
+            let mut init_steps = 0u32;
+            let mut init_layers = 0usize;
+            self.ensure_mission_instance_slow(
+                program,
+                interner,
+                "mpmissions\\dayzOffline.chernarusplus",
+                ctx,
+                &mut init_steps,
+                &mut init_layers,
+            )?
+        };
+        let mission_cls = self.mission_class.unwrap_or(program.mission_class);
+
+        let (mid, chain, hook_kind): (StrId, &[FuncId], HotMissionHook) =
+            if mission_cls == program.mission_class {
+                match method_name.len() {
+                    6 if method_name == "OnInit" => match program.hot_hooks.on_init.as_ref() {
+                        Some(h) => (h.method_id, h.chain.as_slice(), HotMissionHook::OnInit),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    },
+                    18 if method_name == "StartingEquipSetup" => {
+                        match program.hot_hooks.starting_equip_setup.as_ref() {
+                            Some(h) => (
+                                h.method_id,
+                                h.chain.as_slice(),
+                                HotMissionHook::StartingEquipSetup,
+                            ),
+                            None => {
+                                return Ok(VmHookOutcome {
+                                    executed_layers: 0,
+                                    steps_used: 0,
+                                });
+                            }
+                        }
+                    }
+                    8 if method_name == "OnUpdate" => match program.hot_hooks.on_update.as_ref() {
+                        Some(h) => (h.method_id, h.chain.as_slice(), HotMissionHook::OnUpdate),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    },
+                    13 if method_name == "OnClientReady" => {
+                        match program.hot_hooks.on_client_ready.as_ref() {
+                            Some(h) => (
+                                h.method_id,
+                                h.chain.as_slice(),
+                                HotMissionHook::OnClientReady,
+                            ),
+                            None => {
+                                return Ok(VmHookOutcome {
+                                    executed_layers: 0,
+                                    steps_used: 0,
+                                });
+                            }
+                        }
+                    }
+                    20 if method_name == "OnClientDisconnected" => {
+                        match program.hot_hooks.on_client_disconnected.as_ref() {
+                            Some(h) => (
+                                h.method_id,
+                                h.chain.as_slice(),
+                                HotMissionHook::OnClientDisconnected,
+                            ),
+                            None => {
+                                return Ok(VmHookOutcome {
+                                    executed_layers: 0,
+                                    steps_used: 0,
+                                });
+                            }
+                        }
+                    }
+                    15 if method_name == "CreateCharacter" => {
+                        match program.hot_hooks.create_character.as_ref() {
+                            Some(h) => (
+                                h.method_id,
+                                h.chain.as_slice(),
+                                HotMissionHook::CreateCharacter,
+                            ),
+                            None => {
+                                return Ok(VmHookOutcome {
+                                    executed_layers: 0,
+                                    steps_used: 0,
+                                });
+                            }
+                        }
+                    }
+                    7 if method_name == "OnEvent" => match program.hot_hooks.on_event.as_ref() {
+                        Some(h) => (h.method_id, h.chain.as_slice(), HotMissionHook::OnEvent),
+                        None => {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                    },
+                    _ => {
+                        let Some(mid) = interner.get_id(method_name) else {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        };
+                        let chain = program.resolve_method_chain(mission_cls, mid);
+                        if chain.is_empty() {
+                            return Ok(VmHookOutcome {
+                                executed_layers: 0,
+                                steps_used: 0,
+                            });
+                        }
+                        (mid, chain, classify_hook_icase(method_name))
+                    }
+                }
+            } else {
+                let Some(mid) = interner.get_id(method_name) else {
+                    return Ok(VmHookOutcome {
+                        executed_layers: 0,
+                        steps_used: 0,
+                    });
+                };
+                let chain = program.resolve_method_chain(mission_cls, mid);
+                if chain.is_empty() {
+                    return Ok(VmHookOutcome {
+                        executed_layers: 0,
+                        steps_used: 0,
+                    });
+                }
+                (mid, chain, classify_hook_icase(method_name))
+            };
+
         let mut default_args_buf = [Val::Null; 4];
+        let mut disconnect_root_mark: Option<usize> = None;
         let args: &[Val] = if let Some(a) = explicit_args {
             a
-        } else if method_name.eq_ignore_ascii_case("StartingEquipSetup") {
-            let player = self.ensure_hook_player(program, interner, ctx)?;
-            default_args_buf[0] = player;
-            default_args_buf[1] = Val::Bool(false);
-            &default_args_buf[..2]
-        } else if method_name.eq_ignore_ascii_case("OnClientReady") {
-            let player = self.ensure_hook_player(program, interner, ctx)?;
-            default_args_buf[0] = self
-                .hook_identity_obj
-                .map(Val::Obj)
-                .unwrap_or(Val::Builtin(BuiltinRef::HookIdentity));
-            default_args_buf[1] = player;
-            &default_args_buf[..2]
-        } else if method_name.eq_ignore_ascii_case("OnClientDisconnected") {
-            let player = self.ensure_hook_player(program, interner, ctx)?;
-            let uid_val = self.push_dyn_str(ctx.player_uid.clone());
-            default_args_buf[0] = self
-                .hook_identity_obj
-                .map(Val::Obj)
-                .unwrap_or(Val::Builtin(BuiltinRef::HookIdentity));
-            default_args_buf[1] = player;
-            default_args_buf[2] = uid_val;
-            default_args_buf[3] = Val::Int(15);
-            &default_args_buf[..4]
-        } else if method_name.eq_ignore_ascii_case("OnUpdate") {
-            default_args_buf[0] = Val::Float(0.033);
-            &default_args_buf[..1]
         } else {
-            &[]
+            match hook_kind {
+                HotMissionHook::StartingEquipSetup => {
+                    let player = self.ensure_hook_player(program, interner, ctx)?;
+                    default_args_buf[0] = player;
+                    default_args_buf[1] = Val::Bool(false);
+                    &default_args_buf[..2]
+                }
+                HotMissionHook::OnInit
+                | HotMissionHook::CreateCharacter
+                | HotMissionHook::OnEvent
+                | HotMissionHook::Other => &[],
+                HotMissionHook::OnUpdate => {
+                    default_args_buf[0] = Val::Float(0.033);
+                    &default_args_buf[..1]
+                }
+                HotMissionHook::OnClientReady => {
+                    let player = self.ensure_hook_player(program, interner, ctx)?;
+                    default_args_buf[0] = self
+                        .hook_identity_obj
+                        .map(Val::Obj)
+                        .unwrap_or(Val::Builtin(BuiltinRef::HookIdentity));
+                    default_args_buf[1] = player;
+                    &default_args_buf[..2]
+                }
+                HotMissionHook::OnClientDisconnected => {
+                    let player = self.ensure_hook_player(program, interner, ctx)?;
+                    let mark = self.active_roots.len();
+                    let uid_val = self.push_dyn_str(ctx.player_uid.clone());
+                    self.pin_val(uid_val);
+                    disconnect_root_mark = Some(mark);
+                    default_args_buf[0] = self
+                        .hook_identity_obj
+                        .map(Val::Obj)
+                        .unwrap_or(Val::Builtin(BuiltinRef::HookIdentity));
+                    default_args_buf[1] = player;
+                    default_args_buf[2] = uid_val;
+                    default_args_buf[3] = Val::Int(15);
+                    &default_args_buf[..4]
+                }
+            }
         };
 
         self.telemetry.hooks_executed += 1;
-        let mut steps_used = 0u32;
-        let mut layers_run = 0usize;
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: 0,
+            layers_run: 0,
+        };
         let top_pos = chain.len() - 1;
         let top_fn = chain[top_pos];
-        let res = self.exec_func_by_id(
+        let res = self.exec_func_inner(
             top_fn,
             args,
+            &[],
+            None,
             Val::Obj(mission_obj),
             Some(mission_cls),
             Some(mission_cls),
+            chain,
             Some(mid),
             top_pos,
-            program,
-            interner,
             0,
-            &mut steps_used,
-            &mut layers_run,
-            ctx,
+            &mut env,
         );
-        if let Ok(Val::Obj(ret_oid)) = res
-            && method_name.eq_ignore_ascii_case("CreateCharacter")
+        if let Some(mark) = disconnect_root_mark {
+            self.active_roots.truncate(mark);
+        }
+        if hook_kind == HotMissionHook::CreateCharacter
+            && let Ok(Val::Obj(ret_oid)) = res
         {
             self.hook_player_obj = Some(ret_oid);
             if !self.players.contains(&ret_oid) {
                 self.players.push(ret_oid);
             }
         }
+        let (layers_run, steps_used) = (env.layers_run, env.steps_used);
         self.finalize_outcome(res.map(|_| ()), layers_run, steps_used)
     }
 
@@ -2833,23 +3990,28 @@ impl VmCore {
             val_args.push(v);
         }
         self.telemetry.hooks_executed += 1;
-        let mut steps_used = 0u32;
-        let mut layers_run = 0usize;
-        let mut res = self.exec_func_by_id(
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: 0,
+            layers_run: 0,
+        };
+        let mut res = self.exec_func_inner(
             top_fn,
             &val_args,
+            &[],
+            None,
             Val::Null,
             None,
             None,
+            &[],
             Some(fid),
             0,
-            program,
-            interner,
             0,
-            &mut steps_used,
-            &mut layers_run,
-            ctx,
+            &mut env,
         );
+        let (layers_run, steps_used) = (env.layers_run, env.steps_used);
         self.active_roots.truncate(root_mark);
         if let Some((used, limit)) = self.dyn_str_limit_error.take()
             && res.is_ok()
@@ -2913,8 +4075,13 @@ impl VmCore {
         }
 
         let root_mark = self.active_roots.len();
-        let mut steps_used = 0u32;
-        let mut layers_run = 0usize;
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: 0,
+            layers_run: 0,
+        };
         let exec_res = (|| -> Result<(), VmExecError> {
             let sender_obj = self.alloc_obj(HeapObject::Identity(IdentityObj {
                 uid: sender_uid.to_string(),
@@ -2940,16 +4107,19 @@ impl VmCore {
 
                 let maybe_fn = if let Some(cid) = target_cls {
                     let chain = program.resolve_method_chain(cid, handler.method_name);
-                    chain.last().copied().map(|fid| (fid, Some(cid), chain.len() - 1))
+                    chain
+                        .last()
+                        .copied()
+                        .map(|fid| (fid, Some(cid), chain, chain.len() - 1))
                 } else {
                     program
                         .global_functions
                         .get(&handler.method_name)
                         .and_then(|c| c.last().copied())
-                        .map(|fid| (fid, None, 0))
+                        .map(|fid| (fid, None, [].as_slice(), 0))
                 };
 
-                let Some((fid, chain_cls, layer_pos)) = maybe_fn else {
+                let Some((fid, chain_cls, active_chain, layer_pos)) = maybe_fn else {
                     continue;
                 };
                 let handler_mark = self.active_roots.len();
@@ -2988,26 +4158,26 @@ impl VmCore {
                     out
                 };
 
-                let res = self.exec_func_by_id(
+                let res = self.exec_func_inner(
                     fid,
                     &call_args,
+                    &[],
+                    None,
                     target_val,
                     target_cls,
                     chain_cls,
+                    active_chain,
                     Some(handler.method_name),
                     layer_pos,
-                    program,
-                    interner,
                     0,
-                    &mut steps_used,
-                    &mut layers_run,
-                    ctx,
+                    &mut env,
                 );
                 self.active_roots.truncate(handler_mark);
                 res?;
             }
             Ok(())
         })();
+        let (layers_run, steps_used) = (env.layers_run, env.steps_used);
         self.active_roots.truncate(root_mark);
         self.finalize_outcome(exec_res, layers_run, steps_used)
     }
@@ -3054,8 +4224,13 @@ impl VmCore {
         }
 
         self.telemetry.hooks_executed += 1;
-        let mut steps_used = 0u32;
-        let mut layers_run = 0usize;
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: 0,
+            layers_run: 0,
+        };
 
         let root_mark = self.active_roots.len();
         for call in &due {
@@ -3076,58 +4251,59 @@ impl VmCore {
                 if let Some(cid) = target_cls {
                     let chain = program.resolve_method_chain(cid, call.method_name);
                     if let Some(&fid) = chain.last() {
-                        self.exec_func_by_id(
+                        self.exec_func_inner(
                             fid,
                             &call.args,
+                            &[],
+                            None,
                             target_val,
                             Some(cid),
                             Some(cid),
+                            chain,
                             Some(call.method_name),
                             chain.len() - 1,
-                            program,
-                            interner,
                             0,
-                            &mut steps_used,
-                            &mut layers_run,
-                            ctx,
+                            &mut env,
                         )?;
                     }
                 } else if let Some(chain) = program.global_functions.get(&call.method_name)
                     && let Some(&fid) = chain.last()
                 {
-                    self.exec_func_by_id(
+                    self.exec_func_inner(
                         fid,
                         &call.args,
+                        &[],
+                        None,
                         Val::Null,
                         None,
                         None,
+                        &[],
                         Some(call.method_name),
                         0,
-                        program,
-                        interner,
                         0,
-                        &mut steps_used,
-                        &mut layers_run,
-                        ctx,
+                        &mut env,
                     )?;
                 }
             }
             Ok(())
         })();
+        let (layers_run, steps_used) = (env.layers_run, env.steps_used);
         self.active_roots.truncate(root_mark);
         self.finalize_outcome(exec_res, layers_run, steps_used)
     }
 
+    #[inline]
     fn maybe_post_hook_gc(&mut self) {
-        if self.frame_local_roots.is_empty()
+        if (self.live_dyn_strs >= DYN_STR_POST_HOOK_GC_THRESHOLD
+            || self.live_dyn_str_bytes >= DYN_STR_POST_HOOK_GC_BYTES)
+            && self.active_frames == 0
             && self.active_roots.is_empty()
-            && (self.live_dyn_strs >= DYN_STR_POST_HOOK_GC_THRESHOLD
-                || self.live_dyn_str_bytes >= DYN_STR_POST_HOOK_GC_BYTES)
         {
             self.run_gc();
         }
     }
 
+    #[inline]
     fn finalize_outcome(
         &mut self,
         mut res: Result<(), VmExecError>,
@@ -3158,22 +4334,39 @@ impl VmCore {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn fuel_exhausted_err(steps: u32, max_steps: u32) -> VmExecError {
+        VmExecError::FuelExhausted { steps, max_steps }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_depth_err(depth: usize, max_depth: usize) -> VmExecError {
+        VmExecError::CallDepthExceeded { depth, max_depth }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dyn_str_limit_err(&self) -> VmExecError {
+        let (objects, max_objects) = self.dyn_str_limit_error.unwrap_or((0, 0));
+        VmExecError::HeapLimitExceeded {
+            objects,
+            max_objects,
+        }
+    }
+
+    #[inline(always)]
     pub fn bump_step(&self, steps_used: &mut u32) -> Result<(), VmExecError> {
-        if let Some((used, limit)) = self.dyn_str_limit_error {
-            return Err(VmExecError::HeapLimitExceeded {
-                objects: used,
-                max_objects: limit,
-            });
+        if self.dyn_str_limit_error.is_none() {
+            let next = steps_used.saturating_add(1);
+            *steps_used = next;
+            if next <= self.max_steps {
+                return Ok(());
+            }
+            return Err(Self::fuel_exhausted_err(next, self.max_steps));
         }
-        *steps_used = steps_used.saturating_add(1);
-        if *steps_used > self.max_steps {
-            return Err(VmExecError::FuelExhausted {
-                steps: *steps_used,
-                max_steps: self.max_steps,
-            });
-        }
-        Ok(())
+        Err(self.dyn_str_limit_err())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3188,11 +4381,29 @@ impl VmCore {
         layers_run: &mut usize,
         ctx: &mut VmExecContext,
     ) -> Result<ObjId, VmExecError> {
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: *steps_used,
+            layers_run: *layers_run,
+        };
+        let res = self.instantiate_class_inner(class_id, args, depth, &mut env);
+        *steps_used = env.steps_used;
+        *layers_run = env.layers_run;
+        res
+    }
+
+    fn instantiate_class_inner(
+        &mut self,
+        class_id: ClassId,
+        args: &[Val],
+        depth: usize,
+        env: &mut ExecEnv<'_, '_>,
+    ) -> Result<ObjId, VmExecError> {
+        let program = env.program;
         let cls = &program.classes[class_id.0 as usize];
-        let mut fields = Vec::with_capacity(cls.fields.len());
-        for f in &cls.fields {
-            fields.push(default_val_for_type(&f.resolved_type.name, interner));
-        }
+        let fields = cls.default_field_vals.clone();
 
         let oid = if program.is_subclass_of(class_id, program.builtins.player_base) {
             self.alloc_obj(HeapObject::GameEntity(GameEntityObj {
@@ -3235,77 +4446,54 @@ impl VmCore {
         };
 
         self.pin_obj(oid);
-        let init_res = self.init_instance_fields_and_ctors(
-            oid, class_id, args, program, interner, depth, steps_used, layers_run, ctx,
-        );
+        let init_res = self.init_instance_fields_and_ctors(oid, class_id, args, depth, env);
         self.active_roots.pop();
         init_res?;
         Ok(oid)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn init_instance_fields_and_ctors(
         &mut self,
         oid: ObjId,
         class_id: ClassId,
         args: &[Val],
-        program: &RuntimeProgram,
-        interner: &StringInterner,
         depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        env: &mut ExecEnv<'_, '_>,
     ) -> Result<(), VmExecError> {
-        let frame = CallFrameContext {
-            this_val: Val::Obj(oid),
-            this_class: Some(class_id),
-            defining_class: Some(class_id),
-            active_chain_class: Some(class_id),
-            active_method: None,
-            active_layer_pos: 0,
+        let program = env.program;
+        let fenv = FrameEnv {
+            local_base: self.locals_stack.len(),
+            local_types: &[],
+            local_coerce_kinds: &[],
+            frame: CallFrameContext {
+                this_val: Val::Obj(oid),
+                this_class: Some(class_id),
+                defining_class: Some(class_id),
+                active_chain_class: Some(class_id),
+                active_chain: &[],
+                active_method: None,
+                active_layer_pos: 0,
+            },
+            depth,
         };
-        let empty_types: Vec<Option<String>> = Vec::new();
-        let mut empty_locals: Vec<Val> = Vec::new();
 
         // Run field initializers (base -> derived -> modded order)
         let field_count = program.classes[class_id.0 as usize].fields.len();
         for fidx in 0..field_count {
             let fmeta = &program.classes[class_id.0 as usize].fields[fidx];
             let val = if let Some(ref init_expr) = fmeta.init {
-                let raw = self.eval_expr(
-                    init_expr,
-                    &mut empty_locals,
-                    &empty_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
-                self.coerce_for_type(raw, &fmeta.resolved_type.name, interner)
+                let raw = self.eval_expr(init_expr, &fenv, env)?;
+                self.coerce_for_kind(raw, fmeta.coerce_kind, env.interner, program.empty_str_id)
             } else if fmeta.is_array {
                 let len = if let Some(ref sz_expr) = fmeta.array_size {
-                    let v = self.eval_expr(
-                        sz_expr,
-                        &mut empty_locals,
-                        &empty_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let v = self.eval_expr(sz_expr, &fenv, env)?;
                     (v.as_i64().max(0) as usize).min(MAX_CONTAINER_LEN)
                 } else {
                     0
                 };
                 let arr_id = self.alloc_obj(HeapObject::Array {
                     elem_type: fmeta.resolved_type.name.clone(),
-                    items: vec![default_val_for_type(&fmeta.resolved_type.name, interner); len],
+                    items: vec![fmeta.default_val; len],
                 })?;
                 Val::Obj(arr_id)
             } else {
@@ -3346,69 +4534,74 @@ impl VmCore {
                 &[]
             };
             for &ctor_fid in ctors {
-                let mut helper_layers = 0usize;
-                self.exec_func_by_id(
+                let saved_layers = env.layers_run;
+                let res = self.exec_func_inner(
                     ctor_fid,
                     ctor_args,
+                    &[],
+                    None,
                     Val::Obj(oid),
                     Some(class_id),
                     Some(class_id),
+                    &[],
                     Some(program.functions[ctor_fid.0 as usize].name_id),
                     0,
-                    program,
-                    interner,
                     depth + 1,
-                    steps_used,
-                    &mut helper_layers,
-                    ctx,
-                )?;
+                    env,
+                );
+                env.layers_run = saved_layers;
+                res?;
             }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_destructor_and_delete(
+    fn run_destructor_and_delete(
         &mut self,
         oid: ObjId,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
         depth: usize,
-        steps_used: &mut u32,
-        _layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        env: &mut ExecEnv<'_, '_>,
     ) -> Result<(), VmExecError> {
+        let program = env.program;
         let maybe_cls = self.val_runtime_class(Val::Obj(oid), program);
         if let Some(mut cur_cls) = maybe_cls {
-            let mut guard = 0usize;
-            loop {
-                let dtors = &program.classes[cur_cls.0 as usize].destructors;
-                for &dtor_fid in dtors.iter().rev() {
-                    let mut helper_layers = 0usize;
-                    self.exec_func_by_id(
-                        dtor_fid,
-                        &[],
-                        Val::Obj(oid),
-                        Some(cur_cls),
-                        Some(cur_cls),
-                        Some(program.functions[dtor_fid.0 as usize].name_id),
-                        0,
-                        program,
-                        interner,
-                        depth + 1,
-                        steps_used,
-                        &mut helper_layers,
-                        ctx,
-                    )?;
-                }
-                match program.classes[cur_cls.0 as usize].base {
-                    Some(b) if guard < 64 => {
-                        cur_cls = b;
-                        guard += 1;
+            let root_mark = self.active_roots.len();
+            self.pin_obj(oid);
+            let dtor_res = (|| -> Result<(), VmExecError> {
+                let mut guard = 0usize;
+                loop {
+                    let dtors = &program.classes[cur_cls.0 as usize].destructors;
+                    for &dtor_fid in dtors.iter().rev() {
+                        let saved_layers = env.layers_run;
+                        let res = self.exec_func_inner(
+                            dtor_fid,
+                            &[],
+                            &[],
+                            None,
+                            Val::Obj(oid),
+                            Some(cur_cls),
+                            Some(cur_cls),
+                            &[],
+                            Some(program.functions[dtor_fid.0 as usize].name_id),
+                            0,
+                            depth + 1,
+                            env,
+                        );
+                        env.layers_run = saved_layers;
+                        res?;
                     }
-                    _ => break,
+                    match program.classes[cur_cls.0 as usize].base {
+                        Some(b) if guard < 64 => {
+                            cur_cls = b;
+                            guard += 1;
+                        }
+                        _ => break,
+                    }
                 }
-            }
+                Ok(())
+            })();
+            self.active_roots.truncate(root_mark);
+            dtor_res?;
         }
         self.players.retain(|&p| p != oid);
         self.world_objects.retain(|&w| w != oid);
@@ -3433,273 +4626,134 @@ impl VmCore {
         layers_run: &mut usize,
         ctx: &mut VmExecContext,
     ) -> Result<Val, VmExecError> {
-        self.exec_func_with_out(
+        let active_chain = match (active_chain_class, active_method) {
+            (Some(cid), Some(mid)) => program.resolve_method_chain(cid, mid),
+            _ => &[],
+        };
+        let mut env = ExecEnv {
+            program,
+            interner,
+            ctx,
+            steps_used: *steps_used,
+            layers_run: *layers_run,
+        };
+        let res = self.exec_func_inner(
             func_id,
             args,
             &[],
+            None,
             this_val,
             this_class,
             active_chain_class,
+            active_chain,
             active_method,
             active_layer_pos,
-            program,
-            interner,
             depth,
-            steps_used,
-            layers_run,
-            ctx,
-        )
+            &mut env,
+        );
+        *steps_used = env.steps_used;
+        *layers_run = env.layers_run;
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_func_with_out(
+    fn exec_func_inner<'a>(
         &mut self,
         func_id: FuncId,
         args: &[Val],
         arg_lvalues: &[Option<LValue>],
+        caller_local_base: Option<usize>,
         this_val: Val,
         this_class: Option<ClassId>,
         active_chain_class: Option<ClassId>,
+        active_chain: &'a [FuncId],
         active_method: Option<StrId>,
         active_layer_pos: usize,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
         depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        env: &mut ExecEnv<'a, '_>,
     ) -> Result<Val, VmExecError> {
         if depth >= self.max_call_depth {
-            return Err(VmExecError::CallDepthExceeded {
-                depth,
-                max_depth: self.max_call_depth,
-            });
+            return Err(Self::call_depth_err(depth, self.max_call_depth));
         }
+        let program = env.program;
         let func = &program.functions[func_id.0 as usize];
         let Some(ref body) = func.body else {
-            // `proto` / `native` / `external` stub without body: bind to stdlib if matching, else safe default
-            return Ok(default_val_for_type(&func.return_type.name, interner));
+            // `proto` / `native` / `external` stub without body: return safe default
+            return Ok(func.default_ret_val);
         };
 
-        *layers_run += 1;
-        let frame = CallFrameContext {
-            this_val,
-            this_class,
-            defining_class: func.owner_class,
-            active_chain_class,
-            active_method,
-            active_layer_pos,
-        };
-
-        let mut locals = self.locals_pool.pop().unwrap_or_default();
-        locals.clear();
-        locals.resize(func.local_count, Val::Null);
-        self.push_frame_roots(func.local_count);
+        env.layers_run += 1;
+        let local_base = self.locals_stack.len();
+        match func.local_count {
+            0 => {}
+            1 => self.locals_stack.push(Val::Null),
+            n => self.locals_stack.resize(local_base + n, Val::Null),
+        }
+        self.active_frames += 1;
 
         let root_mark = self.active_roots.len();
-        self.pin_val(this_val);
-        for &a in args {
-            self.pin_val(a);
+        if let Val::Obj(id) = this_val
+            && self.mission_instance != Some(id)
+        {
+            self.pin_obj(id);
         }
 
-        let mut ret_val = default_val_for_type(&func.return_type.name, interner);
-        let exec_res = (|| -> Result<(), VmExecError> {
-            // Bind parameters (including default values!)
-            for (i, pm) in func.params.iter().enumerate() {
-                let val = if let Some(&arg) = args.get(i) {
-                    self.coerce_for_type(arg, &pm.resolved_type.name, interner)
-                } else if let Some(ref def_expr) = pm.default_value {
-                    let raw = self.eval_expr(
-                        def_expr,
-                        &mut locals,
-                        &func.local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    self.coerce_for_type(raw, &pm.resolved_type.name, interner)
-                } else {
-                    default_val_for_type(&pm.resolved_type.name, interner)
-                };
-                let sidx = usize::from(pm.slot);
-                if sidx < locals.len() {
-                    locals[sidx] = val;
-                    self.set_local_root(pm.slot, val);
-                }
-            }
-
-            for stmt in body {
-                match self.exec_stmt(
-                    stmt,
-                    &mut locals,
-                    &func.local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )? {
-                    Flow::Normal => {}
-                    Flow::Return(v) => {
-                        ret_val = if func.return_type.name == "void" {
-                            Val::Null
-                        } else {
-                            self.coerce_for_type(v, &func.return_type.name, interner)
-                        };
-                        break;
-                    }
-                    Flow::Break | Flow::Continue => break,
-                }
-            }
-            Ok(())
-        })();
-
-        // Write back non-local `out` / `inout` parameters before recycling locals
-        if exec_res.is_ok() {
-            for (i, pm) in func.params.iter().enumerate() {
-                if (pm.is_out || pm.is_inout)
-                    && let Some(Some(lv)) = arg_lvalues.get(i)
-                    && let Some(&out_val) = locals.get(usize::from(pm.slot))
-                {
-                    match lv {
-                        LValue::Local(_) => {}
-                        other => {
-                            self.write_non_local_lvalue(other, out_val, interner);
-                        }
-                    }
-                }
-            }
-        }
-
-        self.pop_frame_roots();
-        self.active_roots.truncate(root_mark);
-        locals.clear();
-        self.locals_pool.push(locals);
-
-        exec_res?;
-        Ok(ret_val)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_func_from_caller(
-        &mut self,
-        func_id: FuncId,
-        args: &[Val],
-        arg_lvalues: &[Option<LValue>],
-        caller_locals: &mut [Val],
-        this_val: Val,
-        this_class: Option<ClassId>,
-        active_chain_class: Option<ClassId>,
-        active_method: Option<StrId>,
-        active_layer_pos: usize,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
-    ) -> Result<Val, VmExecError> {
-        let func = &program.functions[func_id.0 as usize];
-        let has_out = func.params.iter().any(|p| p.is_out || p.is_inout);
-        if !has_out {
-            return self.exec_func_by_id(
-                func_id,
-                args,
+        let fenv = FrameEnv {
+            local_base,
+            local_types: &func.local_types,
+            local_coerce_kinds: &func.local_coerce_kinds,
+            frame: CallFrameContext {
                 this_val,
                 this_class,
+                defining_class: func.owner_class,
                 active_chain_class,
+                active_chain,
                 active_method,
                 active_layer_pos,
-                program,
-                interner,
-                depth,
-                steps_used,
-                layers_run,
-                ctx,
-            );
-        }
-        // Full out/inout write-back path
-        if depth >= self.max_call_depth {
-            return Err(VmExecError::CallDepthExceeded {
-                depth,
-                max_depth: self.max_call_depth,
-            });
-        }
-        let Some(ref body) = func.body else {
-            return Ok(default_val_for_type(&func.return_type.name, interner));
+            },
+            depth,
         };
-        *layers_run += 1;
-        let frame = CallFrameContext {
-            this_val,
-            this_class,
-            defining_class: func.owner_class,
-            active_chain_class,
-            active_method,
-            active_layer_pos,
-        };
-        let mut locals = self.locals_pool.pop().unwrap_or_default();
-        locals.clear();
-        locals.resize(func.local_count, Val::Null);
-        self.push_frame_roots(func.local_count);
-        let root_mark = self.active_roots.len();
-        self.pin_val(this_val);
-        for &a in args {
-            self.pin_val(a);
-        }
 
-        let mut ret_val = default_val_for_type(&func.return_type.name, interner);
+        let mut ret_val = func.default_ret_val;
         let exec_res = (|| -> Result<(), VmExecError> {
-            for (i, pm) in func.params.iter().enumerate() {
-                let val = if let Some(&arg) = args.get(i) {
-                    self.coerce_for_type(arg, &pm.resolved_type.name, interner)
-                } else if let Some(ref def_expr) = pm.default_value {
-                    let raw = self.eval_expr(
-                        def_expr,
-                        &mut locals,
-                        &func.local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    self.coerce_for_type(raw, &pm.resolved_type.name, interner)
-                } else {
-                    default_val_for_type(&pm.resolved_type.name, interner)
-                };
-                if usize::from(pm.slot) < locals.len() {
-                    locals[usize::from(pm.slot)] = val;
-                    self.set_local_root(pm.slot, val);
+            // Bind parameters (including default values!)
+            if !func.params.is_empty() {
+                for (i, pm) in func.params.iter().enumerate() {
+                    let val = if let Some(&arg) = args.get(i) {
+                        self.coerce_for_kind(
+                            arg,
+                            pm.coerce_kind,
+                            env.interner,
+                            program.empty_str_id,
+                        )
+                    } else if let Some(ref def_expr) = pm.default_value {
+                        let raw = self.eval_expr(def_expr, &fenv, env)?;
+                        self.coerce_for_kind(
+                            raw,
+                            pm.coerce_kind,
+                            env.interner,
+                            program.empty_str_id,
+                        )
+                    } else {
+                        pm.default_val
+                    };
+                    self.set_local(local_base, pm.slot, val);
                 }
             }
 
             for stmt in body {
-                match self.exec_stmt(
-                    stmt,
-                    &mut locals,
-                    &func.local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )? {
+                match self.exec_stmt(stmt, &fenv, env)? {
                     Flow::Normal => {}
                     Flow::Return(v) => {
-                        ret_val = if func.return_type.name == "void" {
+                        ret_val = if func.ret_coerce == TypeCoerceKind::Void {
                             Val::Null
                         } else {
-                            self.coerce_for_type(v, &func.return_type.name, interner)
+                            self.coerce_for_kind(
+                                v,
+                                func.ret_coerce,
+                                env.interner,
+                                program.empty_str_id,
+                            )
                         };
                         break;
                     }
@@ -3709,57 +4763,43 @@ impl VmCore {
             Ok(())
         })();
 
-        // Pop callee frame roots BEFORE writing caller out/inout local slots so caller's root table is on top!
-        self.pop_frame_roots();
-        if exec_res.is_ok() {
+        // Write back `out` / `inout` parameters BEFORE truncating callee locals!
+        if exec_res.is_ok() && func.has_out_params && !arg_lvalues.is_empty() {
             for (i, pm) in func.params.iter().enumerate() {
                 if (pm.is_out || pm.is_inout)
                     && let Some(Some(lv)) = arg_lvalues.get(i)
-                    && let Some(&out_val) = locals.get(usize::from(pm.slot))
+                    && let Some(&out_val) =
+                        self.locals_stack.get(local_base + usize::from(pm.slot))
                 {
-                    self.write_lvalue(lv, out_val, caller_locals, interner);
+                    if let Some(cbase) = caller_local_base {
+                        self.write_lvalue(lv, out_val, cbase, env.interner);
+                    } else if !matches!(lv, LValue::Local(_)) {
+                        self.write_non_local_lvalue(lv, out_val, env.interner);
+                    }
                 }
             }
         }
 
+        self.locals_stack.truncate(local_base);
+        self.active_frames -= 1;
         self.active_roots.truncate(root_mark);
-        locals.clear();
-        self.locals_pool.push(locals);
+
         exec_res?;
         Ok(ret_val)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn exec_stmt(
+    fn exec_stmt<'a>(
         &mut self,
         stmt: &RStmt,
-        locals: &mut [Val],
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
     ) -> Result<Flow, VmExecError> {
-        self.bump_step(steps_used)?;
+        self.bump_step(&mut env.steps_used)?;
         match stmt {
             RStmt::Empty => Ok(Flow::Normal),
             RStmt::Block(stmts) => {
                 for s in stmts {
-                    let flow = self.exec_stmt(
-                        s,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let flow = self.exec_stmt(s, fenv, env)?;
                     if !matches!(flow, Flow::Normal) {
                         return Ok(flow);
                     }
@@ -3769,38 +4809,18 @@ impl VmCore {
             RStmt::VarInit {
                 slot,
                 type_name,
+                coerce_kind,
+                default_val,
                 is_array,
                 array_size,
                 init,
             } => {
                 let val = if let Some(init_expr) = init {
-                    let raw = self.eval_expr(
-                        init_expr,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    self.coerce_for_type(raw, type_name, interner)
+                    let raw = self.eval_expr(init_expr, fenv, env)?;
+                    self.coerce_for_kind(raw, *coerce_kind, env.interner, env.program.empty_str_id)
                 } else if *is_array {
                     let len = if let Some(sz) = array_size {
-                        let v = self.eval_expr(
-                            sz,
-                            locals,
-                            local_types,
-                            frame,
-                            program,
-                            interner,
-                            depth,
-                            steps_used,
-                            layers_run,
-                            ctx,
-                        )?;
+                        let v = self.eval_expr(sz, fenv, env)?;
                         (v.as_i64().max(0) as usize).min(MAX_CONTAINER_LEN)
                     } else {
                         0
@@ -3811,12 +4831,9 @@ impl VmCore {
                     })?;
                     Val::Obj(oid)
                 } else {
-                    default_val_for_type(type_name, interner)
+                    *default_val
                 };
-                if let Some(cell) = locals.get_mut(usize::from(*slot)) {
-                    *cell = val;
-                    self.set_local_root(*slot, val);
-                }
+                self.set_local(fenv.local_base, *slot, val);
                 Ok(Flow::Normal)
             }
             RStmt::If {
@@ -3824,78 +4841,23 @@ impl VmCore {
                 then_branch,
                 else_branch,
             } => {
-                let c = self.eval_expr(
-                    cond,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
-                if self.val_is_truthy(c, interner) {
-                    self.exec_stmt(
-                        then_branch,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )
+                let c = self.eval_expr(cond, fenv, env)?;
+                if self.val_is_truthy(c, env.interner) {
+                    self.exec_stmt(then_branch, fenv, env)
                 } else if let Some(eb) = else_branch {
-                    self.exec_stmt(
-                        eb,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )
+                    self.exec_stmt(eb, fenv, env)
                 } else {
                     Ok(Flow::Normal)
                 }
             }
             RStmt::While { cond, body } => {
                 loop {
-                    self.bump_step(steps_used)?;
-                    let c = self.eval_expr(
-                        cond,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    if !self.val_is_truthy(c, interner) {
+                    self.bump_step(&mut env.steps_used)?;
+                    let c = self.eval_expr(cond, fenv, env)?;
+                    if !self.val_is_truthy(c, env.interner) {
                         break;
                     }
-                    match self.exec_stmt(
-                        body,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )? {
+                    match self.exec_stmt(body, fenv, env)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -3905,36 +4867,14 @@ impl VmCore {
             }
             RStmt::DoWhile { body, cond } => {
                 loop {
-                    self.bump_step(steps_used)?;
-                    match self.exec_stmt(
-                        body,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )? {
+                    self.bump_step(&mut env.steps_used)?;
+                    match self.exec_stmt(body, fenv, env)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                     }
-                    let c = self.eval_expr(
-                        cond,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    if !self.val_is_truthy(c, interner) {
+                    let c = self.eval_expr(cond, fenv, env)?;
+                    if !self.val_is_truthy(c, env.interner) {
                         break;
                     }
                 }
@@ -3947,70 +4887,26 @@ impl VmCore {
                 body,
             } => {
                 if let Some(init_stmt) = init {
-                    let flow = self.exec_stmt(
-                        init_stmt,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let flow = self.exec_stmt(init_stmt, fenv, env)?;
                     if !matches!(flow, Flow::Normal) {
                         return Ok(flow);
                     }
                 }
                 loop {
-                    self.bump_step(steps_used)?;
+                    self.bump_step(&mut env.steps_used)?;
                     if let Some(cond_expr) = cond {
-                        let c = self.eval_expr(
-                            cond_expr,
-                            locals,
-                            local_types,
-                            frame,
-                            program,
-                            interner,
-                            depth,
-                            steps_used,
-                            layers_run,
-                            ctx,
-                        )?;
-                        if !self.val_is_truthy(c, interner) {
+                        let c = self.eval_expr(cond_expr, fenv, env)?;
+                        if !self.val_is_truthy(c, env.interner) {
                             break;
                         }
                     }
-                    match self.exec_stmt(
-                        body,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )? {
+                    match self.exec_stmt(body, fenv, env)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                     }
                     for s in step {
-                        self.eval_expr(
-                            s,
-                            locals,
-                            local_types,
-                            frame,
-                            program,
-                            interner,
-                            depth,
-                            steps_used,
-                            layers_run,
-                            ctx,
-                        )?;
+                        self.eval_expr(s, fenv, env)?;
                     }
                 }
                 Ok(Flow::Normal)
@@ -4023,18 +4919,7 @@ impl VmCore {
             } => {
                 let root_mark = self.active_roots.len();
                 let res = (|| -> Result<Flow, VmExecError> {
-                    let iter_val = self.eval_expr(
-                        iterable,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let iter_val = self.eval_expr(iterable, fenv, env)?;
                     self.pin_val(iter_val);
                     let pairs: Vec<(Val, Val)> = match iter_val {
                         Val::Obj(oid) => match self.heap.get(oid.0 as usize).and_then(Option::as_ref) {
@@ -4064,29 +4949,12 @@ impl VmCore {
                         self.pin_val(v);
                     }
                     for (k, v) in pairs {
-                        self.bump_step(steps_used)?;
-                        if let Some(ks) = key_slot
-                            && let Some(cell) = locals.get_mut(usize::from(*ks))
-                        {
-                            *cell = k;
-                            self.set_local_root(*ks, k);
+                        self.bump_step(&mut env.steps_used)?;
+                        if let Some(ks) = key_slot {
+                            self.set_local(fenv.local_base, *ks, k);
                         }
-                        if let Some(cell) = locals.get_mut(usize::from(*val_slot)) {
-                            *cell = v;
-                            self.set_local_root(*val_slot, v);
-                        }
-                        match self.exec_stmt(
-                            body,
-                            locals,
-                            local_types,
-                            frame,
-                            program,
-                            interner,
-                            depth,
-                            steps_used,
-                            layers_run,
-                            ctx,
-                        )? {
+                        self.set_local(fenv.local_base, *val_slot, v);
+                        match self.exec_stmt(body, fenv, env)? {
                             Flow::Normal | Flow::Continue => {}
                             Flow::Break => break,
                             Flow::Return(rv) => return Ok(Flow::Return(rv)),
@@ -4099,18 +4967,7 @@ impl VmCore {
             }
             RStmt::Switch { expr, cases } => {
                 let root_mark = self.active_roots.len();
-                let disc = self.eval_expr(
-                    expr,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                let disc = self.eval_expr(expr, fenv, env)?;
                 self.pin_val(disc);
                 let match_res = (|| -> Result<Option<usize>, VmExecError> {
                     let mut matched_idx = None;
@@ -4119,19 +4976,8 @@ impl VmCore {
                         for label in &case.labels {
                             match label {
                                 RSwitchLabel::Case(ce) => {
-                                    let cv = self.eval_expr(
-                                        ce,
-                                        locals,
-                                        local_types,
-                                        frame,
-                                        program,
-                                        interner,
-                                        depth,
-                                        steps_used,
-                                        layers_run,
-                                        ctx,
-                                    )?;
-                                    if self.values_equal(disc, cv, interner, program) {
+                                    let cv = self.eval_expr(ce, fenv, env)?;
+                                    if self.values_equal(disc, cv, env.interner, env.program) {
                                         matched_idx = Some(idx);
                                         break 'search;
                                     }
@@ -4150,18 +4996,7 @@ impl VmCore {
                 if let Some(start) = match_res? {
                     for case in &cases[start..] {
                         for s in &case.stmts {
-                            match self.exec_stmt(
-                                s,
-                                locals,
-                                local_types,
-                                frame,
-                                program,
-                                interner,
-                                depth,
-                                steps_used,
-                                layers_run,
-                                ctx,
-                            )? {
+                            match self.exec_stmt(s, fenv, env)? {
                                 Flow::Normal => {}
                                 Flow::Break => return Ok(Flow::Normal),
                                 Flow::Continue => return Ok(Flow::Continue),
@@ -4176,151 +5011,63 @@ impl VmCore {
             RStmt::Continue => Ok(Flow::Continue),
             RStmt::Return(expr) => {
                 let val = if let Some(e) = expr {
-                    self.eval_expr(
-                        e,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?
+                    self.eval_expr(e, fenv, env)?
                 } else {
                     Val::Null
                 };
                 Ok(Flow::Return(val))
             }
             RStmt::Delete(expr) => {
-                self.eval_delete(
-                    expr,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                self.eval_delete(expr, fenv, env)?;
                 Ok(Flow::Normal)
             }
             RStmt::ExprStmt(expr) => {
-                self.eval_expr_maybe_stmt(
-                    expr,
-                    true,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                match expr {
+                    RExpr::MethodCall {
+                        object,
+                        method,
+                        args,
+                    } => {
+                        self.eval_method_call(object, *method, args, true, fenv, env)?;
+                    }
+                    RExpr::SuperCall { method, args } => {
+                        self.eval_super_call(*method, args, fenv, env)?;
+                    }
+                    _ => {
+                        self.eval_expr(expr, fenv, env)?;
+                    }
+                }
                 Ok(Flow::Normal)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_delete(
+    fn eval_delete<'a>(
         &mut self,
         expr: &RExpr,
-        locals: &mut [Val],
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
     ) -> Result<(), VmExecError> {
-        let lv = self.resolve_lvalue(
-            expr,
-            locals,
-            local_types,
-            frame,
-            program,
-            interner,
-            depth,
-            steps_used,
-            layers_run,
-            ctx,
-        )?;
+        let lv = self.resolve_lvalue(expr, fenv, env)?;
         let val = if let Some(ref lval) = lv {
-            self.read_lvalue(lval, locals, interner)
+            self.read_lvalue(lval, fenv.local_base, env.interner)
         } else {
-            self.eval_expr(
-                expr,
-                locals,
-                local_types,
-                frame,
-                program,
-                interner,
-                depth,
-                steps_used,
-                layers_run,
-                ctx,
-            )?
+            self.eval_expr(expr, fenv, env)?
         };
         if let Val::Obj(oid) = val {
-            self.run_destructor_and_delete(oid, program, interner, depth, steps_used, layers_run, ctx)?;
+            self.run_destructor_and_delete(oid, fenv.depth, env)?;
         }
         if let Some(lval) = lv {
-            self.write_lvalue(&lval, Val::Null, locals, interner);
+            self.write_lvalue(&lval, Val::Null, fenv.local_base, env.interner);
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_expr(
+    fn eval_expr<'a>(
         &mut self,
         expr: &RExpr,
-        locals: &mut [Val],
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
-    ) -> Result<Val, VmExecError> {
-        self.eval_expr_maybe_stmt(
-            expr,
-            false,
-            locals,
-            local_types,
-            frame,
-            program,
-            interner,
-            depth,
-            steps_used,
-            layers_run,
-            ctx,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_expr_maybe_stmt(
-        &mut self,
-        expr: &RExpr,
-        is_stmt_expr: bool,
-        locals: &mut [Val],
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
     ) -> Result<Val, VmExecError> {
         match expr {
             RExpr::Null => Ok(Val::Null),
@@ -4329,27 +5076,26 @@ impl VmCore {
             RExpr::Float(f) => Ok(Val::Float(*f)),
             RExpr::VecLit(v) => Ok(Val::Vec3(*v)),
             RExpr::Str(id) => Ok(Val::StaticStr(*id)),
-            RExpr::This => Ok(frame.this_val),
-            RExpr::Super => Ok(frame.this_val),
-            RExpr::Local(slot) => Ok(locals.get(usize::from(*slot)).copied().unwrap_or(Val::Null)),
-            RExpr::Name(name_id) => self.eval_name(*name_id, frame, program, interner),
+            RExpr::This | RExpr::Super => Ok(fenv.frame.this_val),
+            RExpr::Local(slot) => Ok(self.get_local(fenv.local_base, *slot)),
+            RExpr::Name(name_id) => self.eval_name(*name_id, fenv.frame, env.program),
+            RExpr::MethodCall {
+                object,
+                method,
+                args,
+            } => self.eval_method_call(object, *method, args, false, fenv, env),
+            RExpr::Call { callee, args } => self.eval_free_call(callee, args, fenv, env),
+            RExpr::SuperCall { method, args } => self.eval_super_call(*method, args, fenv, env),
+            RExpr::New {
+                resolved_type,
+                args,
+            } => self.eval_new_expr(resolved_type, args, fenv, env),
             RExpr::ArrayLit(items) => {
                 let root_mark = self.active_roots.len();
                 let res = (|| -> Result<Val, VmExecError> {
                     let mut vals = Vec::with_capacity(items.len());
                     for item in items {
-                        let v = self.eval_expr(
-                            item,
-                            locals,
-                            local_types,
-                            frame,
-                            program,
-                            interner,
-                            depth,
-                            steps_used,
-                            layers_run,
-                            ctx,
-                        )?;
+                        let v = self.eval_expr(item, fenv, env)?;
                         self.pin_val(v);
                         vals.push(v);
                     }
@@ -4363,18 +5109,7 @@ impl VmCore {
                 res
             }
             RExpr::Unary { op, expr } => {
-                let v = self.eval_expr(
-                    expr,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                let v = self.eval_expr(expr, fenv, env)?;
                 Ok(match op {
                     UnOp::Neg => match v {
                         Val::Int(i) => Val::Int(i.wrapping_neg()),
@@ -4383,102 +5118,36 @@ impl VmCore {
                         _ => Val::Int(0),
                     },
                     UnOp::Pos => v,
-                    UnOp::Not => Val::Bool(!self.val_is_truthy(v, interner)),
+                    UnOp::Not => Val::Bool(!self.val_is_truthy(v, env.interner)),
                     UnOp::BitNot => Val::Int(!v.as_i64()),
                 })
             }
             RExpr::Binary { op, lhs, rhs } => {
-                self.bump_step(steps_used)?;
+                self.bump_step(&mut env.steps_used)?;
                 // Short-circuit logical operators!
                 if matches!(op, BinOp::LogicalAnd) {
-                    let lv = self.eval_expr(
-                        lhs,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    if !self.val_is_truthy(lv, interner) {
+                    let lv = self.eval_expr(lhs, fenv, env)?;
+                    if !self.val_is_truthy(lv, env.interner) {
                         return Ok(Val::Bool(false));
                     }
-                    let rv = self.eval_expr(
-                        rhs,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    return Ok(Val::Bool(self.val_is_truthy(rv, interner)));
+                    let rv = self.eval_expr(rhs, fenv, env)?;
+                    return Ok(Val::Bool(self.val_is_truthy(rv, env.interner)));
                 }
                 if matches!(op, BinOp::LogicalOr) {
-                    let lv = self.eval_expr(
-                        lhs,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    if self.val_is_truthy(lv, interner) {
+                    let lv = self.eval_expr(lhs, fenv, env)?;
+                    if self.val_is_truthy(lv, env.interner) {
                         return Ok(Val::Bool(true));
                     }
-                    let rv = self.eval_expr(
-                        rhs,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    return Ok(Val::Bool(self.val_is_truthy(rv, interner)));
+                    let rv = self.eval_expr(rhs, fenv, env)?;
+                    return Ok(Val::Bool(self.val_is_truthy(rv, env.interner)));
                 }
                 let root_mark = self.active_roots.len();
                 let res = (|| -> Result<Val, VmExecError> {
-                    let lv = self.eval_expr(
-                        lhs,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let lv = self.eval_expr(lhs, fenv, env)?;
                     self.pin_val(lv);
-                    let rv = self.eval_expr(
-                        rhs,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let rv = self.eval_expr(rhs, fenv, env)?;
                     self.pin_val(rv);
-                    Ok(self.eval_binary_op(*op, lv, rv, interner, program))
+                    Ok(self.eval_binary_op(*op, lv, rv, env.interner, env.program))
                 })();
                 self.active_roots.truncate(root_mark);
                 res
@@ -4488,110 +5157,82 @@ impl VmCore {
                 then_expr,
                 else_expr,
             } => {
-                let c = self.eval_expr(
-                    cond,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
-                if self.val_is_truthy(c, interner) {
-                    self.eval_expr(
-                        then_expr,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )
+                let c = self.eval_expr(cond, fenv, env)?;
+                if self.val_is_truthy(c, env.interner) {
+                    self.eval_expr(then_expr, fenv, env)
                 } else {
-                    self.eval_expr(
-                        else_expr,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )
+                    self.eval_expr(else_expr, fenv, env)
                 }
             }
             RExpr::Assign { op, target, value } => {
+                // Ultra-fast path for direct local assignment (`x = expr` / `x += expr`)
+                if let RExpr::Local(slot) = target.as_ref() {
+                    let rhs = self.eval_expr(value, fenv, env)?;
+                    let coerce = fenv
+                        .local_coerce_kinds
+                        .get(usize::from(*slot))
+                        .copied()
+                        .unwrap_or(TypeCoerceKind::None);
+                    let final_val = if *op == AssignOp::Assign {
+                        self.coerce_for_kind(rhs, coerce, env.interner, env.program.empty_str_id)
+                    } else {
+                        let cur = self.get_local(fenv.local_base, *slot);
+                        let computed = self.eval_binary_op(
+                            assign_to_bin_op(*op),
+                            cur,
+                            rhs,
+                            env.interner,
+                            env.program,
+                        );
+                        self.coerce_for_kind(
+                            computed,
+                            coerce,
+                            env.interner,
+                            env.program.empty_str_id,
+                        )
+                    };
+                    self.set_local(fenv.local_base, *slot, final_val);
+                    return Ok(final_val);
+                }
                 let root_mark = self.active_roots.len();
                 let res = (|| -> Result<Val, VmExecError> {
-                    let lv = self.resolve_lvalue(
-                        target,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let lv = self.resolve_lvalue(target, fenv, env)?;
                     if let Some(ref lval) = lv {
                         self.pin_lvalue(lval);
                     }
-                    let rhs = self.eval_expr(
-                        value,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    let target_type = self.infer_expr_type(target, local_types, frame, program);
+                    let rhs = self.eval_expr(value, fenv, env)?;
+                    let target_coerce =
+                        infer_expr_type(target, fenv.local_types, fenv.frame, env.program)
+                            .map(TypeCoerceKind::from_type_name)
+                            .unwrap_or(TypeCoerceKind::None);
                     let final_val = if *op == AssignOp::Assign {
-                        if let Some(ref tn) = target_type {
-                            self.coerce_for_type(rhs, tn, interner)
-                        } else {
-                            rhs
-                        }
+                        self.coerce_for_kind(
+                            rhs,
+                            target_coerce,
+                            env.interner,
+                            env.program.empty_str_id,
+                        )
                     } else {
                         let cur = lv
                             .as_ref()
-                            .map(|l| self.read_lvalue(l, locals, interner))
+                            .map(|l| self.read_lvalue(l, fenv.local_base, env.interner))
                             .unwrap_or(Val::Int(0));
-                        let bin = match op {
-                            AssignOp::AddAssign => BinOp::Add,
-                            AssignOp::SubAssign => BinOp::Sub,
-                            AssignOp::MulAssign => BinOp::Mul,
-                            AssignOp::DivAssign => BinOp::Div,
-                            AssignOp::ModAssign => BinOp::Mod,
-                            AssignOp::BitAndAssign => BinOp::BitAnd,
-                            AssignOp::BitOrAssign => BinOp::BitOr,
-                            AssignOp::BitXorAssign => BinOp::BitXor,
-                            AssignOp::ShlAssign => BinOp::Shl,
-                            AssignOp::ShrAssign => BinOp::Shr,
-                            AssignOp::Assign => BinOp::Add,
-                        };
-                        let computed = self.eval_binary_op(bin, cur, rhs, interner, program);
-                        if let Some(ref tn) = target_type {
-                            self.coerce_for_type(computed, tn, interner)
-                        } else {
-                            computed
-                        }
+                        let computed = self.eval_binary_op(
+                            assign_to_bin_op(*op),
+                            cur,
+                            rhs,
+                            env.interner,
+                            env.program,
+                        );
+                        self.coerce_for_kind(
+                            computed,
+                            target_coerce,
+                            env.interner,
+                            env.program.empty_str_id,
+                        )
                     };
                     if let Some(lval) = lv {
-                        self.write_lvalue(&lval, final_val, locals, interner);
+                        self.write_lvalue(&lval, final_val, fenv.local_base, env.interner);
                     }
                     Ok(final_val)
                 })();
@@ -4599,749 +5240,130 @@ impl VmCore {
                 res
             }
             RExpr::PrefixUpdate { op, target } => {
-                let lv = self.resolve_lvalue(
-                    target,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                let delta = if *op == UpdateOp::Inc { 1 } else { -1 };
+                if let RExpr::Local(slot) = target.as_ref() {
+                    let cur = self.get_local(fenv.local_base, *slot);
+                    let next = match cur {
+                        Val::Float(f) => Val::Float(f + delta as f64),
+                        other => Val::Int(other.as_i64().wrapping_add(delta)),
+                    };
+                    self.set_local(fenv.local_base, *slot, next);
+                    return Ok(next);
+                }
+                let lv = self.resolve_lvalue(target, fenv, env)?;
                 let cur = lv
                     .as_ref()
-                    .map(|l| self.read_lvalue(l, locals, interner))
+                    .map(|l| self.read_lvalue(l, fenv.local_base, env.interner))
                     .unwrap_or(Val::Int(0));
-                let delta = if *op == UpdateOp::Inc { 1 } else { -1 };
                 let next = match cur {
                     Val::Float(f) => Val::Float(f + delta as f64),
                     other => Val::Int(other.as_i64().wrapping_add(delta)),
                 };
                 if let Some(lval) = lv {
-                    self.write_lvalue(&lval, next, locals, interner);
+                    self.write_lvalue(&lval, next, fenv.local_base, env.interner);
                 }
                 Ok(next)
             }
             RExpr::PostfixUpdate { op, target } => {
-                let lv = self.resolve_lvalue(
-                    target,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                let delta = if *op == UpdateOp::Inc { 1 } else { -1 };
+                if let RExpr::Local(slot) = target.as_ref() {
+                    let cur = self.get_local(fenv.local_base, *slot);
+                    let next = match cur {
+                        Val::Float(f) => Val::Float(f + delta as f64),
+                        other => Val::Int(other.as_i64().wrapping_add(delta)),
+                    };
+                    self.set_local(fenv.local_base, *slot, next);
+                    return Ok(cur);
+                }
+                let lv = self.resolve_lvalue(target, fenv, env)?;
                 let cur = lv
                     .as_ref()
-                    .map(|l| self.read_lvalue(l, locals, interner))
+                    .map(|l| self.read_lvalue(l, fenv.local_base, env.interner))
                     .unwrap_or(Val::Int(0));
-                let delta = if *op == UpdateOp::Inc { 1 } else { -1 };
                 let next = match cur {
                     Val::Float(f) => Val::Float(f + delta as f64),
                     other => Val::Int(other.as_i64().wrapping_add(delta)),
                 };
                 if let Some(lval) = lv {
-                    self.write_lvalue(&lval, next, locals, interner);
+                    self.write_lvalue(&lval, next, fenv.local_base, env.interner);
                 }
                 Ok(cur)
             }
             RExpr::Member { object, member } | RExpr::Scoped { base: object, member } => {
-                // Check scoped enum `EnumName.Variant` or `EnumName::Variant` first
+                // Check scoped enum `EnumName.Variant` or `EnumName::Variant` first (zero alloc!)
                 if let RExpr::Name(base_id) = object.as_ref() {
-                    let base_name = interner.get(*base_id);
-                    let mem_name = interner.get(*member);
-                    if let Some(&ev) = program
-                        .scoped_enums
-                        .get(&(base_name.to_string(), mem_name.to_string()))
-                    {
+                    if let Some(&ev) = env.program.scoped_enums.get(&(*base_id, *member)) {
                         return Ok(Val::Int(ev));
                     }
                     // CF::RPCManager namespace compatibility
-                    if base_name == "CF" && mem_name == "RPCManager" {
+                    if env.program.cf_str_id == Some(*base_id)
+                        && env.program.rpc_manager_str_id == Some(*member)
+                    {
                         return Ok(Val::Builtin(BuiltinRef::RpcManager));
                     }
                 }
-                let obj_val = self.eval_expr(
-                    object,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
-                self.read_member(obj_val, *member, program, interner)
+                let obj_val = self.eval_expr(object, fenv, env)?;
+                self.read_member(obj_val, *member, env.program)
             }
             RExpr::Index { object, index } => {
                 let root_mark = self.active_roots.len();
                 let res = (|| -> Result<Val, VmExecError> {
-                    let obj_val = self.eval_expr(
-                        object,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let obj_val = self.eval_expr(object, fenv, env)?;
                     self.pin_val(obj_val);
-                    let idx_val = self.eval_expr(
-                        index,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    Ok(self.read_index(obj_val, idx_val, interner))
-                })();
-                self.active_roots.truncate(root_mark);
-                res
-            }
-            RExpr::SuperCall { method, args } => {
-                self.bump_step(steps_used)?;
-                let root_mark = self.active_roots.len();
-                let res = (|| -> Result<Val, VmExecError> {
-                    let (arg_vals, arg_lvals) = self.eval_call_args(
-                        args,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    let Some(chain_cls) = frame.active_chain_class.or(frame.this_class) else {
-                        return Ok(Val::Null);
-                    };
-                    let chain = program.resolve_method_chain(chain_cls, *method);
-                    if Some(*method) == frame.active_method {
-                        if frame.active_layer_pos > 0 {
-                            let next_pos = frame.active_layer_pos - 1;
-                            let fid = chain[next_pos];
-                            return self.exec_func_from_caller(
-                                fid,
-                                &arg_vals,
-                                &arg_lvals,
-                                locals,
-                                frame.this_val,
-                                frame.this_class,
-                                Some(chain_cls),
-                                Some(*method),
-                                next_pos,
-                                program,
-                                interner,
-                                depth + 1,
-                                steps_used,
-                                layers_run,
-                                ctx,
-                            );
-                        }
-                        // Reached bottom of script chain -> try builtin method on `this` if applicable
-                        let arg_types: Vec<Option<String>> = args
-                            .iter()
-                            .map(|a| self.infer_expr_type(a, local_types, frame, program))
-                            .collect();
-                        if let Some(v) = stdlib::eval_method_builtin(
-                            self,
-                            frame.this_val,
-                            None,
-                            *method,
-                            &arg_vals,
-                            &arg_lvals,
-                            &arg_types,
-                            false,
-                            locals,
-                            program,
-                            interner,
-                            ctx,
-                        )? {
-                            return Ok(v);
-                        }
-                        return Ok(Val::Null);
-                    }
-                    // `super.OtherMethod(...)` -> dispatch to defining class's base chain
-                    let base_cls = frame
-                        .defining_class
-                        .or(frame.this_class)
-                        .and_then(|c| program.classes[c.0 as usize].base);
-                    if let Some(bc) = base_cls {
-                        let bchain = program.resolve_method_chain(bc, *method);
-                        if let Some(&fid) = bchain.last() {
-                            return self.exec_func_from_caller(
-                                fid,
-                                &arg_vals,
-                                &arg_lvals,
-                                locals,
-                                frame.this_val,
-                                frame.this_class,
-                                Some(bc),
-                                Some(*method),
-                                bchain.len() - 1,
-                                program,
-                                interner,
-                                depth + 1,
-                                steps_used,
-                                layers_run,
-                                ctx,
-                            );
-                        }
-                    }
-                    Ok(Val::Null)
-                })();
-                self.active_roots.truncate(root_mark);
-                res
-            }
-            RExpr::MethodCall {
-                object,
-                method,
-                args,
-            } => {
-                self.bump_step(steps_used)?;
-                let root_mark = self.active_roots.len();
-                let res = (|| -> Result<Val, VmExecError> {
-                    let recv_lvalue = if is_stmt_expr {
-                        self.resolve_lvalue(
-                            object,
-                            locals,
-                            local_types,
-                            frame,
-                            program,
-                            interner,
-                            depth,
-                            steps_used,
-                            layers_run,
-                            ctx,
-                        )?
-                    } else {
-                        None
-                    };
-                    if let Some(ref lv) = recv_lvalue {
-                        self.pin_lvalue(lv);
-                    }
-                    let receiver = self.eval_expr(
-                        object,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    self.pin_val(receiver);
-                    let (arg_vals, arg_lvals) = self.eval_call_args(
-                        args,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    let arg_types: Vec<Option<String>> = args
-                        .iter()
-                        .map(|a| self.infer_expr_type(a, local_types, frame, program))
-                        .collect();
-
-                    // 1. Static method call on a ClassType (`MyClass.StaticMethod(...)` or `PlayerBase.CastTo(...)`)
-                    if let Val::ClassType(cid) = receiver {
-                        let mname = interner.get(*method);
-                        if mname == "CastTo"
-                            || mname == "Cast"
-                            || mname == "IsInherited"
-                            || mname == "ToString"
-                            || mname == "Spawn"
-                        {
-                            if mname == "Spawn" {
-                                let mut helper_layers = 0usize;
-                                let oid = self.instantiate_class(
-                                    cid,
-                                    &arg_vals,
-                                    program,
-                                    interner,
-                                    depth + 1,
-                                    steps_used,
-                                    &mut helper_layers,
-                                    ctx,
-                                )?;
-                                return Ok(Val::Obj(oid));
-                            }
-                            if let Some(v) = stdlib::eval_method_builtin(
-                                self,
-                                receiver,
-                                recv_lvalue.as_ref(),
-                                *method,
-                                &arg_vals,
-                                &arg_lvals,
-                                &arg_types,
-                                is_stmt_expr,
-                                locals,
-                                program,
-                                interner,
-                                ctx,
-                            )? {
-                                return Ok(v);
-                            }
-                        }
-                        let chain = program.resolve_method_chain(cid, *method);
-                        if let Some(&fid) = chain.last() {
-                            let mut helper_layers = 0usize;
-                            return self.exec_func_from_caller(
-                                fid,
-                                &arg_vals,
-                                &arg_lvals,
-                                locals,
-                                Val::Null,
-                                Some(cid),
-                                Some(cid),
-                                Some(*method),
-                                chain.len() - 1,
-                                program,
-                                interner,
-                                depth + 1,
-                                steps_used,
-                                &mut helper_layers,
-                                ctx,
-                            );
-                        }
-                        return Ok(Val::Null);
-                    }
-
-                    // 2. Dynamic script method dispatch on heap instance or modded GameEntity
-                    if let Val::Obj(oid) = receiver
-                        && let Some(rcid) = self.val_runtime_class(Val::Obj(oid), program)
-                    {
-                        let chain = program.resolve_method_chain(rcid, *method);
-                        if let Some(&fid) = chain.last() {
-                            let fn_def = &program.functions[fid.0 as usize];
-                            if fn_def.body.is_some() {
-                                let mut helper_layers = 0usize;
-                                return self.exec_func_from_caller(
-                                    fid,
-                                    &arg_vals,
-                                    &arg_lvals,
-                                    locals,
-                                    receiver,
-                                    Some(rcid),
-                                    Some(rcid),
-                                    Some(*method),
-                                    chain.len() - 1,
-                                    program,
-                                    interner,
-                                    depth + 1,
-                                    steps_used,
-                                    &mut helper_layers,
-                                    ctx,
-                                );
-                            }
-                        }
-                    }
-
-                    // 3. Stdlib / engine builtin method on receiver
-                    if let Some(v) = stdlib::eval_method_builtin(
-                        self,
-                        receiver,
-                        recv_lvalue.as_ref(),
-                        *method,
-                        &arg_vals,
-                        &arg_lvals,
-                        &arg_types,
-                        is_stmt_expr,
-                        locals,
-                        program,
-                        interner,
-                        ctx,
-                    )? {
-                        return Ok(v);
-                    }
-
-                    Ok(Val::Null)
-                })();
-                self.active_roots.truncate(root_mark);
-                res
-            }
-            RExpr::Call { callee, args } => {
-                self.bump_step(steps_used)?;
-                let root_mark = self.active_roots.len();
-                let res = (|| -> Result<Val, VmExecError> {
-                    let (arg_vals, arg_lvals) = self.eval_call_args(
-                        args,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    let arg_types: Vec<Option<String>> = args
-                        .iter()
-                        .map(|a| self.infer_expr_type(a, local_types, frame, program))
-                        .collect();
-
-                    if let RExpr::Name(name_id) = callee.as_ref() {
-                        // 1. Method on current `this` class
-                        if let Some(tcid) = frame.this_class {
-                            let chain = program.resolve_method_chain(tcid, *name_id);
-                            if let Some(&fid) = chain.last()
-                                && program.functions[fid.0 as usize].body.is_some()
-                            {
-                                let mut helper_layers = 0usize;
-                                return self.exec_func_from_caller(
-                                    fid,
-                                    &arg_vals,
-                                    &arg_lvals,
-                                    locals,
-                                    frame.this_val,
-                                    Some(tcid),
-                                    Some(tcid),
-                                    Some(*name_id),
-                                    chain.len() - 1,
-                                    program,
-                                    interner,
-                                    depth + 1,
-                                    steps_used,
-                                    &mut helper_layers,
-                                    ctx,
-                                );
-                            }
-                        }
-                        // 2. Global script function
-                        if let Some(gchain) = program.global_functions.get(name_id)
-                            && let Some(&fid) = gchain.last()
-                            && program.functions[fid.0 as usize].body.is_some()
-                        {
-                            let mut helper_layers = 0usize;
-                            return self.exec_func_from_caller(
-                                fid,
-                                &arg_vals,
-                                &arg_lvals,
-                                locals,
-                                Val::Null,
-                                None,
-                                None,
-                                Some(*name_id),
-                                gchain.len() - 1,
-                                program,
-                                interner,
-                                depth + 1,
-                                steps_used,
-                                &mut helper_layers,
-                                ctx,
-                            );
-                        }
-                        // 3. Global stdlib / engine builtin function
-                        if let Some(v) = stdlib::eval_global_builtin(
-                            self,
-                            *name_id,
-                            &arg_vals,
-                            &arg_lvals,
-                            &arg_types,
-                            locals,
-                            program,
-                            interner,
-                            ctx,
-                        )? {
-                            return Ok(v);
-                        }
-                        // 4. Builtin method on implicit `this`
-                        if frame.this_val != Val::Null
-                            && let Some(v) = stdlib::eval_method_builtin(
-                                self,
-                                frame.this_val,
-                                None,
-                                *name_id,
-                                &arg_vals,
-                                &arg_lvals,
-                                &arg_types,
-                                is_stmt_expr,
-                                locals,
-                                program,
-                                interner,
-                                ctx,
-                            )?
-                        {
-                            return Ok(v);
-                        }
-                        // 5. Proto / native / unknown stub -> return safe default
-                        if let Some(gchain) = program.global_functions.get(name_id)
-                            && let Some(&fid) = gchain.last()
-                        {
-                            return Ok(default_val_for_type(
-                                &program.functions[fid.0 as usize].return_type.name,
-                                interner,
-                            ));
-                        }
-                        return Ok(Val::Null);
-                    }
-
-                    // Indirect call via FuncRef value
-                    let callee_val = self.eval_expr(
-                        callee,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    self.pin_val(callee_val);
-                    if let Val::Obj(oid) = callee_val
-                        && let Some(Some(HeapObject::FuncRef {
-                            target,
-                            class_id,
-                            method_name,
-                        })) = self.heap.get(oid.0 as usize).cloned()
-                    {
-                        if let Some(cid) = class_id {
-                            let chain = program.resolve_method_chain(cid, method_name);
-                            if let Some(&fid) = chain.last() {
-                                let mut helper_layers = 0usize;
-                                return self.exec_func_from_caller(
-                                    fid,
-                                    &arg_vals,
-                                    &arg_lvals,
-                                    locals,
-                                    target.map(Val::Obj).unwrap_or(Val::Null),
-                                    Some(cid),
-                                    Some(cid),
-                                    Some(method_name),
-                                    chain.len() - 1,
-                                    program,
-                                    interner,
-                                    depth + 1,
-                                    steps_used,
-                                    &mut helper_layers,
-                                    ctx,
-                                );
-                            }
-                        } else if let Some(gchain) = program.global_functions.get(&method_name)
-                            && let Some(&fid) = gchain.last()
-                        {
-                            let mut helper_layers = 0usize;
-                            return self.exec_func_from_caller(
-                                fid,
-                                &arg_vals,
-                                &arg_lvals,
-                                locals,
-                                Val::Null,
-                                None,
-                                None,
-                                Some(method_name),
-                                gchain.len() - 1,
-                                program,
-                                interner,
-                                depth + 1,
-                                steps_used,
-                                &mut helper_layers,
-                                ctx,
-                            );
-                        }
-                    }
-                    Ok(Val::Null)
-                })();
-                self.active_roots.truncate(root_mark);
-                res
-            }
-            RExpr::New {
-                resolved_type,
-                args,
-            } => {
-                self.bump_step(steps_used)?;
-                let root_mark = self.active_roots.len();
-                let res = (|| -> Result<Val, VmExecError> {
-                    let (arg_vals, _) = self.eval_call_args(
-                        args,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
-                    match resolved_type.name.as_str() {
-                        "array" => {
-                            let elem_type = resolved_type
-                                .type_args
-                                .first()
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            let oid = self.alloc_obj(HeapObject::Array {
-                                elem_type,
-                                items: Vec::new(),
-                            })?;
-                            Ok(Val::Obj(oid))
-                        }
-                        "map" => {
-                            let key_type = resolved_type
-                                .type_args
-                                .first()
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            let val_type = resolved_type
-                                .type_args
-                                .get(1)
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            let oid = self.alloc_obj(HeapObject::Map {
-                                key_type,
-                                val_type,
-                                entries: Vec::new(),
-                            })?;
-                            Ok(Val::Obj(oid))
-                        }
-                        "set" => {
-                            let elem_type = resolved_type
-                                .type_args
-                                .first()
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            let oid = self.alloc_obj(HeapObject::Set {
-                                elem_type,
-                                items: Vec::new(),
-                            })?;
-                            Ok(Val::Obj(oid))
-                        }
-                        "Param1" | "Param2" | "Param3" | "Param4" => {
-                            let arity: u8 = match resolved_type.name.as_str() {
-                                "Param1" => 1,
-                                "Param2" => 2,
-                                "Param3" => 3,
-                                _ => 4,
-                            };
-                            let mut values = [Val::Null; 4];
-                            for (i, slot) in values.iter_mut().enumerate().take(usize::from(arity)) {
-                                if let Some(&a) = arg_vals.get(i) {
-                                    *slot = a;
-                                } else if let Some(ta) = resolved_type.type_args.get(i) {
-                                    *slot = default_val_for_type(&ta.name, interner);
-                                }
-                            }
-                            let oid = self.alloc_obj(HeapObject::Param { arity, values })?;
-                            Ok(Val::Obj(oid))
-                        }
-                        other => {
-                            if let Some(cid) = program.lookup_class(other) {
-                                let mut helper_layers = 0usize;
-                                let oid = self.instantiate_class(
-                                    cid,
-                                    &arg_vals,
-                                    program,
-                                    interner,
-                                    depth + 1,
-                                    steps_used,
-                                    &mut helper_layers,
-                                    ctx,
-                                )?;
-                                Ok(Val::Obj(oid))
-                            } else {
-                                Ok(Val::Null)
-                            }
-                        }
-                    }
+                    let idx_val = self.eval_expr(index, fenv, env)?;
+                    Ok(self.read_index(obj_val, idx_val, env.interner))
                 })();
                 self.active_roots.truncate(root_mark);
                 res
             }
             RExpr::Delete(inner) => {
-                self.eval_delete(
-                    inner,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
+                self.eval_delete(inner, fenv, env)?;
                 Ok(Val::Null)
             }
             RExpr::Cast {
                 resolved_type,
+                coerce_kind,
                 expr,
             } => {
-                let v = self.eval_expr(
-                    expr,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
-                match resolved_type.name.as_str() {
-                    "int" => Ok(Val::Int(match v {
-                        Val::StaticStr(id) => interner.get(id).trim().parse::<i64>().unwrap_or(0),
+                let v = self.eval_expr(expr, fenv, env)?;
+                match coerce_kind {
+                    TypeCoerceKind::Int => Ok(Val::Int(match v {
+                        Val::StaticStr(id) => {
+                            env.interner.get(id).trim().parse::<i64>().unwrap_or(0)
+                        }
                         Val::DynStr(idx) => self
                             .get_dyn_str(idx)
                             .and_then(|s| s.trim().parse::<i64>().ok())
                             .unwrap_or(0),
                         other => other.as_i64(),
                     })),
-                    "float" => Ok(Val::Float(match v {
-                        Val::StaticStr(id) => interner.get(id).trim().parse::<f64>().unwrap_or(0.0),
+                    TypeCoerceKind::Float => Ok(Val::Float(match v {
+                        Val::StaticStr(id) => {
+                            env.interner.get(id).trim().parse::<f64>().unwrap_or(0.0)
+                        }
                         Val::DynStr(idx) => self
                             .get_dyn_str(idx)
                             .and_then(|s| s.trim().parse::<f64>().ok())
                             .unwrap_or(0.0),
                         other => other.as_f64(),
                     })),
-                    "bool" => Ok(Val::Bool(self.val_is_truthy(v, interner))),
-                    "string" => {
-                        let s = self.val_to_string(v, interner, program);
+                    TypeCoerceKind::Bool => Ok(Val::Bool(self.val_is_truthy(v, env.interner))),
+                    TypeCoerceKind::String => {
+                        let s = self.val_to_string(v, env.interner, env.program);
                         Ok(self.push_dyn_str(s))
                     }
-                    "vector" => Ok(Val::Vec3(
-                        self.val_to_vec3(v, interner).unwrap_or([0.0, 0.0, 0.0]),
+                    TypeCoerceKind::Vector => Ok(Val::Vec3(
+                        self.val_to_vec3(v, env.interner).unwrap_or([0.0, 0.0, 0.0]),
                     )),
-                    cls_name => {
+                    TypeCoerceKind::None | TypeCoerceKind::Void => {
                         if v == Val::Null {
                             return Ok(Val::Null);
                         }
                         if let (Some(src_cid), Some(tgt_cid)) = (
-                            self.val_runtime_class(v, program),
-                            program.lookup_class(cls_name),
+                            self.val_runtime_class(v, env.program),
+                            env.program.lookup_class(&resolved_type.name),
                         ) {
-                            if program.is_subclass_of(src_cid, tgt_cid) {
+                            if env.program.is_subclass_of(src_cid, tgt_cid) {
                                 Ok(v)
                             } else {
                                 Ok(Val::Null)
@@ -5355,52 +5377,901 @@ impl VmCore {
         }
     }
 
+    #[inline(always)]
+    fn eval_arg_fast<'a>(
+        &mut self,
+        a: &RExpr,
+        pin_locals: bool,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<Val, VmExecError> {
+        match a {
+            RExpr::Int(i) => Ok(Val::Int(*i)),
+            RExpr::Float(f) => Ok(Val::Float(*f)),
+            RExpr::Bool(b) => Ok(Val::Bool(*b)),
+            RExpr::Str(id) => Ok(Val::StaticStr(*id)),
+            RExpr::Null => Ok(Val::Null),
+            RExpr::VecLit(v) => Ok(Val::Vec3(*v)),
+            RExpr::Local(slot) => {
+                let v = self.get_local(fenv.local_base, *slot);
+                if pin_locals {
+                    self.pin_val(v);
+                }
+                Ok(v)
+            }
+            RExpr::This | RExpr::Super => {
+                let v = fenv.frame.this_val;
+                if pin_locals {
+                    self.pin_val(v);
+                }
+                Ok(v)
+            }
+            _ => {
+                let v = self.eval_expr(a, fenv, env)?;
+                self.pin_val(v);
+                Ok(v)
+            }
+        }
+    }
+
+    fn eval_super_call<'a>(
+        &mut self,
+        method: StrId,
+        args: &[RExpr],
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<Val, VmExecError> {
+        self.bump_step(&mut env.steps_used)?;
+        let program = env.program;
+
+        // Ultra-fast 0-arg `super.SameMethod()` path (e.g. `super.OnInit()`) — zero arg buffer, zero hashing!
+        if args.is_empty() && Some(method) == fenv.frame.active_method {
+            let Some(chain_cls) = fenv.frame.active_chain_class.or(fenv.frame.this_class) else {
+                return Ok(Val::Null);
+            };
+            if fenv.frame.active_layer_pos > 0 {
+                let next_pos = fenv.frame.active_layer_pos - 1;
+                let fid = fenv.frame.active_chain[next_pos];
+                return self.exec_func_inner(
+                    fid,
+                    &[],
+                    &[],
+                    Some(fenv.local_base),
+                    fenv.frame.this_val,
+                    fenv.frame.this_class,
+                    Some(chain_cls),
+                    fenv.frame.active_chain,
+                    Some(method),
+                    next_pos,
+                    fenv.depth + 1,
+                    env,
+                );
+            }
+            let mkind = program.method_builtin(method);
+            if mkind == MethodBuiltinKind::None
+                && !matches!(fenv.frame.this_val, Val::Builtin(BuiltinRef::CeApi))
+            {
+                return Ok(Val::Null);
+            }
+            if let Some(v) = stdlib::eval_method_builtin(
+                self,
+                fenv.frame.this_val,
+                None,
+                method,
+                mkind,
+                &[],
+                &[],
+                &[],
+                false,
+                fenv,
+                program,
+                env.interner,
+                env.ctx,
+            )? {
+                return Ok(v);
+            }
+            return Ok(Val::Null);
+        }
+
+        let need_lvals = !args.is_empty() && (program.str_flags(method) & STR_FLAG_MAY_NEED_LVALS) != 0;
+        let root_mark = self.active_roots.len();
+        let mut lvals = if need_lvals {
+            let mut v = self.lvals_pool.pop().unwrap_or_default();
+            v.clear();
+            Some(v)
+        } else {
+            None
+        };
+
+        let res = (|| -> Result<Val, VmExecError> {
+            let mut inline_buf = [Val::Null; 8];
+            let mut heap_vals = Vec::new();
+            let arg_vals: &[Val] = if args.is_empty() {
+                &[]
+            } else if let Some(ref mut lv_vec) = lvals {
+                heap_vals.reserve(args.len());
+                self.eval_call_args_with_lvals(args, &mut heap_vals, lv_vec, fenv, env)?;
+                &heap_vals
+            } else if args.len() <= 8 {
+                let pin_locals = args.len() > 1;
+                for (i, a) in args.iter().enumerate() {
+                    inline_buf[i] = self.eval_arg_fast(a, pin_locals, fenv, env)?;
+                }
+                &inline_buf[..args.len()]
+            } else {
+                heap_vals.reserve(args.len());
+                for a in args {
+                    heap_vals.push(self.eval_arg_fast(a, true, fenv, env)?);
+                }
+                &heap_vals
+            };
+            let arg_lvals: &[Option<LValue>] = lvals.as_deref().unwrap_or(&[]);
+
+            let Some(chain_cls) = fenv.frame.active_chain_class.or(fenv.frame.this_class) else {
+                return Ok(Val::Null);
+            };
+            if Some(method) == fenv.frame.active_method {
+                if fenv.frame.active_layer_pos > 0 {
+                    let next_pos = fenv.frame.active_layer_pos - 1;
+                    let fid = fenv.frame.active_chain[next_pos];
+                    return self.exec_func_inner(
+                        fid,
+                        arg_vals,
+                        arg_lvals,
+                        Some(fenv.local_base),
+                        fenv.frame.this_val,
+                        fenv.frame.this_class,
+                        Some(chain_cls),
+                        fenv.frame.active_chain,
+                        Some(method),
+                        next_pos,
+                        fenv.depth + 1,
+                        env,
+                    );
+                }
+                let mkind = program.method_builtin(method);
+                if (mkind != MethodBuiltinKind::None
+                    || matches!(fenv.frame.this_val, Val::Builtin(BuiltinRef::CeApi)))
+                    && let Some(v) = stdlib::eval_method_builtin(
+                        self,
+                        fenv.frame.this_val,
+                        None,
+                        method,
+                        mkind,
+                        arg_vals,
+                        arg_lvals,
+                        args,
+                        false,
+                        fenv,
+                        program,
+                        env.interner,
+                        env.ctx,
+                    )?
+                {
+                    return Ok(v);
+                }
+                return Ok(Val::Null);
+            }
+            // `super.OtherMethod(...)` -> dispatch to defining class's base chain
+            let base_cls = fenv
+                .frame
+                .defining_class
+                .or(fenv.frame.this_class)
+                .and_then(|c| program.classes[c.0 as usize].base);
+            if let Some(bc) = base_cls {
+                let bchain = program.resolve_method_chain(bc, method);
+                if let Some(&fid) = bchain.last() {
+                    return self.exec_func_inner(
+                        fid,
+                        arg_vals,
+                        arg_lvals,
+                        Some(fenv.local_base),
+                        fenv.frame.this_val,
+                        fenv.frame.this_class,
+                        Some(bc),
+                        bchain,
+                        Some(method),
+                        bchain.len() - 1,
+                        fenv.depth + 1,
+                        env,
+                    );
+                }
+            }
+            Ok(Val::Null)
+        })();
+
+        if let Some(mut lv_vec) = lvals {
+            lv_vec.clear();
+            self.lvals_pool.push(lv_vec);
+        }
+        self.active_roots.truncate(root_mark);
+        res
+    }
+
+    fn eval_method_call<'a>(
+        &mut self,
+        object: &RExpr,
+        method: StrId,
+        args: &[RExpr],
+        is_stmt_expr: bool,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<Val, VmExecError> {
+        self.bump_step(&mut env.steps_used)?;
+        let program = env.program;
+        let flags = program.str_flags(method);
+        let mkind = program.method_builtin(method);
+
+        let recv_lvalue = if is_stmt_expr && (flags & STR_FLAG_MUTATES_RECV) != 0 {
+            self.resolve_lvalue(object, fenv, env)?
+        } else {
+            None
+        };
+
+        // Fast zero-arg builtin singleton path (e.g. `GetGame().GetWorld()`, `player.GetInventory()`)
+        if recv_lvalue.is_none() && args.is_empty() {
+            let receiver = self.eval_expr(object, fenv, env)?;
+            if let Val::Builtin(b) = receiver {
+                match (b, mkind) {
+                    (BuiltinRef::Game, MethodBuiltinKind::GetWorld) => {
+                        return Ok(Val::Builtin(BuiltinRef::World));
+                    }
+                    (BuiltinRef::HookPlayer, MethodBuiltinKind::GetInventory) => {
+                        return Ok(Val::Builtin(BuiltinRef::Inventory(None)));
+                    }
+                    (BuiltinRef::Game, MethodBuiltinKind::GetCallQueue) => {
+                        return Ok(Val::Builtin(BuiltinRef::CallQueue));
+                    }
+                    (BuiltinRef::Game, MethodBuiltinKind::GetMission) => {
+                        return Ok(self.mission_instance.map(Val::Obj).unwrap_or(Val::Null));
+                    }
+                    (
+                        BuiltinRef::Game,
+                        MethodBuiltinKind::IsServer
+                        | MethodBuiltinKind::IsDedicatedServer
+                        | MethodBuiltinKind::IsMultiplayer,
+                    ) => return Ok(Val::Bool(true)),
+                    _ => {}
+                }
+                let root_mark = self.active_roots.len();
+                self.pin_val(receiver);
+                let res = stdlib::eval_method_builtin(
+                    self,
+                    receiver,
+                    None,
+                    method,
+                    mkind,
+                    &[],
+                    &[],
+                    &[],
+                    is_stmt_expr,
+                    fenv,
+                    program,
+                    env.interner,
+                    env.ctx,
+                );
+                self.active_roots.truncate(root_mark);
+                return Ok(res?.unwrap_or(Val::Null));
+            }
+            return self.dispatch_method_call_with_args(
+                receiver,
+                None,
+                method,
+                mkind,
+                flags,
+                &[],
+                &[],
+                &[],
+                is_stmt_expr,
+                fenv,
+                env,
+            );
+        }
+
+        let need_lvals = !args.is_empty() && (flags & STR_FLAG_MAY_NEED_LVALS) != 0;
+
+        // Fast 1-arg path (e.g. `CreateInInventory("Apple")`, `Insert(x)`, `Get(i)`) without 128B buffer zeroing
+        if recv_lvalue.is_none() && !need_lvals && args.len() == 1 {
+            let root_mark = self.active_roots.len();
+            let res = (|| -> Result<Val, VmExecError> {
+                let receiver = self.eval_expr(object, fenv, env)?;
+                self.pin_val(receiver);
+                let arg0 = self.eval_arg_fast(&args[0], false, fenv, env)?;
+                let arg_slice = [arg0];
+                self.dispatch_method_call_with_args(
+                    receiver,
+                    None,
+                    method,
+                    mkind,
+                    flags,
+                    &arg_slice,
+                    &[],
+                    args,
+                    is_stmt_expr,
+                    fenv,
+                    env,
+                )
+            })();
+            if self.active_roots.len() > root_mark {
+                self.active_roots.truncate(root_mark);
+            }
+            return res;
+        }
+
+        let root_mark = self.active_roots.len();
+        if let Some(ref lv) = recv_lvalue {
+            self.pin_lvalue(lv);
+        }
+        let mut lvals = if need_lvals {
+            let mut v = self.lvals_pool.pop().unwrap_or_default();
+            v.clear();
+            Some(v)
+        } else {
+            None
+        };
+
+        let res = (|| -> Result<Val, VmExecError> {
+            let receiver = self.eval_expr(object, fenv, env)?;
+            self.pin_val(receiver);
+
+            let mut inline_buf = [Val::Null; 8];
+            let mut heap_vals = Vec::new();
+            let arg_vals: &[Val] = if args.is_empty() {
+                &[]
+            } else if let Some(ref mut lv_vec) = lvals {
+                heap_vals.reserve(args.len());
+                self.eval_call_args_with_lvals(args, &mut heap_vals, lv_vec, fenv, env)?;
+                &heap_vals
+            } else if args.len() <= 8 {
+                let pin_locals = args.len() > 1;
+                for (i, a) in args.iter().enumerate() {
+                    inline_buf[i] = self.eval_arg_fast(a, pin_locals, fenv, env)?;
+                }
+                &inline_buf[..args.len()]
+            } else {
+                heap_vals.reserve(args.len());
+                for a in args {
+                    heap_vals.push(self.eval_arg_fast(a, true, fenv, env)?);
+                }
+                &heap_vals
+            };
+            let arg_lvals: &[Option<LValue>] = lvals.as_deref().unwrap_or(&[]);
+
+            self.dispatch_method_call_with_args(
+                receiver,
+                recv_lvalue.as_ref(),
+                method,
+                mkind,
+                flags,
+                arg_vals,
+                arg_lvals,
+                args,
+                is_stmt_expr,
+                fenv,
+                env,
+            )
+        })();
+
+        if let Some(mut lv_vec) = lvals {
+            lv_vec.clear();
+            self.lvals_pool.push(lv_vec);
+        }
+        if self.active_roots.len() > root_mark {
+            self.active_roots.truncate(root_mark);
+        }
+        res
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn eval_call_args(
+    #[inline]
+    fn dispatch_method_call_with_args<'a>(
+        &mut self,
+        receiver: Val,
+        recv_lvalue: Option<&LValue>,
+        method: StrId,
+        mkind: MethodBuiltinKind,
+        flags: u8,
+        arg_vals: &[Val],
+        arg_lvals: &[Option<LValue>],
+        arg_exprs: &[RExpr],
+        is_stmt_expr: bool,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<Val, VmExecError> {
+        let program = env.program;
+
+        match receiver {
+            // 1. Built-in singleton / handle -> straight to stdlib (never ClassType or Obj script method)
+            Val::Builtin(_) | Val::StaticStr(_) | Val::DynStr(_) | Val::Vec3(_)
+            | Val::Int(_) | Val::Float(_) | Val::Bool(_) => {
+                if let Some(v) = stdlib::eval_method_builtin(
+                    self,
+                    receiver,
+                    recv_lvalue,
+                    method,
+                    mkind,
+                    arg_vals,
+                    arg_lvals,
+                    arg_exprs,
+                    is_stmt_expr,
+                    fenv,
+                    program,
+                    env.interner,
+                    env.ctx,
+                )? {
+                    return Ok(v);
+                }
+                Ok(Val::Null)
+            }
+            // 2. Static method call on a ClassType (`MyClass.StaticMethod(...)` or `PlayerBase.CastTo(...)`)
+            Val::ClassType(cid) => {
+                if mkind == MethodBuiltinKind::Spawn {
+                    let saved_layers = env.layers_run;
+                    let oid = self.instantiate_class_inner(cid, arg_vals, fenv.depth + 1, env);
+                    env.layers_run = saved_layers;
+                    return Ok(Val::Obj(oid?));
+                }
+                if matches!(
+                    mkind,
+                    MethodBuiltinKind::CastTo
+                        | MethodBuiltinKind::Cast
+                        | MethodBuiltinKind::IsInherited
+                        | MethodBuiltinKind::ToString
+                ) && let Some(v) = stdlib::eval_method_builtin(
+                    self,
+                    receiver,
+                    recv_lvalue,
+                    method,
+                    mkind,
+                    arg_vals,
+                    arg_lvals,
+                    arg_exprs,
+                    is_stmt_expr,
+                    fenv,
+                    program,
+                    env.interner,
+                    env.ctx,
+                )? {
+                    return Ok(v);
+                }
+                if (flags & STR_FLAG_ANY_METHOD) != 0 {
+                    let chain = program.resolve_method_chain(cid, method);
+                    if let Some(&fid) = chain.last() {
+                        let saved_layers = env.layers_run;
+                        let res = self.exec_func_inner(
+                            fid,
+                            arg_vals,
+                            arg_lvals,
+                            Some(fenv.local_base),
+                            Val::Null,
+                            Some(cid),
+                            Some(cid),
+                            chain,
+                            Some(method),
+                            chain.len() - 1,
+                            fenv.depth + 1,
+                            env,
+                        );
+                        env.layers_run = saved_layers;
+                        return res;
+                    }
+                }
+                Ok(Val::Null)
+            }
+            // 3. Dynamic script method dispatch on heap instance or modded GameEntity, then stdlib fallback
+            Val::Obj(oid) => {
+                if (flags & STR_FLAG_ANY_METHOD) != 0
+                    && let Some(rcid) = self.val_runtime_class(Val::Obj(oid), program)
+                {
+                    let chain = program.resolve_method_chain(rcid, method);
+                    if let Some(&fid) = chain.last()
+                        && program.functions[fid.0 as usize].body.is_some()
+                    {
+                        let saved_layers = env.layers_run;
+                        let res = self.exec_func_inner(
+                            fid,
+                            arg_vals,
+                            arg_lvals,
+                            Some(fenv.local_base),
+                            receiver,
+                            Some(rcid),
+                            Some(rcid),
+                            chain,
+                            Some(method),
+                            chain.len() - 1,
+                            fenv.depth + 1,
+                            env,
+                        );
+                        env.layers_run = saved_layers;
+                        return res;
+                    }
+                }
+                if mkind != MethodBuiltinKind::None
+                    && let Some(v) = stdlib::eval_method_builtin(
+                        self,
+                        receiver,
+                        recv_lvalue,
+                        method,
+                        mkind,
+                        arg_vals,
+                        arg_lvals,
+                        arg_exprs,
+                        is_stmt_expr,
+                        fenv,
+                        program,
+                        env.interner,
+                        env.ctx,
+                    )?
+                {
+                    return Ok(v);
+                }
+                Ok(Val::Null)
+            }
+            Val::Null => Ok(Val::Null),
+        }
+    }
+
+    fn eval_free_call<'a>(
+        &mut self,
+        callee: &RExpr,
+        args: &[RExpr],
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<Val, VmExecError> {
+        self.bump_step(&mut env.steps_used)?;
+        let program = env.program;
+
+        if let RExpr::Name(name_id) = callee {
+            let flags = program.str_flags(*name_id);
+
+            // Ultra-fast 0-arg global engine singleton path (`GetGame()`, `GetRPCManager()`, `GetHive()`, `GetCEApi()`)
+            if args.is_empty() && (flags & (STR_FLAG_ANY_METHOD | STR_FLAG_ANY_GLOBAL_FN)) == 0 {
+                match program.global_builtin(*name_id) {
+                    GlobalBuiltinKind::GetGame => return Ok(Val::Builtin(BuiltinRef::Game)),
+                    GlobalBuiltinKind::GetRpcManager => {
+                        return Ok(Val::Builtin(BuiltinRef::RpcManager));
+                    }
+                    GlobalBuiltinKind::GetHive => return Ok(Val::Builtin(BuiltinRef::Hive)),
+                    GlobalBuiltinKind::GetCeApi => return Ok(Val::Builtin(BuiltinRef::CeApi)),
+                    _ => {}
+                }
+            }
+
+            let need_lvals = !args.is_empty() && (flags & STR_FLAG_MAY_NEED_LVALS) != 0;
+            let root_mark = self.active_roots.len();
+            let mut lvals = if need_lvals {
+                let mut v = self.lvals_pool.pop().unwrap_or_default();
+                v.clear();
+                Some(v)
+            } else {
+                None
+            };
+
+            let res = (|| -> Result<Val, VmExecError> {
+                let mut inline_buf = [Val::Null; 8];
+                let mut heap_vals = Vec::new();
+                let arg_vals: &[Val] = if args.is_empty() {
+                    &[]
+                } else if let Some(ref mut lv_vec) = lvals {
+                    heap_vals.reserve(args.len());
+                    self.eval_call_args_with_lvals(args, &mut heap_vals, lv_vec, fenv, env)?;
+                    &heap_vals
+                } else if args.len() <= 8 {
+                    let pin_locals = args.len() > 1;
+                    for (i, a) in args.iter().enumerate() {
+                        inline_buf[i] = self.eval_arg_fast(a, pin_locals, fenv, env)?;
+                    }
+                    &inline_buf[..args.len()]
+                } else {
+                    heap_vals.reserve(args.len());
+                    for a in args {
+                        heap_vals.push(self.eval_arg_fast(a, true, fenv, env)?);
+                    }
+                    &heap_vals
+                };
+                let arg_lvals: &[Option<LValue>] = lvals.as_deref().unwrap_or(&[]);
+
+                // 1. Method on current `this` class
+                if (flags & STR_FLAG_ANY_METHOD) != 0
+                    && let Some(tcid) = fenv.frame.this_class
+                {
+                    let chain = program.resolve_method_chain(tcid, *name_id);
+                    if let Some(&fid) = chain.last()
+                        && program.functions[fid.0 as usize].body.is_some()
+                    {
+                        let saved_layers = env.layers_run;
+                        let r = self.exec_func_inner(
+                            fid,
+                            arg_vals,
+                            arg_lvals,
+                            Some(fenv.local_base),
+                            fenv.frame.this_val,
+                            Some(tcid),
+                            Some(tcid),
+                            chain,
+                            Some(*name_id),
+                            chain.len() - 1,
+                            fenv.depth + 1,
+                            env,
+                        );
+                        env.layers_run = saved_layers;
+                        return r;
+                    }
+                }
+                // 2. Global script function
+                if (flags & STR_FLAG_ANY_GLOBAL_FN) != 0
+                    && let Some(gchain) = program.global_functions.get(name_id)
+                    && let Some(&fid) = gchain.last()
+                    && program.functions[fid.0 as usize].body.is_some()
+                {
+                    let saved_layers = env.layers_run;
+                    let r = self.exec_func_inner(
+                        fid,
+                        arg_vals,
+                        arg_lvals,
+                        Some(fenv.local_base),
+                        Val::Null,
+                        None,
+                        None,
+                        &[],
+                        Some(*name_id),
+                        gchain.len() - 1,
+                        fenv.depth + 1,
+                        env,
+                    );
+                    env.layers_run = saved_layers;
+                    return r;
+                }
+                // 3. Global stdlib / engine builtin function
+                let gkind = program.global_builtin(*name_id);
+                if gkind != GlobalBuiltinKind::None
+                    && let Some(v) = stdlib::eval_global_builtin(
+                        self,
+                        gkind,
+                        arg_vals,
+                        arg_lvals,
+                        args,
+                        fenv,
+                        program,
+                        env.interner,
+                        env.ctx,
+                    )?
+                {
+                    return Ok(v);
+                }
+                // 4. Builtin method on implicit `this`
+                if fenv.frame.this_val != Val::Null {
+                    let mkind = program.method_builtin(*name_id);
+                    if (mkind != MethodBuiltinKind::None
+                        || matches!(fenv.frame.this_val, Val::Builtin(BuiltinRef::CeApi)))
+                        && let Some(v) = stdlib::eval_method_builtin(
+                            self,
+                            fenv.frame.this_val,
+                            None,
+                            *name_id,
+                            mkind,
+                            arg_vals,
+                            arg_lvals,
+                            args,
+                            false,
+                            fenv,
+                            program,
+                            env.interner,
+                            env.ctx,
+                        )?
+                    {
+                        return Ok(v);
+                    }
+                }
+                // 5. Proto / native / unknown stub -> return safe default
+                if (flags & STR_FLAG_ANY_GLOBAL_FN) != 0
+                    && let Some(gchain) = program.global_functions.get(name_id)
+                    && let Some(&fid) = gchain.last()
+                {
+                    return Ok(program.functions[fid.0 as usize].default_ret_val);
+                }
+                Ok(Val::Null)
+            })();
+
+            if let Some(mut lv_vec) = lvals {
+                lv_vec.clear();
+                self.lvals_pool.push(lv_vec);
+            }
+            self.active_roots.truncate(root_mark);
+            return res;
+        }
+
+        // Indirect call via FuncRef value
+        let root_mark = self.active_roots.len();
+        let mut lv_vec = self.lvals_pool.pop().unwrap_or_default();
+        lv_vec.clear();
+        let res = (|| -> Result<Val, VmExecError> {
+            let mut arg_vals = Vec::with_capacity(args.len());
+            self.eval_call_args_with_lvals(args, &mut arg_vals, &mut lv_vec, fenv, env)?;
+            let callee_val = self.eval_expr(callee, fenv, env)?;
+            self.pin_val(callee_val);
+            if let Val::Obj(oid) = callee_val
+                && let Some(Some(HeapObject::FuncRef {
+                    target,
+                    class_id,
+                    method_name,
+                })) = self.heap.get(oid.0 as usize)
+            {
+                let (target, class_id, method_name) = (*target, *class_id, *method_name);
+                if let Some(cid) = class_id {
+                    let chain = program.resolve_method_chain(cid, method_name);
+                    if let Some(&fid) = chain.last() {
+                        let saved_layers = env.layers_run;
+                        let r = self.exec_func_inner(
+                            fid,
+                            &arg_vals,
+                            &lv_vec,
+                            Some(fenv.local_base),
+                            target.map(Val::Obj).unwrap_or(Val::Null),
+                            Some(cid),
+                            Some(cid),
+                            chain,
+                            Some(method_name),
+                            chain.len() - 1,
+                            fenv.depth + 1,
+                            env,
+                        );
+                        env.layers_run = saved_layers;
+                        return r;
+                    }
+                } else if let Some(gchain) = program.global_functions.get(&method_name)
+                    && let Some(&fid) = gchain.last()
+                {
+                    let saved_layers = env.layers_run;
+                    let r = self.exec_func_inner(
+                        fid,
+                        &arg_vals,
+                        &lv_vec,
+                        Some(fenv.local_base),
+                        Val::Null,
+                        None,
+                        None,
+                        &[],
+                        Some(method_name),
+                        gchain.len() - 1,
+                        fenv.depth + 1,
+                        env,
+                    );
+                    env.layers_run = saved_layers;
+                    return r;
+                }
+            }
+            Ok(Val::Null)
+        })();
+        lv_vec.clear();
+        self.lvals_pool.push(lv_vec);
+        self.active_roots.truncate(root_mark);
+        res
+    }
+
+    fn eval_new_expr<'a>(
+        &mut self,
+        resolved_type: &TypeRef,
+        args: &[RExpr],
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<Val, VmExecError> {
+        self.bump_step(&mut env.steps_used)?;
+        let program = env.program;
+        let root_mark = self.active_roots.len();
+        let res = (|| -> Result<Val, VmExecError> {
+            let mut inline_buf = [Val::Null; 8];
+            let mut heap_vals = Vec::new();
+            let arg_vals: &[Val] = if args.is_empty() {
+                &[]
+            } else if args.len() <= 8 {
+                let pin_locals = args.len() > 1;
+                for (i, a) in args.iter().enumerate() {
+                    inline_buf[i] = self.eval_arg_fast(a, pin_locals, fenv, env)?;
+                }
+                &inline_buf[..args.len()]
+            } else {
+                heap_vals.reserve(args.len());
+                for a in args {
+                    heap_vals.push(self.eval_arg_fast(a, true, fenv, env)?);
+                }
+                &heap_vals
+            };
+            match resolved_type.name.as_str() {
+                "array" => {
+                    let elem_type = resolved_type
+                        .type_args
+                        .first()
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    let oid = self.alloc_obj(HeapObject::Array {
+                        elem_type,
+                        items: Vec::new(),
+                    })?;
+                    Ok(Val::Obj(oid))
+                }
+                "map" => {
+                    let key_type = resolved_type
+                        .type_args
+                        .first()
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    let val_type = resolved_type
+                        .type_args
+                        .get(1)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    let oid = self.alloc_obj(HeapObject::Map {
+                        key_type,
+                        val_type,
+                        entries: Vec::new(),
+                    })?;
+                    Ok(Val::Obj(oid))
+                }
+                "set" => {
+                    let elem_type = resolved_type
+                        .type_args
+                        .first()
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    let oid = self.alloc_obj(HeapObject::Set {
+                        elem_type,
+                        items: Vec::new(),
+                    })?;
+                    Ok(Val::Obj(oid))
+                }
+                "Param1" | "Param2" | "Param3" | "Param4" => {
+                    let arity: u8 = match resolved_type.name.as_str() {
+                        "Param1" => 1,
+                        "Param2" => 2,
+                        "Param3" => 3,
+                        _ => 4,
+                    };
+                    let mut values = [Val::Null; 4];
+                    for (i, slot) in values.iter_mut().enumerate().take(usize::from(arity)) {
+                        if let Some(&a) = arg_vals.get(i) {
+                            *slot = a;
+                        } else if let Some(ta) = resolved_type.type_args.get(i) {
+                            *slot = default_val_for_type(&ta.name, env.interner);
+                        }
+                    }
+                    let oid = self.alloc_obj(HeapObject::Param { arity, values })?;
+                    Ok(Val::Obj(oid))
+                }
+                other => {
+                    if let Some(cid) = program.lookup_class(other) {
+                        let saved_layers = env.layers_run;
+                        let oid =
+                            self.instantiate_class_inner(cid, arg_vals, fenv.depth + 1, env);
+                        env.layers_run = saved_layers;
+                        Ok(Val::Obj(oid?))
+                    } else {
+                        Ok(Val::Null)
+                    }
+                }
+            }
+        })();
+        self.active_roots.truncate(root_mark);
+        res
+    }
+
+    fn eval_call_args_with_lvals<'a>(
         &mut self,
         args: &[RExpr],
-        locals: &mut [Val],
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
-    ) -> Result<(Vec<Val>, Vec<Option<LValue>>), VmExecError> {
-        let mut vals = Vec::with_capacity(args.len());
-        let mut lvals = Vec::with_capacity(args.len());
+        vals: &mut Vec<Val>,
+        lvals: &mut Vec<Option<LValue>>,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
+    ) -> Result<(), VmExecError> {
+        let program = env.program;
         for a in args {
             match a {
                 RExpr::Index { object, index } => {
-                    let target = self.eval_expr(
-                        object,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let target = self.eval_expr(object, fenv, env)?;
                     self.pin_val(target);
-                    let idx_val = self.eval_expr(
-                        index,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let idx_val = self.eval_expr(index, fenv, env)?;
                     self.pin_val(idx_val);
-                    let v = self.read_index(target, idx_val, interner);
+                    let v = self.read_index(target, idx_val, env.interner);
                     self.pin_val(v);
                     vals.push(v);
                     lvals.push(Some(LValue::Index {
@@ -5409,51 +6280,29 @@ impl VmCore {
                     }));
                 }
                 RExpr::Member { object, member } => {
-                    if let RExpr::Name(base_id) = object.as_ref() {
-                        let base_name = interner.get(*base_id);
-                        let mem_name = interner.get(*member);
-                        if let Some(&ev) = program
-                            .scoped_enums
-                            .get(&(base_name.to_string(), mem_name.to_string()))
-                        {
-                            vals.push(Val::Int(ev));
-                            lvals.push(None);
-                            continue;
-                        }
+                    if let RExpr::Name(base_id) = object.as_ref()
+                        && let Some(&ev) = program.scoped_enums.get(&(*base_id, *member))
+                    {
+                        vals.push(Val::Int(ev));
+                        lvals.push(None);
+                        continue;
                     }
-                    let recv = self.eval_expr(
-                        object,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let recv = self.eval_expr(object, fenv, env)?;
                     self.pin_val(recv);
-                    let lv = self.member_lvalue(recv, *member, program, interner);
-                    let v = self.read_member(recv, *member, program, interner)?;
+                    let lv = self.member_lvalue(recv, *member, program);
+                    let v = self.read_member(recv, *member, program)?;
                     self.pin_val(v);
                     vals.push(v);
                     lvals.push(lv);
                 }
                 other => {
-                    let lv = self.resolve_lvalue_if_simple(other, locals, frame, program, interner);
-                    let v = self.eval_expr(
+                    let lv = self.resolve_lvalue_if_simple(
                         other,
-                        locals,
-                        local_types,
-                        frame,
+                        fenv.local_base,
+                        fenv.frame,
                         program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    );
+                    let v = self.eval_expr(other, fenv, env)?;
                     self.pin_val(v);
                     if let Some(ref lval) = lv {
                         self.pin_lvalue(lval);
@@ -5463,15 +6312,14 @@ impl VmCore {
                 }
             }
         }
-        Ok((vals, lvals))
+        Ok(())
     }
 
     fn eval_name(
         &mut self,
         name_id: StrId,
-        frame: CallFrameContext,
+        frame: CallFrameContext<'_>,
         program: &RuntimeProgram,
-        interner: &StringInterner,
     ) -> Result<Val, VmExecError> {
         // 1. Instance field on `this`
         if let (Val::Obj(oid), Some(tcid)) = (frame.this_val, frame.this_class)
@@ -5493,20 +6341,18 @@ impl VmCore {
         if let Some(&ev) = program.unscoped_enums_by_str.get(&name_id) {
             return Ok(Val::Int(ev));
         }
-        // 5. Builtin namespaces
-        match interner.get(name_id) {
-            "Math" => return Ok(Val::Builtin(BuiltinRef::Math)),
-            "Class" => return Ok(Val::Builtin(BuiltinRef::ClassNs)),
-            "vector" => return Ok(Val::Builtin(BuiltinRef::VectorNs)),
-            "string" => return Ok(Val::Builtin(BuiltinRef::StringNs)),
-            _ => {}
+        // 5. Builtin namespaces (O(1) array load!)
+        if let Some(ns) = program.builtin_ns(name_id) {
+            return Ok(Val::Builtin(ns));
         }
         // 6. Class type name (for `MyClass.StaticMethod()`, `MyClass.CastTo(...)`, `typename t = MyClass;`)
         if let Some(&cid) = program.class_by_str.get(&name_id) {
             return Ok(Val::ClassType(cid));
         }
+        let flags = program.str_flags(name_id);
         // 7. Method reference on `this` (e.g. `CallLater(MyMethod, 1000)`)
-        if let Some(tcid) = frame.this_class
+        if (flags & STR_FLAG_ANY_METHOD) != 0
+            && let Some(tcid) = frame.this_class
             && !program.resolve_method_chain(tcid, name_id).is_empty()
         {
             let target = match frame.this_val {
@@ -5521,7 +6367,7 @@ impl VmCore {
             return Ok(Val::Obj(fref));
         }
         // 8. Global function reference (e.g. `CallLater(GlobalTick, 1000)`)
-        if program.global_functions.contains_key(&name_id) {
+        if (flags & STR_FLAG_ANY_GLOBAL_FN) != 0 && program.global_functions.contains_key(&name_id) {
             let fref = self.alloc_obj(HeapObject::FuncRef {
                 target: None,
                 class_id: None,
@@ -5537,11 +6383,10 @@ impl VmCore {
         obj_val: Val,
         member: StrId,
         program: &RuntimeProgram,
-        interner: &StringInterner,
     ) -> Result<Val, VmExecError> {
-        let mname = interner.get(member);
+        let prop = program.static_prop(member);
         // Static constants on Math / vector
-        if let Some(v) = stdlib::eval_static_property(obj_val, mname) {
+        if let Some(v) = stdlib::eval_static_property(obj_val, prop) {
             return Ok(v);
         }
         match obj_val {
@@ -5549,7 +6394,9 @@ impl VmCore {
                 if let Some(slot) = program.find_static_field(cid, member) {
                     return Ok(self.static_slots.get(slot).copied().unwrap_or(Val::Null));
                 }
-                if !program.resolve_method_chain(cid, member).is_empty() {
+                if (program.str_flags(member) & STR_FLAG_ANY_METHOD) != 0
+                    && !program.resolve_method_chain(cid, member).is_empty()
+                {
                     let fref = self.alloc_obj(HeapObject::FuncRef {
                         target: None,
                         class_id: Some(cid),
@@ -5559,62 +6406,57 @@ impl VmCore {
                 }
                 Ok(Val::Null)
             }
-            Val::Obj(oid) => {
-                match self.heap.get(oid.0 as usize).and_then(Option::as_ref) {
-                    Some(HeapObject::Param { arity, values }) => {
-                        let slot = match mname {
-                            "param1" => Some(0),
-                            "param2" => Some(1),
-                            "param3" => Some(2),
-                            "param4" => Some(3),
-                            _ => None,
-                        };
-                        if let Some(s) = slot
-                            && s < usize::from(*arity)
-                        {
-                            return Ok(values[s]);
-                        }
-                        Ok(Val::Null)
+            Val::Obj(oid) => match self.heap.get(oid.0 as usize).and_then(Option::as_ref) {
+                Some(HeapObject::Param { arity, values }) => {
+                    if let Some(s) = prop.param_slot()
+                        && s < usize::from(*arity)
+                    {
+                        return Ok(values[s]);
                     }
-                    Some(HeapObject::Instance { class_id, fields }) => {
-                        let cid = *class_id;
-                        if let Some(&fidx) = program.classes[cid.0 as usize].field_index.get(&member) {
-                            return Ok(fields.get(fidx).copied().unwrap_or(Val::Null));
-                        }
-                        if let Some(slot) = program.find_static_field(cid, member) {
-                            return Ok(self.static_slots.get(slot).copied().unwrap_or(Val::Null));
-                        }
-                        if !program.resolve_method_chain(cid, member).is_empty() {
-                            let fref = self.alloc_obj(HeapObject::FuncRef {
-                                target: Some(oid),
-                                class_id: Some(cid),
-                                method_name: member,
-                            })?;
-                            return Ok(Val::Obj(fref));
-                        }
-                        Ok(Val::Null)
-                    }
-                    Some(HeapObject::GameEntity(e)) => {
-                        let cid = e.class_id;
-                        if let Some(&fidx) = program.classes[cid.0 as usize].field_index.get(&member) {
-                            return Ok(e.fields.get(fidx).copied().unwrap_or(Val::Null));
-                        }
-                        if let Some(slot) = program.find_static_field(cid, member) {
-                            return Ok(self.static_slots.get(slot).copied().unwrap_or(Val::Null));
-                        }
-                        if !program.resolve_method_chain(cid, member).is_empty() {
-                            let fref = self.alloc_obj(HeapObject::FuncRef {
-                                target: Some(oid),
-                                class_id: Some(cid),
-                                method_name: member,
-                            })?;
-                            return Ok(Val::Obj(fref));
-                        }
-                        Ok(Val::Null)
-                    }
-                    _ => Ok(Val::Null),
+                    Ok(Val::Null)
                 }
-            }
+                Some(HeapObject::Instance { class_id, fields }) => {
+                    let cid = *class_id;
+                    if let Some(&fidx) = program.classes[cid.0 as usize].field_index.get(&member) {
+                        return Ok(fields.get(fidx).copied().unwrap_or(Val::Null));
+                    }
+                    if let Some(slot) = program.find_static_field(cid, member) {
+                        return Ok(self.static_slots.get(slot).copied().unwrap_or(Val::Null));
+                    }
+                    if (program.str_flags(member) & STR_FLAG_ANY_METHOD) != 0
+                        && !program.resolve_method_chain(cid, member).is_empty()
+                    {
+                        let fref = self.alloc_obj(HeapObject::FuncRef {
+                            target: Some(oid),
+                            class_id: Some(cid),
+                            method_name: member,
+                        })?;
+                        return Ok(Val::Obj(fref));
+                    }
+                    Ok(Val::Null)
+                }
+                Some(HeapObject::GameEntity(e)) => {
+                    let cid = e.class_id;
+                    if let Some(&fidx) = program.classes[cid.0 as usize].field_index.get(&member) {
+                        return Ok(e.fields.get(fidx).copied().unwrap_or(Val::Null));
+                    }
+                    if let Some(slot) = program.find_static_field(cid, member) {
+                        return Ok(self.static_slots.get(slot).copied().unwrap_or(Val::Null));
+                    }
+                    if (program.str_flags(member) & STR_FLAG_ANY_METHOD) != 0
+                        && !program.resolve_method_chain(cid, member).is_empty()
+                    {
+                        let fref = self.alloc_obj(HeapObject::FuncRef {
+                            target: Some(oid),
+                            class_id: Some(cid),
+                            method_name: member,
+                        })?;
+                        return Ok(Val::Obj(fref));
+                    }
+                    Ok(Val::Null)
+                }
+                _ => Ok(Val::Null),
+            },
             _ => Ok(Val::Null),
         }
     }
@@ -5675,10 +6517,9 @@ impl VmCore {
     fn resolve_lvalue_if_simple(
         &self,
         expr: &RExpr,
-        locals: &[Val],
-        frame: CallFrameContext,
+        local_base: usize,
+        frame: CallFrameContext<'_>,
         program: &RuntimeProgram,
-        interner: &StringInterner,
     ) -> Option<LValue> {
         match expr {
             RExpr::Local(slot) => Some(LValue::Local(*slot)),
@@ -5704,10 +6545,10 @@ impl VmCore {
             RExpr::Member { object, member } => {
                 let recv = match object.as_ref() {
                     RExpr::This => frame.this_val,
-                    RExpr::Local(s) => locals.get(usize::from(*s)).copied().unwrap_or(Val::Null),
+                    RExpr::Local(s) => self.get_local(local_base, *s),
                     _ => return None,
                 };
-                self.member_lvalue(recv, *member, program, interner)
+                self.member_lvalue(recv, *member, program)
             }
             _ => None,
         }
@@ -5718,7 +6559,6 @@ impl VmCore {
         recv: Val,
         member: StrId,
         program: &RuntimeProgram,
-        interner: &StringInterner,
     ) -> Option<LValue> {
         match recv {
             Val::ClassType(cid) => program
@@ -5726,17 +6566,12 @@ impl VmCore {
                 .map(LValue::StaticField),
             Val::Obj(oid) => match self.heap.get(oid.0 as usize).and_then(Option::as_ref)? {
                 HeapObject::Param { .. } => {
-                    let slot = match interner.get(member) {
-                        "param1" => Some(0),
-                        "param2" => Some(1),
-                        "param3" => Some(2),
-                        "param4" => Some(3),
-                        _ => None,
-                    }?;
+                    let slot = program.static_prop(member).param_slot()?;
                     Some(LValue::ParamSlot { obj: oid, slot })
                 }
                 HeapObject::Instance { class_id, .. } => {
-                    if let Some(&fidx) = program.classes[class_id.0 as usize].field_index.get(&member) {
+                    if let Some(&fidx) = program.classes[class_id.0 as usize].field_index.get(&member)
+                    {
                         Some(LValue::InstanceField {
                             obj: oid,
                             field_idx: fidx,
@@ -5748,7 +6583,8 @@ impl VmCore {
                     }
                 }
                 HeapObject::GameEntity(e) => {
-                    if let Some(&fidx) = program.classes[e.class_id.0 as usize].field_index.get(&member) {
+                    if let Some(&fidx) = program.classes[e.class_id.0 as usize].field_index.get(&member)
+                    {
                         Some(LValue::InstanceField {
                             obj: oid,
                             field_idx: fidx,
@@ -5765,87 +6601,34 @@ impl VmCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_lvalue(
+    fn resolve_lvalue<'a>(
         &mut self,
         expr: &RExpr,
-        locals: &mut [Val],
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-        interner: &StringInterner,
-        depth: usize,
-        steps_used: &mut u32,
-        layers_run: &mut usize,
-        ctx: &mut VmExecContext,
+        fenv: &FrameEnv<'a>,
+        env: &mut ExecEnv<'a, '_>,
     ) -> Result<Option<LValue>, VmExecError> {
         match expr {
             RExpr::Local(slot) => Ok(Some(LValue::Local(*slot))),
             RExpr::Name(name_id) => Ok(self.resolve_lvalue_if_simple(
                 &RExpr::Name(*name_id),
-                locals,
-                frame,
-                program,
-                interner,
+                fenv.local_base,
+                fenv.frame,
+                env.program,
             )),
             RExpr::Member { object, member } | RExpr::Scoped { base: object, member } => {
-                let recv = self.eval_expr(
-                    object,
-                    locals,
-                    local_types,
-                    frame,
-                    program,
-                    interner,
-                    depth,
-                    steps_used,
-                    layers_run,
-                    ctx,
-                )?;
-                Ok(self.member_lvalue(recv, *member, program, interner))
+                let recv = self.eval_expr(object, fenv, env)?;
+                Ok(self.member_lvalue(recv, *member, env.program))
             }
             RExpr::Index { object, index } => {
                 let root_mark = self.active_roots.len();
                 let res = (|| -> Result<Option<LValue>, VmExecError> {
-                    let idx_val = self.eval_expr(
-                        index,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let idx_val = self.eval_expr(index, fenv, env)?;
                     self.pin_val(idx_val);
-                    let target = self.eval_expr(
-                        object,
-                        locals,
-                        local_types,
-                        frame,
-                        program,
-                        interner,
-                        depth,
-                        steps_used,
-                        layers_run,
-                        ctx,
-                    )?;
+                    let target = self.eval_expr(object, fenv, env)?;
                     if matches!(target, Val::Vec3(_)) {
                         let comp = idx_val.as_i64();
                         if (0..=2).contains(&comp)
-                            && let Some(base_lv) = self.resolve_lvalue(
-                                object,
-                                locals,
-                                local_types,
-                                frame,
-                                program,
-                                interner,
-                                depth,
-                                steps_used,
-                                layers_run,
-                                ctx,
-                            )?
+                            && let Some(base_lv) = self.resolve_lvalue(object, fenv, env)?
                         {
                             return Ok(Some(LValue::VecComponent {
                                 base: Box::new(base_lv),
@@ -5866,9 +6649,14 @@ impl VmCore {
         }
     }
 
-    pub fn read_lvalue(&mut self, lv: &LValue, locals: &[Val], interner: &StringInterner) -> Val {
+    pub(crate) fn read_lvalue(
+        &mut self,
+        lv: &LValue,
+        local_base: usize,
+        interner: &StringInterner,
+    ) -> Val {
         match lv {
-            LValue::Local(slot) => locals.get(usize::from(*slot)).copied().unwrap_or(Val::Null),
+            LValue::Local(slot) => self.get_local(local_base, *slot),
             LValue::InstanceField { obj, field_idx } => self.read_instance_field(*obj, *field_idx),
             LValue::ParamSlot { obj, slot } => {
                 match self.heap.get(obj.0 as usize).and_then(Option::as_ref) {
@@ -5882,7 +6670,7 @@ impl VmCore {
             LValue::GlobalVar(slot) => self.global_slots.get(*slot).copied().unwrap_or(Val::Null),
             LValue::Index { target, index } => self.read_index(*target, *index, interner),
             LValue::VecComponent { base, component } => {
-                let v = self.read_lvalue(base, locals, interner);
+                let v = self.read_lvalue(base, local_base, interner);
                 match v {
                     Val::Vec3(arr) => Val::Float(f64::from(arr[*component])),
                     _ => Val::Float(0.0),
@@ -5891,22 +6679,19 @@ impl VmCore {
         }
     }
 
-    pub fn write_lvalue(
+    pub(crate) fn write_lvalue(
         &mut self,
         lv: &LValue,
         val: Val,
-        locals: &mut [Val],
+        local_base: usize,
         interner: &StringInterner,
     ) {
         match lv {
             LValue::Local(slot) => {
-                if let Some(cell) = locals.get_mut(usize::from(*slot)) {
-                    *cell = val;
-                    self.set_local_root(*slot, val);
-                }
+                self.set_local(local_base, *slot, val);
             }
             LValue::VecComponent { base, component } => {
-                let cur = self.read_lvalue(base, locals, interner);
+                let cur = self.read_lvalue(base, local_base, interner);
                 let mut arr = match cur {
                     Val::Vec3(a) => a,
                     _ => [0.0; 3],
@@ -5914,7 +6699,7 @@ impl VmCore {
                 if *component < 3 {
                     arr[*component] = val.as_f64() as f32;
                 }
-                self.write_lvalue(base, Val::Vec3(arr), locals, interner);
+                self.write_lvalue(base, Val::Vec3(arr), local_base, interner);
             }
             other => self.write_non_local_lvalue(other, val, interner),
         }
@@ -5968,6 +6753,7 @@ impl VmCore {
         }
     }
 
+    #[inline]
     fn read_instance_field(&self, oid: ObjId, field_idx: usize) -> Val {
         match self.heap.get(oid.0 as usize).and_then(Option::as_ref) {
             Some(HeapObject::Instance { fields, .. }) => {
@@ -5980,6 +6766,7 @@ impl VmCore {
         }
     }
 
+    #[inline]
     fn write_instance_field(&mut self, oid: ObjId, field_idx: usize, val: Val) {
         match self.heap.get_mut(oid.0 as usize).and_then(Option::as_mut) {
             Some(HeapObject::Instance { fields, .. }) => {
@@ -5996,60 +6783,41 @@ impl VmCore {
         }
     }
 
-    fn infer_expr_type(
+    #[inline(always)]
+    pub(crate) fn coerce_for_kind(
         &self,
-        expr: &RExpr,
-        local_types: &[Option<String>],
-        frame: CallFrameContext,
-        program: &RuntimeProgram,
-    ) -> Option<String> {
-        match expr {
-            RExpr::Local(slot) => local_types.get(usize::from(*slot)).and_then(Clone::clone),
-            RExpr::Name(name_id) => {
-                if let Some(tcid) = frame.this_class {
-                    if let Some(&fidx) = program.classes[tcid.0 as usize].field_index.get(name_id) {
-                        return Some(
-                            program.classes[tcid.0 as usize].fields[fidx]
-                                .resolved_type
-                                .name
-                                .clone(),
-                        );
-                    }
-                    if let Some(slot) = program.find_static_field(tcid, *name_id) {
-                        return Some(program.static_fields[slot].resolved_type.name.clone());
-                    }
-                }
-                if let Some(&slot) = program.global_var_index.get(name_id) {
-                    return Some(program.global_vars[slot].resolved_type.name.clone());
-                }
-                None
-            }
-            RExpr::Member { object, member } => {
-                let obj_type = self.infer_expr_type(object, local_types, frame, program)?;
-                let cid = program.lookup_class(&obj_type)?;
-                if let Some(&fidx) = program.classes[cid.0 as usize].field_index.get(member) {
-                    return Some(
-                        program.classes[cid.0 as usize].fields[fidx]
-                            .resolved_type
-                            .name
-                            .clone(),
-                    );
-                }
-                if let Some(slot) = program.find_static_field(cid, *member) {
-                    return Some(program.static_fields[slot].resolved_type.name.clone());
-                }
-                None
-            }
-            RExpr::This => frame
-                .this_class
-                .map(|cid| program.classes[cid.0 as usize].name.clone()),
-            _ => None,
-        }
-    }
-
-    pub fn coerce_for_type(&self, val: Val, type_name: &str, interner: &StringInterner) -> Val {
-        match type_name {
-            "vector" => match val {
+        val: Val,
+        kind: TypeCoerceKind,
+        interner: &StringInterner,
+        empty_str_id: StrId,
+    ) -> Val {
+        match kind {
+            TypeCoerceKind::None | TypeCoerceKind::Void => val,
+            TypeCoerceKind::Int => match val {
+                Val::Int(_) => val,
+                Val::Float(f) => Val::Int(f as i64),
+                Val::Bool(b) => Val::Int(i64::from(b)),
+                Val::Null => Val::Int(0),
+                _ => val,
+            },
+            TypeCoerceKind::Float => match val {
+                Val::Float(_) => val,
+                Val::Int(i) => Val::Float(i as f64),
+                Val::Bool(b) => Val::Float(if b { 1.0 } else { 0.0 }),
+                Val::Null => Val::Float(0.0),
+                _ => val,
+            },
+            TypeCoerceKind::Bool => match val {
+                Val::Bool(_) => val,
+                Val::Int(i) => Val::Bool(i != 0),
+                Val::Null => Val::Bool(false),
+                _ => val,
+            },
+            TypeCoerceKind::String => match val {
+                Val::Null => Val::StaticStr(empty_str_id),
+                _ => val,
+            },
+            TypeCoerceKind::Vector => match val {
                 Val::Vec3(_) => val,
                 Val::Null => Val::Vec3([0.0, 0.0, 0.0]),
                 _ => self
@@ -6057,32 +6825,15 @@ impl VmCore {
                     .map(Val::Vec3)
                     .unwrap_or(val),
             },
-            "int" => match val {
-                Val::Int(_) => val,
-                Val::Float(f) => Val::Int(f as i64),
-                Val::Bool(b) => Val::Int(i64::from(b)),
-                Val::Null => Val::Int(0),
-                _ => val,
-            },
-            "float" => match val {
-                Val::Float(_) => val,
-                Val::Int(i) => Val::Float(i as f64),
-                Val::Bool(b) => Val::Float(if b { 1.0 } else { 0.0 }),
-                Val::Null => Val::Float(0.0),
-                _ => val,
-            },
-            "bool" => match val {
-                Val::Bool(_) => val,
-                Val::Int(i) => Val::Bool(i != 0),
-                Val::Null => Val::Bool(false),
-                _ => val,
-            },
-            "string" => match val {
-                Val::Null => default_val_for_type("string", interner),
-                _ => val,
-            },
-            _ => val,
         }
+    }
+
+    pub fn coerce_for_type(&self, val: Val, type_name: &str, interner: &StringInterner) -> Val {
+        let kind = TypeCoerceKind::from_type_name(type_name);
+        if kind == TypeCoerceKind::String && val == Val::Null {
+            return default_val_for_type("string", interner);
+        }
+        self.coerce_for_kind(val, kind, interner, StrId(0))
     }
 
     pub fn values_equal(
@@ -6132,8 +6883,8 @@ impl VmCore {
                 if matches!(lhs, Val::Null) || matches!(rhs, Val::Null) {
                     return false;
                 }
-                self.val_to_string(lhs, interner, program)
-                    == self.val_to_string(rhs, interner, program)
+                self.val_to_cow_str(lhs, interner, program).as_ref()
+                    == self.val_to_cow_str(rhs, interner, program).as_ref()
             }
             (Val::Obj(a), Val::Obj(b)) => a == b,
             (Val::Builtin(a), Val::Builtin(b)) => a == b,
@@ -6163,9 +6914,16 @@ impl VmCore {
                 if matches!(lhs, Val::StaticStr(_) | Val::DynStr(_))
                     || matches!(rhs, Val::StaticStr(_) | Val::DynStr(_))
                 {
-                    let mut s = self.val_to_string(lhs, interner, program);
-                    s.push_str(&self.val_to_string(rhs, interner, program));
-                    return self.push_dyn_str(s);
+                    let combined = {
+                        let a = self.val_to_cow_str(lhs, interner, program);
+                        let b = self.val_to_cow_str(rhs, interner, program);
+                        let cap = a.len().saturating_add(b.len()).min(MAX_STRING_LEN);
+                        let mut s = String::with_capacity(cap);
+                        s.push_str(&a);
+                        s.push_str(&b);
+                        s
+                    };
+                    return self.push_dyn_str(combined);
                 }
                 if matches!(lhs, Val::Float(_)) || matches!(rhs, Val::Float(_)) {
                     Val::Float(lhs.as_f64() + rhs.as_f64())
@@ -6230,13 +6988,13 @@ impl VmCore {
                 if matches!(lhs, Val::StaticStr(_) | Val::DynStr(_))
                     && matches!(rhs, Val::StaticStr(_) | Val::DynStr(_))
                 {
-                    let a = self.val_to_string(lhs, interner, program);
-                    let b = self.val_to_string(rhs, interner, program);
+                    let a = self.val_to_cow_str(lhs, interner, program);
+                    let b = self.val_to_cow_str(rhs, interner, program);
                     return Val::Bool(match op {
-                        BinOp::Lt => a < b,
-                        BinOp::Le => a <= b,
-                        BinOp::Gt => a > b,
-                        BinOp::Ge => a >= b,
+                        BinOp::Lt => a.as_ref() < b.as_ref(),
+                        BinOp::Le => a.as_ref() <= b.as_ref(),
+                        BinOp::Gt => a.as_ref() > b.as_ref(),
+                        BinOp::Ge => a.as_ref() >= b.as_ref(),
                         _ => false,
                     });
                 }
@@ -6274,6 +7032,72 @@ impl VmCore {
                 self.val_is_truthy(lhs, interner) || self.val_is_truthy(rhs, interner),
             ),
         }
+    }
+}
+
+#[inline(always)]
+fn assign_to_bin_op(op: AssignOp) -> BinOp {
+    match op {
+        AssignOp::AddAssign | AssignOp::Assign => BinOp::Add,
+        AssignOp::SubAssign => BinOp::Sub,
+        AssignOp::MulAssign => BinOp::Mul,
+        AssignOp::DivAssign => BinOp::Div,
+        AssignOp::ModAssign => BinOp::Mod,
+        AssignOp::BitAndAssign => BinOp::BitAnd,
+        AssignOp::BitOrAssign => BinOp::BitOr,
+        AssignOp::BitXorAssign => BinOp::BitXor,
+        AssignOp::ShlAssign => BinOp::Shl,
+        AssignOp::ShrAssign => BinOp::Shr,
+    }
+}
+
+pub(crate) fn infer_expr_type<'a>(
+    expr: &RExpr,
+    local_types: &'a [Option<String>],
+    frame: CallFrameContext<'_>,
+    program: &'a RuntimeProgram,
+) -> Option<&'a str> {
+    match expr {
+        RExpr::Local(slot) => local_types.get(usize::from(*slot)).and_then(Option::as_deref),
+        RExpr::Name(name_id) => {
+            if let Some(tcid) = frame.this_class {
+                if let Some(&fidx) = program.classes[tcid.0 as usize].field_index.get(name_id) {
+                    return Some(
+                        program.classes[tcid.0 as usize].fields[fidx]
+                            .resolved_type
+                            .name
+                            .as_str(),
+                    );
+                }
+                if let Some(slot) = program.find_static_field(tcid, *name_id) {
+                    return Some(program.static_fields[slot].resolved_type.name.as_str());
+                }
+            }
+            if let Some(&slot) = program.global_var_index.get(name_id) {
+                return Some(program.global_vars[slot].resolved_type.name.as_str());
+            }
+            None
+        }
+        RExpr::Member { object, member } => {
+            let obj_type = infer_expr_type(object, local_types, frame, program)?;
+            let cid = program.lookup_class(obj_type)?;
+            if let Some(&fidx) = program.classes[cid.0 as usize].field_index.get(member) {
+                return Some(
+                    program.classes[cid.0 as usize].fields[fidx]
+                        .resolved_type
+                        .name
+                        .as_str(),
+                );
+            }
+            if let Some(slot) = program.find_static_field(cid, *member) {
+                return Some(program.static_fields[slot].resolved_type.name.as_str());
+            }
+            None
+        }
+        RExpr::This => frame
+            .this_class
+            .map(|cid| program.classes[cid.0 as usize].name.as_str()),
+        _ => None,
     }
 }
 

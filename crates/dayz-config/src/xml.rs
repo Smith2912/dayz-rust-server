@@ -77,6 +77,32 @@ impl XmlNode {
     }
 }
 
+const NAME_CHAR_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        lut[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':' || b == b'.';
+        i += 1;
+    }
+    lut
+};
+
+const WS_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    lut[b' ' as usize] = true;
+    lut[b'\t' as usize] = true;
+    lut[b'\n' as usize] = true;
+    lut[b'\r' as usize] = true;
+    lut[0x0C] = true; // ASCII form feed matched by u8::is_ascii_whitespace
+    lut
+};
+
+pub(crate) enum LeafText<'a> {
+    Borrowed(&'a str),
+    Scratch,
+}
+
 pub(crate) struct Cursor<'a> {
     pub(crate) src: &'a str,
     pub(crate) bytes: &'a [u8],
@@ -137,12 +163,13 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub(crate) fn skip_ws(&mut self) {
-        let rest = self.rest_bytes();
-        let advance = rest
-            .iter()
-            .position(|b| !b.is_ascii_whitespace())
-            .unwrap_or(rest.len());
-        self.pos += advance;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = self.pos;
+        while p < len && WS_LUT[bytes[p] as usize] {
+            p += 1;
+        }
+        self.pos = p;
     }
 
     pub(crate) fn skip_misc(&mut self) -> Result<(), XmlError> {
@@ -171,44 +198,58 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub(crate) fn read_name(&mut self) -> Result<&'a str, XmlError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
         let start = self.pos;
-        let rest = &self.bytes[start..];
-        let len = rest
-            .iter()
-            .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')))
-            .unwrap_or(rest.len());
-        if len == 0 {
+        let mut p = start;
+        while p < len && NAME_CHAR_LUT[bytes[p] as usize] {
+            p += 1;
+        }
+        if p == start {
             return Err(XmlError::MalformedTag);
         }
-        self.pos = start + len;
-        Ok(&self.src[start..self.pos])
+        self.pos = p;
+        Ok(&self.src[start..p])
     }
 
+    /// Reads a quoted attribute value in a single pass, returning `(raw_slice, has_ampersand)`.
     #[inline]
-    pub(crate) fn read_attr_value_raw(&mut self) -> Result<&'a str, XmlError> {
-        let quote = *self.bytes.get(self.pos).ok_or(XmlError::UnexpectedEof)?;
+    pub(crate) fn read_attr_value_raw_checked(&mut self) -> Result<(&'a str, bool), XmlError> {
+        let bytes = self.bytes;
+        let quote = *bytes.get(self.pos).ok_or(XmlError::UnexpectedEof)?;
         if quote != b'"' && quote != b'\'' {
             return Err(XmlError::MalformedAttribute);
         }
-        self.pos += 1;
-        let start = self.pos;
-        let rest = &self.bytes[start..];
-        for (offset, &b) in rest.iter().enumerate() {
+        let start = self.pos + 1;
+        let len = bytes.len();
+        let mut p = start;
+        let mut has_amp = false;
+        while p < len {
+            let b = bytes[p];
             if b == quote {
-                let raw = &self.src[start..start + offset];
-                self.pos = start + offset + 1;
-                return Ok(raw);
+                self.pos = p + 1;
+                return Ok((&self.src[start..p], has_amp));
             }
             if b == b'<' {
+                self.pos = start;
                 return Err(XmlError::MalformedAttribute);
             }
+            if b == b'&' {
+                has_amp = true;
+            }
+            p += 1;
         }
+        self.pos = start;
         Err(XmlError::UnexpectedEof)
     }
 
     fn read_attr_value(&mut self) -> Result<String, XmlError> {
-        let raw = self.read_attr_value_raw()?;
-        unescape_entities(raw)
+        let (raw, has_amp) = self.read_attr_value_raw_checked()?;
+        if !has_amp {
+            Ok(raw.to_owned())
+        } else {
+            unescape_entities(raw)
+        }
     }
 
     #[inline]
@@ -241,6 +282,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn read_closing_tag_checked(&mut self, expected: &str) -> Result<(), XmlError> {
         self.pos += 2;
         let close_name = self.read_name()?;
@@ -259,14 +301,15 @@ impl<'a> Cursor<'a> {
     }
 
     /// Parse `<tag attr1="v1" ...>` after `<` has been confirmed, returning `(name, self_closing)`
-    /// and invoking `on_attr(attr_name, raw_attr_value)` after checking duplicate attributes.
-    pub(crate) fn parse_open_tag_with<F>(
+    /// and invoking `on_attr(attr_name, raw_attr_value, has_amp)` after checking duplicate attributes.
+    #[inline]
+    pub(crate) fn parse_open_tag_with_amp<F>(
         &mut self,
         seen_attrs: &mut Vec<&'a str>,
         mut on_attr: F,
     ) -> Result<(&'a str, bool), XmlError>
     where
-        F: FnMut(&'a str, &'a str) -> Result<(), XmlError>,
+        F: FnMut(&'a str, &'a str, bool) -> Result<(), XmlError>,
     {
         if self.peek() != Some(b'<')
             || matches!(self.peek_at(1), Some(b'/' | b'!' | b'?'))
@@ -275,6 +318,19 @@ impl<'a> Cursor<'a> {
         }
         self.pos += 1;
         let name = self.read_name()?;
+        // Fast path for zero-attribute tags like `<nominal>` or `<flags/>`.
+        match self.peek() {
+            Some(b'>') => {
+                self.pos += 1;
+                return Ok((name, false));
+            }
+            Some(b'/') if self.peek_at(1) == Some(b'>') => {
+                self.pos += 2;
+                return Ok((name, true));
+            }
+            _ => {}
+        }
+
         seen_attrs.clear();
 
         loop {
@@ -301,13 +357,27 @@ impl<'a> Cursor<'a> {
             }
             self.pos += 1;
             self.skip_ws();
-            let raw_val = self.read_attr_value_raw()?;
-            if seen_attrs.contains(&attr_name) {
+            let (raw_val, has_amp) = self.read_attr_value_raw_checked()?;
+            if !seen_attrs.is_empty() && seen_attrs.contains(&attr_name) {
                 return Err(XmlError::DuplicateAttribute(attr_name.to_owned()));
             }
             seen_attrs.push(attr_name);
-            on_attr(attr_name, raw_val)?;
+            on_attr(attr_name, raw_val, has_amp)?;
         }
+    }
+
+    /// Parse `<tag attr1="v1" ...>` after `<` has been confirmed, returning `(name, self_closing)`
+    /// and invoking `on_attr(attr_name, raw_attr_value)` after checking duplicate attributes.
+    #[inline]
+    pub(crate) fn parse_open_tag_with<F>(
+        &mut self,
+        seen_attrs: &mut Vec<&'a str>,
+        mut on_attr: F,
+    ) -> Result<(&'a str, bool), XmlError>
+    where
+        F: FnMut(&'a str, &'a str) -> Result<(), XmlError>,
+    {
+        self.parse_open_tag_with_amp(seen_attrs, |attr, raw, _| on_attr(attr, raw))
     }
 
     pub(crate) fn skip_element_body(&mut self, name: &str, depth: usize) -> Result<(), XmlError> {
@@ -336,8 +406,12 @@ impl<'a> Cursor<'a> {
                             return Err(XmlError::MaxDepthExceeded);
                         }
                         let (child_name, self_closing) =
-                            self.parse_open_tag_with(&mut attr_scratch, |_, raw| {
-                                validate_entities(raw)
+                            self.parse_open_tag_with_amp(&mut attr_scratch, |_, raw, has_amp| {
+                                if has_amp {
+                                    validate_entities(raw)
+                                } else {
+                                    Ok(())
+                                }
                             })?;
                         if !self_closing {
                             self.skip_element_body(child_name, depth + 1)?;
@@ -349,6 +423,58 @@ impl<'a> Cursor<'a> {
                 validate_entities(raw)?;
             }
         }
+    }
+
+    /// Zero-copy fast path for simple leaf elements (`<tag>text</tag>`) without nested nodes/comments.
+    /// Falls back to [`Self::read_leaf_text_into`] for complex content or entity unescaping.
+    #[inline]
+    pub(crate) fn read_leaf_text_fast(
+        &mut self,
+        expected_tag: &str,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<LeafText<'a>, XmlError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let start = self.pos;
+        let mut p = start;
+        let mut has_amp = false;
+        while p < len {
+            let b = bytes[p];
+            if b == b'<' {
+                if bytes.get(p + 1) == Some(&b'/') {
+                    let raw = &self.src[start..p];
+                    self.pos = p;
+                    // Validate closing tag directly.
+                    let tag_bytes = expected_tag.as_bytes();
+                    let after_slash = p + 2;
+                    let after_tag = after_slash + tag_bytes.len();
+                    if bytes.get(after_slash..after_tag) == Some(tag_bytes)
+                        && bytes.get(after_tag) == Some(&b'>')
+                    {
+                        self.pos = after_tag + 1;
+                    } else {
+                        self.read_closing_tag_checked(expected_tag)?;
+                    }
+                    if !has_amp {
+                        return Ok(LeafText::Borrowed(raw));
+                    }
+                    out.clear();
+                    unescape_entities_into(raw, out)?;
+                    return Ok(LeafText::Scratch);
+                }
+                // Nested element, comment, or CDATA: fall back to full reader from `start`.
+                self.pos = start;
+                out.clear();
+                self.read_leaf_text_into(expected_tag, depth, out)?;
+                return Ok(LeafText::Scratch);
+            }
+            if b == b'&' {
+                has_amp = true;
+            }
+            p += 1;
+        }
+        Err(XmlError::UnexpectedEof)
     }
 
     pub(crate) fn read_leaf_text_into(
@@ -379,7 +505,13 @@ impl<'a> Cursor<'a> {
                             return Err(XmlError::MaxDepthExceeded);
                         }
                         let (child, self_closing) =
-                            self.parse_open_tag_with(&mut seen, |_, raw| validate_entities(raw))?;
+                            self.parse_open_tag_with_amp(&mut seen, |_, raw, has_amp| {
+                                if has_amp {
+                                    validate_entities(raw)
+                                } else {
+                                    Ok(())
+                                }
+                            })?;
                         if !self_closing {
                             self.skip_element_body(child, depth + 1)?;
                         }

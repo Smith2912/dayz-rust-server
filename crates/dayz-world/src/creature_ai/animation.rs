@@ -34,7 +34,7 @@ impl CreatureAgent {
         let speed = if self.anim_speed() == 0. {
             0.
         } else {
-            let desired = self.velocity[0].hypot(self.velocity[2]);
+            let desired = (self.velocity[0] * self.velocity[0] + self.velocity[2] * self.velocity[2]).sqrt();
             let achieved = self.actual_speed_mps.unwrap_or(desired).min(desired);
             max * (achieved / self.kind.chase_speed()).clamp(0., 1.)
         };

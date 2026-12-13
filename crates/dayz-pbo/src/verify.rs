@@ -4,10 +4,11 @@
 use crate::{
     bisign::{BikeyAllowlist, BikeyMetadata, BisignMetadata},
     catalog::{
-        PBO_SHA1_LEN, PboCatalog, decode_sha1_bytes, deterministic_entry_id,
-        is_safe_pbo_component, is_safe_relative_pbo_path, normalize_pbo_name,
+        PBO_SHA1_LEN, PboCatalog, decode_sha1_bytes, deterministic_entry_id, eq_pbo_name,
+        is_ebo_filename, is_safe_pbo_component, is_safe_relative_pbo_path, normalize_pbo_name,
         with_normalized_pbo_name,
     },
+    fast_hash::{FxBuildHasher, FxHashSet},
     wire::{
         CompressionType, MAX_PBO_ENTRY_COUNT, PBO_CHANNEL_CHALLENGE, PBO_CHANNEL_MANIFEST,
         PBO_CHANNEL_VERDICT, PboChallengeEntry, PboChallengeMessage, PboChallengeModsMessage,
@@ -19,7 +20,55 @@ use crate::{
         encode_structured_segmented_outbound,
     },
 };
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::BTreeMap,
+    hash::{Hash, Hasher},
+};
+
+#[derive(Clone, Copy)]
+struct NormNameKey<'a>(&'a str);
+
+impl PartialEq for NormNameKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        eq_pbo_name(self.0, other.0)
+    }
+}
+impl Eq for NormNameKey<'_> {}
+
+impl Hash for NormNameKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for b in self.0.bytes() {
+            let nb = if b == b'\\' {
+                b'/'
+            } else {
+                b.to_ascii_lowercase()
+            };
+            state.write_u8(nb);
+        }
+        state.write_u8(0xFF);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NormPairKey<'a>(&'a str, &'a str);
+
+impl PartialEq for NormPairKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        eq_pbo_name(self.0, other.0) && eq_pbo_name(self.1, other.1)
+    }
+}
+impl Eq for NormPairKey<'_> {}
+
+impl Hash for NormPairKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        NormNameKey(self.0).hash(state);
+        NormNameKey(self.1).hash(state);
+    }
+}
 
 pub const DEFAULT_MAX_MANIFEST_ENTRIES: usize = 4_096;
 pub const MAX_VERDICT_DETAIL_BYTES: usize = 1024;
@@ -509,9 +558,11 @@ impl PboVerificationEngine {
         }
 
         let mut mismatches = Vec::new();
-        let mut seen_entries = HashSet::new();
+        let mut seen_entries =
+            FxHashSet::with_capacity_and_hasher(manifest.entries.len(), FxBuildHasher::default());
         let mut verified_count = 0usize;
         let mut unauthorized_count = 0usize;
+        let catalog_entries = self.catalog.entries();
 
         for entry in &manifest.entries {
             let Ok(raw_bank_prefix) = std::str::from_utf8(entry.bank_prefix()) else {
@@ -567,26 +618,26 @@ impl PboVerificationEngine {
                 continue;
             }
 
-            let mut matched = self.catalog.get_all_by_bank_prefix(raw_bank_prefix);
-            if matched.is_empty()
-                && let Some(fallback) = self.lookup_catalog_entry(raw_bank_prefix).or_else(|| {
+            let matched_indices = self.catalog.get_all_indices_by_bank_prefix(raw_bank_prefix);
+            let fallback_entry = if matched_indices.is_empty() {
+                self.lookup_catalog_entry(raw_bank_prefix).or_else(|| {
                     raw_full_path
                         .rsplit(['/', '\\'])
                         .next()
                         .filter(|s| !s.is_empty())
                         .and_then(|base| self.lookup_catalog_entry(base))
                 })
-            {
-                matched.push(fallback);
-            }
-            if matched.is_empty() {
+            } else {
+                None
+            };
+            if matched_indices.is_empty() && fallback_entry.is_none() {
                 let extra_match = self.policy.allowed_extra_pbos.iter().find(|spec| {
-                    spec.canonical_name == normalize_pbo_name(raw_bank_prefix)
+                    eq_pbo_name(&spec.canonical_name, raw_bank_prefix)
                         || raw_full_path
                             .rsplit(['/', '\\'])
                             .next()
                             .filter(|s| !s.is_empty())
-                            .is_some_and(|base| spec.canonical_name == normalize_pbo_name(base))
+                            .is_some_and(|base| eq_pbo_name(&spec.canonical_name, base))
                 });
                 if let Some(extra_spec) = extra_match {
                     let f3 = entry.hash3_or_blob();
@@ -627,12 +678,15 @@ impl PboVerificationEngine {
                 continue;
             }
 
-            let client_candidates: Vec<_> = matched
-                .iter()
-                .copied()
-                .filter(|c| !self.catalog.is_entry_server_only(c))
-                .collect();
-            if client_candidates.is_empty() {
+            let first_client_candidate = if let Some(fb) = fallback_entry {
+                (!self.catalog.is_entry_server_only(fb)).then_some(fb)
+            } else {
+                matched_indices
+                    .iter()
+                    .map(|&idx| &catalog_entries[idx])
+                    .find(|c| !self.catalog.is_entry_server_only(c))
+            };
+            let Some(first_candidate) = first_client_candidate else {
                 unauthorized_count += 1;
                 mismatches.push(PboMismatchRecord {
                     entry_id: entry.entry_id,
@@ -643,20 +697,16 @@ impl PboVerificationEngine {
                     expected_hash: None,
                 });
                 continue;
-            }
+            };
 
-            let dup_key = (
-                normalize_pbo_name(raw_bank_prefix),
-                normalize_pbo_name(raw_full_path),
-            );
-            if !seen_entries.insert(dup_key) {
+            if !seen_entries.insert(NormPairKey(raw_bank_prefix, raw_full_path)) {
                 mismatches.push(PboMismatchRecord {
                     entry_id: entry.entry_id,
                     name: raw_bank_prefix.to_owned(),
                     path: raw_full_path.to_owned(),
                     kind: PboMismatchKind::DuplicateClientEntry,
                     client_hash: entry.hash3_or_blob().to_vec(),
-                    expected_hash: client_candidates[0].hash3,
+                    expected_hash: first_candidate.hash3,
                 });
                 continue;
             }
@@ -664,12 +714,20 @@ impl PboVerificationEngine {
             // Retail `SRV 0x1408BF6BF` skips `f2` (`raw_key_name` carries client build/version
             // metadata when `forceSamePBOVersion` is disabled); validate `f3` (`hash3`) directly.
             let f3 = entry.hash3_or_blob();
+            let candidate_matches_hash3 = |c: &crate::catalog::PboCatalogEntry| match c.hash3 {
+                Some(expected) => constant_time_eq_20(f3, &expected),
+                // Only encrypted `.ebo` catalogs legitimately lack `hash3`.
+                None => is_ebo_filename(&c.name),
+            };
             let hash3_ok = f3.len() == PBO_SHA1_LEN
-                && client_candidates.iter().any(|c| match c.hash3 {
-                    Some(expected) => constant_time_eq_20(f3, &expected),
-                    // Only encrypted `.ebo` catalogs legitimately lack `hash3`.
-                    None => c.name.to_ascii_lowercase().ends_with(".ebo"),
-                });
+                && if let Some(fb) = fallback_entry {
+                    candidate_matches_hash3(fb)
+                } else {
+                    matched_indices.iter().any(|&idx| {
+                        let c = &catalog_entries[idx];
+                        !self.catalog.is_entry_server_only(c) && candidate_matches_hash3(c)
+                    })
+                };
             if !hash3_ok {
                 let path_diag = if raw_key_name.is_empty() {
                     raw_full_path.to_owned()
@@ -682,7 +740,7 @@ impl PboVerificationEngine {
                     path: path_diag,
                     kind: PboMismatchKind::HashMismatch,
                     client_hash: f3.to_vec(),
-                    expected_hash: client_candidates[0].hash3,
+                    expected_hash: first_candidate.hash3,
                 });
                 continue;
             }
@@ -725,7 +783,8 @@ impl PboVerificationEngine {
         }
 
         let mut mismatches = Vec::new();
-        let mut seen_pbos = HashSet::new();
+        let mut seen_pbos =
+            FxHashSet::with_capacity_and_hasher(manifest.entries.len(), FxBuildHasher::default());
         let mut verified_count = 0usize;
         let mut unauthorized_count = 0usize;
 
@@ -767,15 +826,7 @@ impl PboVerificationEngine {
                 continue;
             }
 
-            let is_dup = with_normalized_pbo_name(raw_name, |canonical| {
-                if seen_pbos.contains(canonical) {
-                    true
-                } else {
-                    seen_pbos.insert(canonical.to_owned());
-                    false
-                }
-            });
-            if is_dup {
+            if !seen_pbos.insert(NormNameKey(raw_name)) {
                 mismatches.push(PboMismatchRecord {
                     entry_id: entry.entry_id,
                     name: raw_name.to_owned(),
@@ -835,12 +886,12 @@ impl PboVerificationEngine {
                     continue;
                 }
                 verified_count += 1;
-            } else if let Some(extra_spec) = with_normalized_pbo_name(raw_name, |canonical| {
-                self.policy
-                    .allowed_extra_pbos
-                    .iter()
-                    .find(|spec| spec.canonical_name == canonical)
-            }) {
+            } else if let Some(extra_spec) = self
+                .policy
+                .allowed_extra_pbos
+                .iter()
+                .find(|spec| eq_pbo_name(&spec.canonical_name, raw_name))
+            {
                 if !extra_spec.allowed_sha1s.contains(&client_sha1) {
                     mismatches.push(PboMismatchRecord {
                         entry_id: entry.entry_id,
@@ -898,7 +949,7 @@ impl PboVerificationEngine {
         if self.policy.require_all_server_pbos {
             for server_entry in self.catalog.entries() {
                 if !self.catalog.is_server_only(&server_entry.canonical_name)
-                    && !seen_pbos.contains(&server_entry.canonical_name)
+                    && !seen_pbos.contains(&NormNameKey(&server_entry.canonical_name))
                 {
                     missing_count += 1;
                     mismatches.push(PboMismatchRecord {

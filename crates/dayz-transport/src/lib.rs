@@ -7,9 +7,11 @@
 pub mod client_control_payload;
 pub mod context_binding;
 pub mod controlled_server_state;
+#[cfg(any(windows, target_os = "linux"))]
+mod fast_crypto;
 pub mod handshake_record;
 pub mod handshake_reply;
-#[cfg(any(windows, test))]
+#[cfg(test)]
 mod hash_output;
 pub mod local_receive;
 pub mod local_reply;

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod battleye;
 pub mod handshake;
 pub mod outer_association;
+mod peer_index;
 pub mod rate_limiter;
 pub mod rcon;
 pub mod service_owners;

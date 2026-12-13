@@ -87,18 +87,21 @@ use std::{
     cell::RefCell,
     error::Error,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     net::{SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 struct ServerFileLogs {
-    console: Option<File>,
-    admin: Option<File>,
-    net: Option<File>,
+    console: Option<BufWriter<File>>,
+    admin: Option<BufWriter<File>>,
+    net: Option<BufWriter<File>>,
 }
 
 impl ServerFileLogs {
@@ -111,12 +114,23 @@ impl ServerFileLogs {
                 .append(true)
                 .open(log_dir.join(name))
                 .ok()
+                .map(BufWriter::new)
         };
         Self {
             console: cfg.do_logs().then(|| open_append("server_console.log")).flatten(),
             admin: cfg.admin_log().then(|| open_append("admin.log")).flatten(),
             net: cfg.net_log().then(|| open_append("net.log")).flatten(),
         }
+    }
+
+    #[inline]
+    fn has_net(&self) -> bool {
+        self.net.is_some()
+    }
+
+    #[inline]
+    fn has_admin(&self) -> bool {
+        self.admin.is_some()
     }
 
     fn log_console(&mut self, msg: &str) {
@@ -134,6 +148,18 @@ impl ServerFileLogs {
     fn log_net(&mut self, msg: &str) {
         if let Some(f) = self.net.as_mut() {
             let _ = writeln!(f, "{msg}");
+        }
+    }
+
+    fn flush_all(&mut self) {
+        if let Some(f) = self.console.as_mut() {
+            let _ = f.flush();
+        }
+        if let Some(f) = self.admin.as_mut() {
+            let _ = f.flush();
+        }
+        if let Some(f) = self.net.as_mut() {
+            let _ = f.flush();
         }
     }
 }
@@ -731,7 +757,11 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     let query = UdpSocket::bind(query_addr)?;
     query.set_nonblocking(true)?;
     let game = UdpSocket::bind(game_addr)?;
-    let von_bridge = Rc::new(RefCell::new(VonBridge::default()));
+    let von_tx_socket = game.try_clone().ok();
+    let von_bridge = Rc::new(RefCell::new(VonBridge {
+        tx_socket: von_tx_socket,
+        ..VonBridge::default()
+    }));
 
     let input = ServerInputRuntime::new(
         Io {
@@ -818,6 +848,9 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         None
     };
     let metrics_port = args.metrics_port.or_else(|| cfg.metrics_port());
+    if metrics_port.is_some() {
+        server.set_transport_timing_enabled(true);
+    }
     let metrics_bind_ip = args.metrics_bind.unwrap_or_else(|| {
         cfg.metrics_bind()
             .parse::<std::net::Ipv4Addr>()
@@ -850,12 +883,13 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             pbo_verifications_rejected: stage4.pbo_verifications_rejected,
             rcon_commands_handled: stage4.rcon_commands_handled,
             anticheat_violations: stage4.total_anticheat_violations(),
-            mods_loaded: stage4.mods_loaded.clone(),
+            mods_loaded: Arc::from(stage4.mods_loaded.as_slice()),
             enforce_hooks_executed: stage4.enforce_hooks_executed,
             mod_rpcs_handled: stage4.mod_rpcs_handled,
             persistence_backups_enabled: persistence_backups,
             server_locked: stage4.server_locked,
             server_ready: true,
+            ..Default::default()
         };
         Some(MetricsHttpServer::start(
             SocketAddr::new(metrics_bind_ip.into(), mport),
@@ -1128,7 +1162,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                 false,
             )?;
             packets_drained_total = packets_drained_total.saturating_add(drained as u64);
-            if drained > 0 {
+            if drained > 0 && file_logs.has_net() {
                 file_logs.log_net(&format!(
                     "[net] tick={} drained={} total={}",
                     tick_count, drained, packets_drained_total
@@ -1145,11 +1179,14 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                 );
             }
             stage4.process_von_udp_queue(&von_bridge, &journal);
+            von_bridge.borrow_mut().flush_tx();
             stage4.tick_world(server.input_mut(), tick_ms, &journal);
             if let Some(endpoint) = rcon.as_mut() {
                 let rcon_now_ms = stage4.elapsed_ms();
                 let _ = endpoint.poll(MAX_RCON_PER_TICK, rcon_now_ms, |admin, _seq, cmd| {
-                    file_logs.log_admin(&format!("[rcon] admin={admin} cmd={cmd:?}"));
+                    if file_logs.has_admin() {
+                        file_logs.log_admin(&format!("[rcon] admin={admin} cmd={cmd:?}"));
+                    }
                     stage4.handle_rcon_command(server.input_mut(), admin, cmd, &journal)
                 });
             }
@@ -1194,6 +1231,14 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                 let mod_rpcs_handled = stage4.mod_rpcs_handled;
                 let server_locked = stage4.server_locked;
                 let ticks_u64 = tick_count as u64;
+                let rep_tick = stage4.replication_tick_timing;
+                let rep_disp = stage4.replication_dispatch_timing;
+                let persist = stage4.persistence_timing;
+                let transport = server.transport_telemetry();
+                let rep_batches = stage4.replication_batches_dispatched;
+                let rep_rel = stage4.replication_reliable_packets_sent;
+                let rep_unrel = stage4.replication_unreliable_packets_sent;
+                let rep_bytes = stage4.replication_wire_bytes_sent;
                 http.update_nonblocking(|snap| {
                     snap.uptime_secs = uptime_secs;
                     snap.ticks = ticks_u64;
@@ -1224,6 +1269,29 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     snap.mod_rpcs_handled = mod_rpcs_handled;
                     snap.persistence_backups_enabled = persistence_backups;
                     snap.server_locked = server_locked;
+                    snap.replication_tick_us_total = rep_tick.total_us;
+                    snap.replication_tick_count = rep_tick.count;
+                    snap.replication_tick_max_us = rep_tick.max_us;
+                    snap.replication_dispatch_us_total = rep_disp.total_us;
+                    snap.replication_dispatch_count = rep_disp.count;
+                    snap.replication_dispatch_max_us = rep_disp.max_us;
+                    snap.transport_encrypt_us_total = transport.transport_encrypt_ns / 1_000;
+                    snap.transport_encrypt_count = transport.transport_encrypt_count;
+                    snap.transport_encrypt_max_us = transport.transport_encrypt_max_ns / 1_000;
+                    snap.transport_udp_send_us_total = transport.transport_udp_send_ns / 1_000;
+                    snap.transport_udp_send_count = transport.transport_udp_send_count;
+                    snap.transport_udp_send_max_us = transport.transport_udp_send_max_ns / 1_000;
+                    snap.persistence_us_total = persist.total_us;
+                    snap.persistence_count = persist.count;
+                    snap.persistence_max_us = persist.max_us;
+                    snap.replication_batches_dispatched = rep_batches;
+                    snap.replication_reliable_packets_sent = rep_rel;
+                    snap.replication_unreliable_packets_sent = rep_unrel;
+                    snap.replication_wire_bytes_sent = rep_bytes;
+                    snap.reliable_packets_acked = transport.reliable_packets_acked;
+                    snap.reliable_unacked_inflight = transport.reliable_unacked_inflight;
+                    snap.reliable_overflow_drops = transport.reliable_overflow_drops;
+                    snap.reliable_retry_exhausted_drops = transport.reliable_retry_exhausted_drops;
                 });
             }
 
@@ -1239,7 +1307,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             let now = Instant::now();
             if now < next_tick_at {
                 let rem = next_tick_at - now;
-                let spin_guard = Duration::from_millis(2);
+                let spin_guard = Duration::from_micros(150);
                 if rem > spin_guard {
                     std::thread::sleep(rem - spin_guard);
                 }
@@ -1262,7 +1330,14 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         // Best effort final SDK traffic before releasing the query socket.
         sdk_packets_sent += drain_steam_packets(gs, &query, &mut [0; 2048]).unwrap_or(0);
     }
+    let final_transport = server.transport_telemetry();
+    let shutdown_persist_start = Instant::now();
     stage4.flush_persistence_on_shutdown();
+    let shutdown_persist_us = shutdown_persist_start
+        .elapsed()
+        .as_micros()
+        .min(u64::MAX as u128) as u64;
+    stage4.persistence_timing.record_us(shutdown_persist_us);
     let mut stopped = server.shutdown();
     let committed_sessions: Vec<_> = stopped
         .input
@@ -1291,6 +1366,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
     if let Some(mut http) = metrics_http.take() {
         http.stop();
     }
+    file_logs.flush_all();
     drop(rcon);
     drop(stage4.battleye.take());
     drop(steam_auth);
@@ -1357,6 +1433,35 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
             "ce_active_events": stage4.dynamic_events.len() as u64,
             "ce_events_expired_total": stage4.dynamic_events.expired_total,
         }));
+        obj.insert(
+            "transfer_telemetry".to_owned(),
+            serde_json::json!({
+                "transport_timing_enabled": final_transport.timing_enabled,
+                "replication_batches_dispatched": stage4.replication_batches_dispatched,
+                "replication_reliable_packets_sent": stage4.replication_reliable_packets_sent,
+                "replication_unreliable_packets_sent": stage4.replication_unreliable_packets_sent,
+                "replication_wire_bytes_sent": stage4.replication_wire_bytes_sent,
+                "reliable_packets_acked": final_transport.reliable_packets_acked,
+                "reliable_unacked_inflight": final_transport.reliable_unacked_inflight,
+                "reliable_overflow_drops": final_transport.reliable_overflow_drops,
+                "reliable_retry_exhausted_drops": final_transport.reliable_retry_exhausted_drops,
+                "replication_tick_us_total": stage4.replication_tick_timing.total_us,
+                "replication_tick_count": stage4.replication_tick_timing.count,
+                "replication_tick_max_us": stage4.replication_tick_timing.max_us,
+                "replication_dispatch_us_total": stage4.replication_dispatch_timing.total_us,
+                "replication_dispatch_count": stage4.replication_dispatch_timing.count,
+                "replication_dispatch_max_us": stage4.replication_dispatch_timing.max_us,
+                "transport_encrypt_us_total": final_transport.transport_encrypt_ns / 1_000,
+                "transport_encrypt_count": final_transport.transport_encrypt_count,
+                "transport_encrypt_max_us": final_transport.transport_encrypt_max_ns / 1_000,
+                "transport_udp_send_us_total": final_transport.transport_udp_send_ns / 1_000,
+                "transport_udp_send_count": final_transport.transport_udp_send_count,
+                "transport_udp_send_max_us": final_transport.transport_udp_send_max_ns / 1_000,
+                "persistence_us_total": stage4.persistence_timing.total_us,
+                "persistence_count": stage4.persistence_timing.count,
+                "persistence_max_us": stage4.persistence_timing.max_us,
+            }),
+        );
         obj.insert(
             "enforce_hooks_executed".to_owned(),
             serde_json::json!(stage4.enforce_hooks_executed),

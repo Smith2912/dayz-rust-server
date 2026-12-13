@@ -15,7 +15,7 @@ use dayz_session::{
         input_driver_windows::{DatagramIo, DriverResult},
         manager_windows::{
             ClientStateError, ControlNotifier, DisconnectCompletionOutcome,
-            JoinChallengeOutputError, ProcessedServices, ReplySink,
+            JoinChallengeOutputError, ProcessedServices, ReplySink, TransportTelemetrySnapshot,
         },
         miss_admission::{MissAdmissionPolicy, RetireCommittedAdmission},
         post_ccca_wire::{
@@ -96,11 +96,37 @@ impl<I, N, A, C> ServerRuntime<I, N, A, C> {
             input: self.input,
         }
     }
+    #[inline]
     pub fn admission_policy_mut(&mut self) -> &mut A {
         self.input.admission_policy_mut()
     }
+    #[inline]
     pub fn input_mut(&mut self) -> &mut ServerInputRuntime<I, N, A, C> {
         &mut self.input
+    }
+    #[inline]
+    pub fn set_transport_timing_enabled(&mut self, enabled: bool) {
+        self.input.set_transport_timing_enabled(enabled);
+    }
+    #[inline]
+    pub fn transport_timing_enabled(&self) -> bool {
+        self.input.transport_timing_enabled()
+    }
+    #[inline]
+    pub fn transport_telemetry(&self) -> TransportTelemetrySnapshot {
+        self.input.transport_telemetry()
+    }
+    #[inline]
+    pub fn reset_transport_telemetry(&mut self) {
+        self.input.reset_transport_telemetry();
+    }
+    #[inline]
+    pub fn reliable_unacked_inflight(&self) -> u64 {
+        self.input.reliable_unacked_inflight()
+    }
+    #[inline]
+    pub fn reliable_packets_acked(&self) -> u64 {
+        self.input.reliable_packets_acked()
     }
     pub fn apply_steam_validation(
         &mut self,
@@ -183,6 +209,7 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
     /// Advance one mission tick, then attempt at most one datagram. Invalid tick
     /// input consumes no datagram. Input failure preserves the completed tick.
     /// No sleep, retry loop, queue growth or automatic success conversion occurs.
+    #[inline]
     pub fn step(
         &mut self,
         elapsed_ms: u64,
@@ -206,6 +233,7 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
     }
 
     /// Poll at most one additional queued datagram without advancing the mission tick.
+    #[inline]
     pub fn poll_next_input(
         &mut self,
         crypto: &mut WindowsHandshakeCrypto<'_>,
@@ -214,6 +242,7 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
     }
 
     /// Process one additional waiting auth-queue entry without advancing the mission tick.
+    #[inline]
     pub fn process_auth_queue_once(
         &mut self,
     ) -> Result<Option<RawSendOutcome>, QueueProcessError<I::Error>> {
@@ -221,6 +250,7 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
     }
 
     /// Process one additional due channel timer without advancing the mission tick.
+    #[inline]
     pub fn process_channel_timers_once(
         &mut self,
     ) -> Result<Option<RawSendOutcome>, QueueProcessError<I::Error>> {
@@ -229,6 +259,7 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
 }
 
 impl<I, N, A: RetireCommittedAdmission, C> ServerRuntime<I, N, A, C> {
+    #[inline]
     pub fn admission_policy(&self) -> &A {
         self.input.admission_policy()
     }
@@ -238,6 +269,7 @@ impl<I, N, A: RetireCommittedAdmission, C> ServerRuntime<I, N, A, C> {
         self.input.disconnect(session)
     }
 
+    #[inline]
     pub fn elapsed_us(&self) -> u64 {
         self.input.manager().elapsed_us()
     }
@@ -258,6 +290,16 @@ impl<I: ReplySink, N, A: RetireCommittedAdmission, C> ServerRuntime<I, N, A, C> 
         reason: u32,
     ) -> Vec<DisconnectCompletionOutcome> {
         self.input.retire_inactive_sessions(now_us, reason)
+    }
+
+    #[inline]
+    pub fn retire_inactive_sessions_into(
+        &mut self,
+        now_us: u64,
+        reason: u32,
+        out: &mut Vec<DisconnectCompletionOutcome>,
+    ) {
+        self.input.retire_inactive_sessions_into(now_us, reason, out)
     }
 }
 
@@ -281,6 +323,7 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
         self.input
             .send_pending_player_login_for_session(session, steam_server_id, steam_secure)
     }
+    #[inline]
     pub fn send_reliable_game_message(
         &mut self,
         session: SessionId,
@@ -288,12 +331,31 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
     ) -> Result<usize, QueueProcessError<I::Error>> {
         self.input.send_reliable_game_message(session, payload)
     }
+    #[inline]
     pub fn send_unreliable_game_message(
         &mut self,
         session: SessionId,
         payload: &[u8],
     ) -> Result<usize, QueueProcessError<I::Error>> {
         self.input.send_unreliable_game_message(session, payload)
+    }
+    #[inline]
+    pub fn send_reliable_game_messages_batch<P: AsRef<[u8]>>(
+        &mut self,
+        session: SessionId,
+        payloads: &[P],
+    ) -> Result<usize, QueueProcessError<I::Error>> {
+        self.input
+            .send_reliable_game_messages_batch(session, payloads)
+    }
+    #[inline]
+    pub fn send_unreliable_game_messages_batch<P: AsRef<[u8]>>(
+        &mut self,
+        session: SessionId,
+        payloads: &[P],
+    ) -> Result<usize, QueueProcessError<I::Error>> {
+        self.input
+            .send_unreliable_game_messages_batch(session, payloads)
     }
     pub fn send_stage4_client_state(
         &mut self,

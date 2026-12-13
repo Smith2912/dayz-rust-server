@@ -11,7 +11,8 @@ use super::{
     },
     manager_windows::{
         ClientStateError, ControlNotifier, DisconnectCompletionOutcome, JoinChallengeOutputError,
-        PlayerLoginServerMeta, ProcessedServices, ReplySink, WindowsInputManager,
+        PlayerLoginServerMeta, ProcessedServices, ReplySink, TransportTelemetrySnapshot,
+        WindowsInputManager,
     },
     miss_admission::{MissAdmissionPolicy, RetireCommittedAdmission},
     post_ccca_wire::{
@@ -209,6 +210,24 @@ impl<I, N, A, C> ServerInputRuntime<I, N, A, C> {
     }
     pub fn session_rate_limit_stats(&self, session: SessionId) -> Option<RateLimitStats> {
         self.manager.session_rate_limit_stats(session)
+    }
+    pub fn set_transport_timing_enabled(&mut self, enabled: bool) {
+        self.manager.set_transport_timing_enabled(enabled);
+    }
+    pub fn transport_timing_enabled(&self) -> bool {
+        self.manager.transport_timing_enabled()
+    }
+    pub fn transport_telemetry(&self) -> TransportTelemetrySnapshot {
+        self.manager.transport_telemetry()
+    }
+    pub fn reset_transport_telemetry(&mut self) {
+        self.manager.reset_transport_telemetry();
+    }
+    pub fn reliable_unacked_inflight(&self) -> u64 {
+        self.manager.reliable_unacked_inflight()
+    }
+    pub fn reliable_packets_acked(&self) -> u64 {
+        self.manager.reliable_packets_acked()
     }
     pub fn buffers(&self) -> &InputBuffers {
         &self.buffers

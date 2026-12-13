@@ -388,6 +388,41 @@ struct ReliableOutboundRecord {
     fast_retransmitted: bool,
 }
 
+impl ReliableOutboundRecord {
+    const EMPTY: Self = Self {
+        sequence: 0,
+        flags: 0,
+        payload: Vec::new(),
+        sent_at_us: 0,
+        rto_us: 0,
+        retries: 0,
+        nack_observed: false,
+        fast_retransmit_due: false,
+        fast_retransmitted: false,
+    };
+
+    #[inline]
+    fn due_us(&self) -> u64 {
+        self.sent_at_us.saturating_add(self.rto_us)
+    }
+
+    /// Reuse existing heap capacity up to `MAX_RELIABLE_PAYLOAD_LEN` for steady-state
+    /// zero-allocation reliable tracking.
+    #[inline]
+    fn copy_payload_reused(&mut self, src: &[u8]) {
+        self.payload.clear();
+        if self.payload.capacity() < src.len() {
+            let target = src
+                .len()
+                .next_power_of_two()
+                .min(MAX_RELIABLE_PAYLOAD_LEN)
+                .max(src.len());
+            self.payload.reserve_exact(target);
+        }
+        self.payload.extend_from_slice(src);
+    }
+}
+
 #[derive(Default)]
 struct PendingPlayerStage4 {
     create_identity: Option<CreateIdentityMessage>,
@@ -466,6 +501,10 @@ struct AuthQueue {
 
 const QUEUE_UPDATE_MAGIC: u32 = 0x0ccc_1542;
 
+const RELIABLE_MASK_WORDS: usize = MAX_TRACKED_RELIABLE / 64;
+const _: () = assert!(MAX_TRACKED_RELIABLE == 256);
+const _: () = assert!(RELIABLE_MASK_WORDS == 4);
+
 struct MatchedJoinChannel {
     next_sequence: u32,
     rx: ReceiveHistory,
@@ -481,9 +520,16 @@ struct MatchedJoinChannel {
     last_rtt_ack_us: Option<u64>,
     last_rtt_sample_us: Option<u64>,
     unacked_count: u16,
+    reliable_packets_acked: u64,
     reliable_overflow_drops: u64,
     reliable_retry_exhausted_drops: u64,
-    unacked_reliable: [Option<ReliableOutboundRecord>; MAX_TRACKED_RELIABLE],
+    occupied_mask: [u64; RELIABLE_MASK_WORDS],
+    fast_retransmit_mask: [u64; RELIABLE_MASK_WORDS],
+    /// Lower bound on `sent_at_us.saturating_add(rto_us)` across all occupied slots (`u64::MAX` when empty).
+    earliest_due_us: u64,
+    /// Set when the slot holding `earliest_due_us` is cleared or postponed; recomputed lazily.
+    earliest_due_dirty: bool,
+    unacked_reliable: [ReliableOutboundRecord; MAX_TRACKED_RELIABLE],
 }
 
 impl MatchedJoinChannel {
@@ -503,9 +549,195 @@ impl MatchedJoinChannel {
             last_rtt_ack_us: None,
             last_rtt_sample_us: None,
             unacked_count: 0,
+            reliable_packets_acked: 0,
             reliable_overflow_drops: 0,
             reliable_retry_exhausted_drops: 0,
-            unacked_reliable: [const { None }; MAX_TRACKED_RELIABLE],
+            occupied_mask: [0; RELIABLE_MASK_WORDS],
+            fast_retransmit_mask: [0; RELIABLE_MASK_WORDS],
+            earliest_due_us: u64::MAX,
+            earliest_due_dirty: false,
+            unacked_reliable: [const { ReliableOutboundRecord::EMPTY }; MAX_TRACKED_RELIABLE],
+        }
+    }
+
+    #[inline]
+    fn is_slot_occupied(&self, idx: usize) -> bool {
+        (self.occupied_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn set_slot_occupied(&mut self, idx: usize) {
+        self.occupied_mask[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn clear_slot_occupied(&mut self, idx: usize) {
+        self.occupied_mask[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
+    #[inline]
+    fn set_slot_fast(&mut self, idx: usize) {
+        self.fast_retransmit_mask[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn clear_slot_fast(&mut self, idx: usize) {
+        self.fast_retransmit_mask[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
+    #[inline]
+    fn has_fast_retransmit(&self) -> bool {
+        (self.fast_retransmit_mask[0]
+            | self.fast_retransmit_mask[1]
+            | self.fast_retransmit_mask[2]
+            | self.fast_retransmit_mask[3])
+            != 0
+    }
+
+    #[inline]
+    fn clear_slot(&mut self, idx: usize) {
+        self.clear_slot_occupied(idx);
+        self.clear_slot_fast(idx);
+        let rec = &mut self.unacked_reliable[idx];
+        let old_due = rec.due_us();
+        rec.payload.clear();
+        if rec.payload.capacity() > MAX_RELIABLE_PAYLOAD_LEN {
+            rec.payload.shrink_to(MAX_RELIABLE_PAYLOAD_LEN);
+        }
+        rec.fast_retransmit_due = false;
+        self.unacked_count = self.unacked_count.saturating_sub(1);
+        if self.unacked_count == 0 {
+            self.earliest_due_us = u64::MAX;
+            self.earliest_due_dirty = false;
+        } else if old_due <= self.earliest_due_us {
+            self.earliest_due_dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn clear_all_unacked(&mut self) {
+        for w in 0..RELIABLE_MASK_WORDS {
+            let mut bits = self.occupied_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | tz;
+                self.unacked_reliable[idx].payload.clear();
+                self.unacked_reliable[idx].fast_retransmit_due = false;
+            }
+        }
+        self.occupied_mask = [0; RELIABLE_MASK_WORDS];
+        self.fast_retransmit_mask = [0; RELIABLE_MASK_WORDS];
+        self.unacked_count = 0;
+        self.earliest_due_us = u64::MAX;
+        self.earliest_due_dirty = false;
+    }
+
+    #[cfg(test)]
+    fn iter_unacked(&self) -> impl Iterator<Item = &ReliableOutboundRecord> {
+        (0..MAX_TRACKED_RELIABLE)
+            .filter(|&idx| self.is_slot_occupied(idx))
+            .map(|idx| &self.unacked_reliable[idx])
+    }
+
+    #[inline]
+    fn find_slot_by_seq(&self, sequence: u32) -> Option<usize> {
+        let hint = (sequence as usize) & (MAX_TRACKED_RELIABLE - 1);
+        if self.is_slot_occupied(hint) && self.unacked_reliable[hint].sequence == sequence {
+            return Some(hint);
+        }
+        for w in 0..RELIABLE_MASK_WORDS {
+            let mut bits = self.occupied_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | tz;
+                if self.unacked_reliable[idx].sequence == sequence {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn alloc_free_slot(&self, sequence: u32) -> Option<usize> {
+        let hint = (sequence as usize) & (MAX_TRACKED_RELIABLE - 1);
+        if !self.is_slot_occupied(hint) {
+            return Some(hint);
+        }
+        for w in 0..RELIABLE_MASK_WORDS {
+            let inv = !self.occupied_mask[w];
+            if inv != 0 {
+                return Some((w << 6) | (inv.trailing_zeros() as usize));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn has_due_retransmit_readonly(&self, now_us: u64) -> bool {
+        if self.unacked_count == 0 {
+            return false;
+        }
+        if self.has_fast_retransmit() {
+            return true;
+        }
+        if now_us < self.earliest_due_us {
+            return false;
+        }
+        if !self.earliest_due_dirty {
+            return true;
+        }
+        for w in 0..RELIABLE_MASK_WORDS {
+            let mut bits = self.occupied_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let rec = &self.unacked_reliable[(w << 6) | tz];
+                if now_us.saturating_sub(rec.sent_at_us) >= rec.rto_us {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn recompute_earliest_due(&mut self) {
+        if self.unacked_count == 0 {
+            self.earliest_due_us = u64::MAX;
+            self.earliest_due_dirty = false;
+            return;
+        }
+        let mut min_due = u64::MAX;
+        for w in 0..RELIABLE_MASK_WORDS {
+            let mut bits = self.occupied_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let due = self.unacked_reliable[(w << 6) | tz].due_us();
+                if due < min_due {
+                    min_due = due;
+                }
+            }
+        }
+        self.earliest_due_us = min_due;
+        self.earliest_due_dirty = false;
+    }
+
+    fn supersede_queue_updates(&mut self) {
+        let magic = QUEUE_UPDATE_MAGIC.to_le_bytes();
+        for w in 0..RELIABLE_MASK_WORDS {
+            let mut bits = self.occupied_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | tz;
+                let rec = &self.unacked_reliable[idx];
+                if rec.flags == 0x8001 && rec.payload.starts_with(&magic) {
+                    self.clear_slot(idx);
+                }
+            }
         }
     }
 
@@ -569,12 +801,14 @@ impl MatchedJoinChannel {
         }
     }
 
+    /// Retires acknowledged reliable packets and marks fast-retransmit candidates.
+    /// Returns the number of reliable packets retired by this inbound ACK.
     fn process_inbound_acks(
         &mut self,
         header: MatchedControlHeader,
         extension: Option<ExtendedAck<'_>>,
         now_us: u64,
-    ) {
+    ) -> u64 {
         if let Some(ack) = extension {
             let sample = ack.rx_bandwidth_bps;
             if sample != 0 {
@@ -584,85 +818,123 @@ impl MatchedJoinChannel {
                 };
             }
         }
-        let width = header.history_width();
         let n = header.acknowledgment;
-        let bitmap = header.history;
-        if header.flags & FLAG_RTT_ECHO_ACK != 0 {
+        let is_rtt_echo = header.flags & FLAG_RTT_ECHO_ACK != 0;
+        if is_rtt_echo {
             self.last_rtt_ack_us = Some(now_us);
-            if let Some(rec) = self
-                .unacked_reliable
-                .iter()
-                .flatten()
-                .find(|rec| rec.sequence == n)
-            {
-                let raw_rtt = now_us.saturating_sub(rec.sent_at_us);
-                self.last_rtt_sample_us =
-                    Some(raw_rtt.saturating_sub(u64::from(header.sideband.unwrap_or(0))));
-            }
         }
-        for slot in &mut self.unacked_reliable {
-            let Some(rec) = slot else { continue };
-            // Resolve the explicit range first. The ordinary header can
-            // overlap it or point at an entirely different sequence range.
-            let distance = n.wrapping_sub(rec.sequence);
-            let (acknowledged, gap) = if let Some((received, high)) = extension.and_then(|ack| {
-                ack.acknowledged(rec.sequence)
-                    .map(|bit| (bit, ack.ack_high))
-            }) {
-                (received, high - rec.sequence)
-            } else if distance < width {
-                ((bitmap >> distance) & 1 != 0, distance)
-            } else if !self.extended_ack
-                && extension.is_none()
-                && distance < 1 << 31
-                && width == FULL_ACK_HISTORY_WIDTH
-                && !rec.nack_observed
-            {
-                // Only legacy full headers imply cumulative retirement.
-                (true, distance)
-            } else {
-                continue;
-            };
-            if acknowledged {
-                *slot = None;
-                self.unacked_count = self.unacked_count.saturating_sub(1);
-            } else {
-                rec.nack_observed = true;
-                if gap >= FAST_RETRANSMIT_GAP && !rec.fast_retransmitted {
-                    rec.fast_retransmit_due = true;
+        if self.unacked_count == 0 {
+            return 0;
+        }
+        if is_rtt_echo && let Some(rtt_idx) = self.find_slot_by_seq(n) {
+            let raw_rtt = now_us.saturating_sub(self.unacked_reliable[rtt_idx].sent_at_us);
+            self.last_rtt_sample_us =
+                Some(raw_rtt.saturating_sub(u64::from(header.sideband.unwrap_or(0))));
+        }
+
+        let width = header.history_width();
+        let bitmap = header.history;
+        let allow_cumulative =
+            !self.extended_ack && extension.is_none() && width == FULL_ACK_HISTORY_WIDTH;
+        let mut acked = 0u64;
+
+        for w in 0..RELIABLE_MASK_WORDS {
+            let mut bits = self.occupied_mask[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | tz;
+                let rec = &self.unacked_reliable[idx];
+                // Resolve the explicit range first. The ordinary header can
+                // overlap it or point at an entirely different sequence range.
+                let distance = n.wrapping_sub(rec.sequence);
+                let (acknowledged, gap) = if let Some((received, high)) =
+                    extension.and_then(|ack| {
+                        ack.acknowledged(rec.sequence)
+                            .map(|bit| (bit, ack.ack_high))
+                    }) {
+                    (received, high - rec.sequence)
+                } else if distance < width {
+                    ((bitmap >> distance) & 1 != 0, distance)
+                } else if allow_cumulative && distance < 1 << 31 && !rec.nack_observed {
+                    // Only legacy full headers imply cumulative retirement.
+                    (true, distance)
+                } else {
+                    continue;
+                };
+                if acknowledged {
+                    self.clear_slot(idx);
+                    acked += 1;
+                } else {
+                    let rec = &mut self.unacked_reliable[idx];
+                    rec.nack_observed = true;
+                    if gap >= FAST_RETRANSMIT_GAP && !rec.fast_retransmitted {
+                        rec.fast_retransmit_due = true;
+                        self.set_slot_fast(idx);
+                    }
                 }
             }
         }
+        if acked > 0 {
+            self.reliable_packets_acked = self.reliable_packets_acked.saturating_add(acked);
+        }
+        acked
     }
 
-    fn track_reliable_outbound(&mut self, sequence: u32, flags: u16, payload: &[u8], now_us: u64) {
+    /// Track an outbound reliable packet in the 256-slot bitset pool.
+    /// Returns `true` if the pool was full and an overflow drop occurred.
+    fn track_reliable_outbound(
+        &mut self,
+        sequence: u32,
+        flags: u16,
+        payload: &[u8],
+        now_us: u64,
+    ) -> bool {
         if flags & FLAG_RELIABLE == 0 || payload.len() > MAX_RELIABLE_PAYLOAD_LEN {
-            return;
+            return false;
         }
-        let record = ReliableOutboundRecord {
-            sequence,
-            flags,
-            payload: payload.to_vec(),
-            sent_at_us: now_us,
-            rto_us: INITIAL_RTO_US,
-            retries: 0,
-            nack_observed: false,
-            fast_retransmit_due: false,
-            fast_retransmitted: false,
-        };
-        if let Some(slot) = self
-            .unacked_reliable
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|rec| rec.sequence == sequence))
-        {
-            *slot = Some(record);
-            return;
+        let due = now_us.saturating_add(INITIAL_RTO_US);
+        if let Some(idx) = self.find_slot_by_seq(sequence) {
+            let rec = &mut self.unacked_reliable[idx];
+            let old_due = rec.due_us();
+            rec.sequence = sequence;
+            rec.flags = flags;
+            rec.copy_payload_reused(payload);
+            rec.sent_at_us = now_us;
+            rec.rto_us = INITIAL_RTO_US;
+            rec.retries = 0;
+            rec.nack_observed = false;
+            rec.fast_retransmit_due = false;
+            rec.fast_retransmitted = false;
+            self.clear_slot_fast(idx);
+            if due < self.earliest_due_us {
+                self.earliest_due_us = due;
+            } else if old_due <= self.earliest_due_us && due > old_due {
+                self.earliest_due_dirty = true;
+            }
+            return false;
         }
-        if let Some(slot) = self.unacked_reliable.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(record);
+        if let Some(idx) = self.alloc_free_slot(sequence) {
+            let rec = &mut self.unacked_reliable[idx];
+            rec.sequence = sequence;
+            rec.flags = flags;
+            rec.copy_payload_reused(payload);
+            rec.sent_at_us = now_us;
+            rec.rto_us = INITIAL_RTO_US;
+            rec.retries = 0;
+            rec.nack_observed = false;
+            rec.fast_retransmit_due = false;
+            rec.fast_retransmitted = false;
+            self.set_slot_occupied(idx);
+            self.clear_slot_fast(idx);
             self.unacked_count = self.unacked_count.saturating_add(1);
+            if due < self.earliest_due_us {
+                self.earliest_due_us = due;
+            }
+            false
         } else {
             self.reliable_overflow_drops = self.reliable_overflow_drops.saturating_add(1);
+            true
         }
     }
 
@@ -987,6 +1259,44 @@ impl Default for PlayerLoginServerMeta {
     }
 }
 
+/// Lightweight cumulative transport sealing and reliable-delivery telemetry.
+///
+/// Timing accumulators (`transport_encrypt_ns`, `transport_udp_send_ns`) only
+/// sample `Instant::now()` when `timing_enabled` is explicitly enabled via
+/// `WindowsInputManager::set_transport_timing_enabled(true)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransportTelemetrySnapshot {
+    pub timing_enabled: bool,
+    pub transport_encrypt_ns: u64,
+    pub transport_encrypt_count: u64,
+    pub transport_encrypt_max_ns: u64,
+    pub transport_udp_send_ns: u64,
+    pub transport_udp_send_count: u64,
+    pub transport_udp_send_max_ns: u64,
+    pub reliable_packets_acked: u64,
+    pub reliable_unacked_inflight: u64,
+    pub reliable_overflow_drops: u64,
+    pub reliable_retry_exhausted_drops: u64,
+}
+
+impl TransportTelemetrySnapshot {
+    #[inline]
+    fn record_encrypt_ns(&mut self, ns: u64) {
+        self.transport_encrypt_ns = self.transport_encrypt_ns.saturating_add(ns);
+        if ns > self.transport_encrypt_max_ns {
+            self.transport_encrypt_max_ns = ns;
+        }
+    }
+
+    #[inline]
+    fn record_udp_send_ns(&mut self, ns: u64) {
+        self.transport_udp_send_ns = self.transport_udp_send_ns.saturating_add(ns);
+        if ns > self.transport_udp_send_max_ns {
+            self.transport_udp_send_max_ns = ns;
+        }
+    }
+}
+
 /// One actual serialized owner. Initial control/opaque values and cache-target
 /// correspondence are explicit standalone Rust policies, not native constructors.
 pub struct WindowsInputManager<N> {
@@ -1002,6 +1312,8 @@ pub struct WindowsInputManager<N> {
     pending_steam_closures: Vec<(u64, PendingRequestId)>,
     timer_candidates_scratch: Vec<(SessionId, SocketAddr)>,
     encode_scratch: Vec<u8>,
+    send_wire_scratch: [u8; MAX_SEALED_FRAME_WIRE_LEN],
+    telemetry: TransportTelemetrySnapshot,
     rate_limit_policy: RateLimitPolicy,
     player_login_meta: PlayerLoginServerMeta,
     epoch: Instant,
@@ -1039,10 +1351,47 @@ impl<N> WindowsInputManager<N> {
             pending_steam_closures: Vec::new(),
             timer_candidates_scratch: Vec::with_capacity(capacity.min(256)),
             encode_scratch: Vec::with_capacity(256),
+            send_wire_scratch: [0u8; MAX_SEALED_FRAME_WIRE_LEN],
+            telemetry: TransportTelemetrySnapshot::default(),
             rate_limit_policy: RateLimitPolicy::default(),
             player_login_meta: PlayerLoginServerMeta::default(),
             epoch: Instant::now(),
         }
+    }
+    pub fn set_transport_timing_enabled(&mut self, enabled: bool) {
+        self.telemetry.timing_enabled = enabled;
+    }
+    pub fn transport_timing_enabled(&self) -> bool {
+        self.telemetry.timing_enabled
+    }
+    pub fn reliable_unacked_inflight(&self) -> u64 {
+        let mut total = 0u64;
+        for binding in &self.owner.bindings.established {
+            if let Some(player) = self
+                .owner
+                .sessions
+                .get(binding.id)
+                .and_then(|entry| entry.pending_player.as_ref())
+            {
+                total = total.saturating_add(u64::from(player.channel.unacked_count));
+            }
+        }
+        total
+    }
+    pub fn reliable_packets_acked(&self) -> u64 {
+        self.telemetry.reliable_packets_acked
+    }
+    pub fn transport_telemetry(&self) -> TransportTelemetrySnapshot {
+        let mut snap = self.telemetry;
+        snap.reliable_unacked_inflight = self.reliable_unacked_inflight();
+        snap
+    }
+    pub fn reset_transport_telemetry(&mut self) {
+        let timing_enabled = self.telemetry.timing_enabled;
+        self.telemetry = TransportTelemetrySnapshot {
+            timing_enabled,
+            ..TransportTelemetrySnapshot::default()
+        };
     }
     pub fn player_login_meta(&self) -> &PlayerLoginServerMeta {
         &self.player_login_meta
@@ -1373,9 +1722,11 @@ impl<N> WindowsInputManager<N> {
 
     fn seal_record_and_submit<S: ReplySink>(
         record: &mut super::HandshakeRecord<OwnedPeerKey>,
+        storage: &mut [u8; MAX_SEALED_FRAME_WIRE_LEN],
         destination: SocketAddr,
         plaintext: &[u8],
         sink: &mut S,
+        telemetry: &mut TransportTelemetrySnapshot,
     ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
         use JoinChallengeOutputError as Error;
 
@@ -1391,8 +1742,10 @@ impl<N> WindowsInputManager<N> {
         }
         let framed_len = packet_len + 2;
         let sealed_len = framed_len + 40;
-        let mut storage = [0; MAX_SEALED_FRAME_WIRE_LEN];
         let output = storage.get_mut(..sealed_len).ok_or(Error::InvalidPacket)?;
+        let timing = telemetry.timing_enabled;
+        let t0 = timing.then(Instant::now);
+
         output[..packet_len].copy_from_slice(plaintext);
         output[packet_len..framed_len].copy_from_slice(&[
             footer | ((packet_len >> 8) as u8 & 0x0f),
@@ -1409,7 +1762,24 @@ impl<N> WindowsInputManager<N> {
             return Err(Error::InvalidTransformedLength);
         }
         record.reset_words = [0; 2];
-        sink.submit(destination, output).map_err(Error::Submit)
+
+        telemetry.transport_encrypt_count = telemetry.transport_encrypt_count.saturating_add(1);
+        let t1 = if let Some(start) = t0 {
+            let mid = Instant::now();
+            telemetry.record_encrypt_ns(u64::try_from((mid - start).as_nanos()).unwrap_or(u64::MAX));
+            Some(mid)
+        } else {
+            None
+        };
+
+        let submitted = sink.submit(destination, output).map_err(Error::Submit);
+        telemetry.transport_udp_send_count = telemetry.transport_udp_send_count.saturating_add(1);
+        if let Some(mid) = t1 {
+            telemetry.record_udp_send_ns(
+                u64::try_from(mid.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        submitted
     }
 
     fn seal_and_submit_protected_bytes<S: ReplySink>(
@@ -1435,34 +1805,97 @@ impl<N> WindowsInputManager<N> {
             .sessions
             .get_mut(session)
             .ok_or(Error::PeerUnavailable)?;
-        Self::seal_record_and_submit(&mut entry.record, destination, plaintext, sink)
+        Self::seal_record_and_submit(
+            &mut entry.record,
+            &mut self.send_wire_scratch,
+            destination,
+            plaintext,
+            sink,
+            &mut self.telemetry,
+        )
     }
 
-    fn write_channel_frame_into(
-        plaintext: &mut [u8; MAX_CHANNEL_FRAME_LEN],
+    /// Fused single-buffer in-place channel framing, checksum, footer, AES-CTR/HMAC
+    /// sealing, and sink submission (zero intermediate plaintext buffer or memcpy).
+    #[allow(clippy::too_many_arguments)]
+    fn seal_channel_frame_in_place<S: ReplySink>(
+        record: &mut super::HandshakeRecord<OwnedPeerKey>,
+        storage: &mut [u8; MAX_SEALED_FRAME_WIRE_LEN],
+        destination: SocketAddr,
         flags: u16,
         sequence: u32,
         acknowledgment: u32,
         history_or_split: u64,
         payload: &[u8],
-    ) -> Option<usize> {
+        sink: &mut S,
+        telemetry: &mut TransportTelemetrySnapshot,
+    ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
+        use JoinChallengeOutputError as Error;
+
         let packet_len = 24 + payload.len();
         if packet_len > MAX_CHANNEL_FRAME_LEN {
-            return None;
+            return Err(Error::InvalidPacket);
         }
-        let frame = &mut plaintext[..packet_len];
-        frame[..2].copy_from_slice(&(packet_len as u16).to_le_bytes());
-        frame[2..4].copy_from_slice(&flags.to_le_bytes());
-        frame[4..8].fill(0);
-        frame[8..12].copy_from_slice(&sequence.to_le_bytes());
-        frame[12..16].copy_from_slice(&acknowledgment.to_le_bytes());
-        frame[16..24].copy_from_slice(&history_or_split.to_le_bytes());
-        frame[24..].copy_from_slice(payload);
-        let checksum = processed_output_hash(frame, 0);
-        frame[4..8].copy_from_slice(&checksum.to_le_bytes());
-        Some(packet_len)
+        let footer = match record.state {
+            5 => 0x40,
+            6 => 0x50,
+            _ => return Err(Error::UnsupportedState),
+        };
+        let key = record.key.as_mut().ok_or(Error::MissingKey)?;
+        let framed_len = packet_len + 2;
+        let sealed_len = framed_len + 40;
+        let output = &mut storage[..sealed_len];
+
+        let timing = telemetry.timing_enabled;
+        let t0 = timing.then(Instant::now);
+
+        {
+            let frame = &mut output[..packet_len];
+            frame[0..2].copy_from_slice(&(packet_len as u16).to_le_bytes());
+            frame[2..4].copy_from_slice(&flags.to_le_bytes());
+            frame[4..8].copy_from_slice(&[0u8; 4]);
+            frame[8..12].copy_from_slice(&sequence.to_le_bytes());
+            frame[12..16].copy_from_slice(&acknowledgment.to_le_bytes());
+            frame[16..24].copy_from_slice(&history_or_split.to_le_bytes());
+            frame[24..packet_len].copy_from_slice(payload);
+            let checksum = processed_output_hash(frame, 0);
+            frame[4..8].copy_from_slice(&checksum.to_le_bytes());
+        }
+        output[packet_len] = footer | ((packet_len >> 8) as u8 & 0x0f);
+        output[packet_len + 1] = packet_len as u8;
+
+        let mut count = framed_len as u64;
+        let status = key
+            .transform_send(output, &mut count, sealed_len as u64)
+            .map_err(Error::Crypto)?;
+        if status != 0 {
+            return Err(Error::TransformRejected(status));
+        }
+        if count != sealed_len as u64 {
+            return Err(Error::InvalidTransformedLength);
+        }
+        record.reset_words = [0; 2];
+
+        telemetry.transport_encrypt_count = telemetry.transport_encrypt_count.saturating_add(1);
+        let t1 = if let Some(start) = t0 {
+            let mid = Instant::now();
+            telemetry.record_encrypt_ns(u64::try_from((mid - start).as_nanos()).unwrap_or(u64::MAX));
+            Some(mid)
+        } else {
+            None
+        };
+
+        let submitted = sink.submit(destination, output).map_err(Error::Submit);
+        telemetry.transport_udp_send_count = telemetry.transport_udp_send_count.saturating_add(1);
+        if let Some(mid) = t1 {
+            telemetry.record_udp_send_ns(
+                u64::try_from(mid.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        submitted
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_protected_channel_frame<S: ReplySink>(
         &mut self,
         session: SessionId,
@@ -1474,17 +1907,36 @@ impl<N> WindowsInputManager<N> {
         payload: &[u8],
         sink: &mut S,
     ) -> Result<RawSendOutcome, JoinChallengeOutputError<S::Error>> {
-        let mut plaintext = [0u8; MAX_CHANNEL_FRAME_LEN];
-        let packet_len = Self::write_channel_frame_into(
-            &mut plaintext,
+        use JoinChallengeOutputError as Error;
+        if 24 + payload.len() > MAX_CHANNEL_FRAME_LEN {
+            return Err(Error::InvalidPacket);
+        }
+        if self
+            .owner
+            .established_for_source(destination)
+            .map(|(_, id)| id)
+            != Some(session)
+            || self.owner.sessions.peer(session) != Some(destination)
+        {
+            return Err(Error::PeerUnavailable);
+        }
+        let entry = self
+            .owner
+            .sessions
+            .get_mut(session)
+            .ok_or(Error::PeerUnavailable)?;
+        Self::seal_channel_frame_in_place(
+            &mut entry.record,
+            &mut self.send_wire_scratch,
+            destination,
             flags,
             sequence,
             acknowledgment,
             history_or_split,
             payload,
+            sink,
+            &mut self.telemetry,
         )
-        .ok_or(JoinChallengeOutputError::InvalidPacket)?;
-        self.seal_and_submit_protected_bytes(session, destination, &plaintext[..packet_len], sink)
     }
 
     /// Limits apply within the transport's fixed session capacity. A completed
@@ -1596,18 +2048,10 @@ impl<N> WindowsInputManager<N> {
         // A retry of an older position must never put a promoted client back
         // into the queue. Only supersede it after the new send succeeds.
         if player.reported_position.is_some() {
-            for slot in &mut player.channel.unacked_reliable {
-                if slot.as_ref().is_some_and(|rec| {
-                    rec.flags == 0x8001
-                        && rec.payload.starts_with(&QUEUE_UPDATE_MAGIC.to_le_bytes())
-                }) {
-                    *slot = None;
-                    player.channel.unacked_count -= 1;
-                }
-            }
+            player.channel.supersede_queue_updates();
         }
         let sent_seq = player.channel.advance_next_sequence();
-        player
+        let overflowed = player
             .channel
             .track_reliable_outbound(sent_seq, 0x8001, &payload, now_us);
         player.channel.rx_reliable_pending = 0;
@@ -1617,6 +2061,10 @@ impl<N> WindowsInputManager<N> {
             player.queue_phase = LoginQueuePhase::UpdateSent;
             self.auth_queue.waiting.pop_front();
             self.auth_queue.active = Some(session);
+        }
+        if overflowed {
+            self.telemetry.reliable_overflow_drops =
+                self.telemetry.reliable_overflow_drops.saturating_add(1);
         }
         Ok(Some(outcome))
     }
@@ -1642,19 +2090,32 @@ impl<N> WindowsInputManager<N> {
         sink: &mut S,
     ) -> Result<usize, JoinChallengeOutputError<S::Error>> {
         use JoinChallengeOutputError as Error;
-        let (seq, ack, history) = {
-            let player = self
-                .owner
-                .sessions
-                .get(session)
-                .and_then(|entry| entry.pending_player.as_ref())
-                .ok_or(Error::PeerUnavailable)?;
-            let (ack, history) = player.channel.outbound_ack_and_history(FLAG_RELIABLE);
-            (player.channel.next_sequence, ack, history)
+        if 24 + payload.len() > MAX_CHANNEL_FRAME_LEN {
+            return Err(Error::InvalidPacket);
+        }
+        if self
+            .owner
+            .established_for_source(destination)
+            .map(|(_, id)| id)
+            != Some(session)
+            || self.owner.sessions.peer(session) != Some(destination)
+        {
+            return Err(Error::PeerUnavailable);
+        }
+        let entry = self
+            .owner
+            .sessions
+            .get_mut(session)
+            .ok_or(Error::PeerUnavailable)?;
+        let Some(player) = entry.pending_player.as_mut() else {
+            return Err(Error::PeerUnavailable);
         };
+        let (ack, history) = player.channel.outbound_ack_and_history(FLAG_RELIABLE);
+        let seq = player.channel.next_sequence;
         let wire_len = 24 + payload.len() + 2 + 40;
-        let outcome = self.submit_protected_channel_frame(
-            session,
+        let outcome = Self::seal_channel_frame_in_place(
+            &mut entry.record,
+            &mut self.send_wire_scratch,
             destination,
             FLAG_RELIABLE,
             seq,
@@ -1662,20 +2123,19 @@ impl<N> WindowsInputManager<N> {
             history,
             payload,
             sink,
+            &mut self.telemetry,
         )?;
         if outcome != (RawSendOutcome::Positive { bytes: wire_len }) {
             return Err(Error::IncompleteSubmit(outcome));
         }
-        let player = self
-            .owner
-            .sessions
-            .get_mut(session)
-            .and_then(|entry| entry.pending_player.as_mut())
-            .ok_or(Error::PeerUnavailable)?;
         let sent_seq = player.channel.advance_next_sequence();
-        player
+        if player
             .channel
-            .track_reliable_outbound(sent_seq, FLAG_RELIABLE, payload, now_us);
+            .track_reliable_outbound(sent_seq, FLAG_RELIABLE, payload, now_us)
+        {
+            self.telemetry.reliable_overflow_drops =
+                self.telemetry.reliable_overflow_drops.saturating_add(1);
+        }
         player.channel.rx_reliable_pending = 0;
         player.channel.last_tx_us = now_us;
         Ok(wire_len)
@@ -1883,11 +2343,6 @@ impl<N> WindowsInputManager<N> {
                 return Err(Error::InvalidPacket);
             }
         }
-        let tx_us = if now_us > 0 {
-            now_us
-        } else {
-            self.elapsed_us()
-        };
         let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
@@ -1899,54 +2354,66 @@ impl<N> WindowsInputManager<N> {
         {
             return Err(Error::PeerUnavailable);
         }
+        if payloads.is_empty() {
+            return if self
+                .owner
+                .sessions
+                .get(session)
+                .is_some_and(|e| e.pending_player.is_some())
+            {
+                Ok(0)
+            } else {
+                Err(Error::PeerUnavailable)
+            };
+        }
+        let tx_us = if now_us > 0 {
+            now_us
+        } else {
+            self.elapsed_us()
+        };
         let entry = self
             .owner
             .sessions
             .get_mut(session)
             .ok_or(Error::PeerUnavailable)?;
-        if entry.pending_player.is_none() {
+        let Some(player) = entry.pending_player.as_mut() else {
             return Err(Error::PeerUnavailable);
-        }
-        if payloads.is_empty() {
-            return Ok(0);
-        }
+        };
 
-        let mut plaintext = [0u8; MAX_CHANNEL_FRAME_LEN];
         let mut total_bytes = 0usize;
         let reliable = (flags & FLAG_RELIABLE) != 0;
+        let record = &mut entry.record;
+        let wire_scratch = &mut self.send_wire_scratch;
+        let telemetry = &mut self.telemetry;
 
         for payload in payloads {
             let bytes = payload.as_ref();
-            let (seq, ack, history) = {
-                let player = entry
-                    .pending_player
-                    .as_ref()
-                    .ok_or(Error::PeerUnavailable)?;
-                let (ack, history) = player.channel.outbound_ack_and_history(flags);
-                (player.channel.next_sequence, ack, history)
-            };
-            let packet_len =
-                Self::write_channel_frame_into(&mut plaintext, flags, seq, ack, history, bytes)
-                    .ok_or(Error::InvalidPacket)?;
+            let (ack, history) = player.channel.outbound_ack_and_history(flags);
+            let seq = player.channel.next_sequence;
             let wire_len = 24 + bytes.len() + 2 + 40;
-            let outcome = Self::seal_record_and_submit(
-                &mut entry.record,
+            let outcome = Self::seal_channel_frame_in_place(
+                record,
+                wire_scratch,
                 destination,
-                &plaintext[..packet_len],
+                flags,
+                seq,
+                ack,
+                history,
+                bytes,
                 sink,
+                telemetry,
             )?;
             if outcome != (RawSendOutcome::Positive { bytes: wire_len }) {
                 return Err(Error::IncompleteSubmit(outcome));
             }
-            let player = entry
-                .pending_player
-                .as_mut()
-                .ok_or(Error::PeerUnavailable)?;
             let sent_seq = player.channel.advance_next_sequence();
-            if reliable {
-                player
+            if reliable
+                && player
                     .channel
-                    .track_reliable_outbound(sent_seq, flags, bytes, now_us);
+                    .track_reliable_outbound(sent_seq, flags, bytes, now_us)
+            {
+                telemetry.reliable_overflow_drops =
+                    telemetry.reliable_overflow_drops.saturating_add(1);
             }
             player.channel.rx_reliable_pending = 0;
             player.channel.last_tx_us = tx_us;
@@ -2015,23 +2482,32 @@ impl<N> WindowsInputManager<N> {
         if payload.len() > MAX_RELIABLE_PAYLOAD_LEN {
             return Err(Error::InvalidPacket);
         }
-        let tx_us = self.elapsed_us();
         let Some(destination) = self.owner.sessions.peer(session) else {
             return Err(Error::PeerUnavailable);
         };
-        let (seq, ack, history) = {
-            let player = self
-                .owner
-                .sessions
-                .get(session)
-                .and_then(|entry| entry.pending_player.as_ref())
-                .ok_or(Error::PeerUnavailable)?;
-            let (ack, history) = player.channel.outbound_ack_and_history(0);
-            (player.channel.next_sequence, ack, history)
+        if self
+            .owner
+            .established_for_source(destination)
+            .map(|(_, id)| id)
+            != Some(session)
+        {
+            return Err(Error::PeerUnavailable);
+        }
+        let tx_us = self.elapsed_us();
+        let entry = self
+            .owner
+            .sessions
+            .get_mut(session)
+            .ok_or(Error::PeerUnavailable)?;
+        let Some(player) = entry.pending_player.as_mut() else {
+            return Err(Error::PeerUnavailable);
         };
+        let (ack, history) = player.channel.outbound_ack_and_history(0);
+        let seq = player.channel.next_sequence;
         let wire_len = 24 + payload.len() + 2 + 40;
-        let outcome = self.submit_protected_channel_frame(
-            session,
+        let outcome = Self::seal_channel_frame_in_place(
+            &mut entry.record,
+            &mut self.send_wire_scratch,
             destination,
             0,
             seq,
@@ -2039,16 +2515,11 @@ impl<N> WindowsInputManager<N> {
             history,
             payload,
             sink,
+            &mut self.telemetry,
         )?;
         if outcome != (RawSendOutcome::Positive { bytes: wire_len }) {
             return Err(Error::IncompleteSubmit(outcome));
         }
-        let player = self
-            .owner
-            .sessions
-            .get_mut(session)
-            .and_then(|entry| entry.pending_player.as_mut())
-            .ok_or(Error::PeerUnavailable)?;
         player.channel.advance_next_sequence();
         player.channel.rx_reliable_pending = 0;
         player.channel.last_tx_us = tx_us;
@@ -2523,22 +2994,10 @@ impl<N> WindowsInputManager<N> {
             let ch = &player.channel;
             let needs_keepalive = player.stage4.client_state >= 6
                 && now_us.saturating_sub(ch.last_tx_us) >= KEEPALIVE_INTERVAL_US;
-            // Fast-skip idle channels without touching unacked slot array.
             if !ch.extended_ack_pending
                 && ch.rx_reliable_pending == 0
-                && ch.unacked_count == 0
                 && !needs_keepalive
-            {
-                continue;
-            }
-            let has_due_retransmit = ch.unacked_count > 0
-                && ch.unacked_reliable.iter().flatten().any(|rec| {
-                    rec.fast_retransmit_due || now_us.saturating_sub(rec.sent_at_us) >= rec.rto_us
-                });
-            if !ch.extended_ack_pending
-                && ch.rx_reliable_pending == 0
-                && !has_due_retransmit
-                && !needs_keepalive
+                && !ch.has_due_retransmit_readonly(now_us)
             {
                 continue;
             }
@@ -2551,96 +3010,159 @@ impl<N> WindowsInputManager<N> {
 
         let mut sent_count = 0usize;
         let mut last_outcome = None;
-        let mut plaintext = [0u8; MAX_CHANNEL_FRAME_LEN];
 
         'sessions: for &(session, destination) in candidates.iter() {
-            for slot_idx in 0..MAX_TRACKED_RELIABLE {
-                if sent_count >= MAX_CHANNEL_TIMER_FRAMES_PER_TICK {
-                    break 'sessions;
+            let mut custody_verified = false;
+            let occupied_snapshot = {
+                let Some(player) = self
+                    .owner
+                    .sessions
+                    .get(session)
+                    .and_then(|entry| entry.pending_player.as_ref())
+                else {
+                    continue 'sessions;
+                };
+                if player.channel.unacked_count == 0 {
+                    [0u64; RELIABLE_MASK_WORDS]
+                } else {
+                    player.channel.occupied_mask
                 }
-                let due = {
-                    let Some(player) = self
+            };
+
+            let mut touched_unacked = false;
+            for w in 0..RELIABLE_MASK_WORDS {
+                let mut bits = occupied_snapshot[w];
+                while bits != 0 {
+                    if sent_count >= MAX_CHANNEL_TIMER_FRAMES_PER_TICK {
+                        break 'sessions;
+                    }
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let slot_idx = (w << 6) | tz;
+
+                    let due_check = {
+                        let Some(player) = self
+                            .owner
+                            .sessions
+                            .get_mut(session)
+                            .and_then(|entry| entry.pending_player.as_mut())
+                        else {
+                            continue 'sessions;
+                        };
+                        if player.channel.unacked_count == 0
+                            || !player.channel.is_slot_occupied(slot_idx)
+                        {
+                            continue;
+                        }
+                        let rec = &player.channel.unacked_reliable[slot_idx];
+                        let is_due = rec.fast_retransmit_due
+                            || now_us.saturating_sub(rec.sent_at_us) >= rec.rto_us;
+                        if !is_due {
+                            continue;
+                        }
+                        if rec.retries >= MAX_RELIABLE_RETRIES {
+                            player.channel.clear_slot(slot_idx);
+                            player.channel.reliable_retry_exhausted_drops = player
+                                .channel
+                                .reliable_retry_exhausted_drops
+                                .saturating_add(1);
+                            self.telemetry.reliable_retry_exhausted_drops = self
+                                .telemetry
+                                .reliable_retry_exhausted_drops
+                                .saturating_add(1);
+                            touched_unacked = true;
+                            continue;
+                        }
+                        (rec.fast_retransmit_due, 24 + rec.payload.len() + 2 + 40)
+                    };
+                    let (was_fast, expected_wire_len) = due_check;
+
+                    if !custody_verified {
+                        if self
+                            .owner
+                            .established_for_source(destination)
+                            .map(|(_, id)| id)
+                            != Some(session)
+                            || self.owner.sessions.peer(session) != Some(destination)
+                        {
+                            return Err(Error::PeerUnavailable);
+                        }
+                        custody_verified = true;
+                    }
+
+                    let outcome = {
+                        let entry = self
+                            .owner
+                            .sessions
+                            .get_mut(session)
+                            .ok_or(Error::PeerUnavailable)?;
+                        let record = &mut entry.record;
+                        let player = entry.pending_player.as_mut().ok_or(Error::PeerUnavailable)?;
+                        let rec = &player.channel.unacked_reliable[slot_idx];
+                        let (ack, history) = player.channel.outbound_ack_and_history(rec.flags);
+                        Self::seal_channel_frame_in_place(
+                            record,
+                            &mut self.send_wire_scratch,
+                            destination,
+                            rec.flags,
+                            rec.sequence,
+                            ack,
+                            history,
+                            &rec.payload,
+                            sink,
+                            &mut self.telemetry,
+                        )?
+                    };
+                    if outcome
+                        != (RawSendOutcome::Positive {
+                            bytes: expected_wire_len,
+                        })
+                    {
+                        return Err(Error::IncompleteSubmit(outcome));
+                    }
+                    if let Some(player) = self
                         .owner
                         .sessions
                         .get_mut(session)
                         .and_then(|entry| entry.pending_player.as_mut())
-                    else {
-                        continue 'sessions;
-                    };
-                    if player.channel.unacked_count == 0 {
-                        break;
+                    {
+                        if player.channel.is_slot_occupied(slot_idx) {
+                            let rec = &mut player.channel.unacked_reliable[slot_idx];
+                            let old_due = rec.due_us();
+                            rec.retries = rec.retries.saturating_add(1);
+                            rec.sent_at_us = now_us;
+                            if was_fast {
+                                rec.fast_retransmit_due = false;
+                                rec.fast_retransmitted = true;
+                                player.channel.clear_slot_fast(slot_idx);
+                            } else {
+                                rec.rto_us = rec.rto_us.saturating_mul(2).min(MAX_RTO_US);
+                            }
+                            let new_due = player.channel.unacked_reliable[slot_idx].due_us();
+                            if new_due < player.channel.earliest_due_us {
+                                player.channel.earliest_due_us = new_due;
+                            } else if old_due <= player.channel.earliest_due_us {
+                                player.channel.earliest_due_dirty = true;
+                            }
+                            touched_unacked = true;
+                        }
+                        player.channel.rx_reliable_pending = 0;
+                        player.channel.last_tx_us = now_us;
                     }
-                    let Some(rec) = player.channel.unacked_reliable[slot_idx].as_ref() else {
-                        continue;
-                    };
-                    let is_due = rec.fast_retransmit_due
-                        || now_us.saturating_sub(rec.sent_at_us) >= rec.rto_us;
-                    if !is_due {
-                        continue;
-                    }
-                    if rec.retries >= MAX_RELIABLE_RETRIES {
-                        player.channel.unacked_reliable[slot_idx] = None;
-                        player.channel.unacked_count =
-                            player.channel.unacked_count.saturating_sub(1);
-                        player.channel.reliable_retry_exhausted_drops = player
-                            .channel
-                            .reliable_retry_exhausted_drops
-                            .saturating_add(1);
-                        continue;
-                    }
-                    let was_fast = rec.fast_retransmit_due;
-                    let (ack, history) = player.channel.outbound_ack_and_history(rec.flags);
-                    let packet_len = Self::write_channel_frame_into(
-                        &mut plaintext,
-                        rec.flags,
-                        rec.sequence,
-                        ack,
-                        history,
-                        &rec.payload,
-                    )
-                    .ok_or(Error::InvalidPacket)?;
-                    (packet_len, 24 + rec.payload.len() + 2 + 40, was_fast)
-                };
-                let (packet_len, expected_wire_len, was_fast) = due;
-                let outcome = self.seal_and_submit_protected_bytes(
-                    session,
-                    destination,
-                    &plaintext[..packet_len],
-                    sink,
-                )?;
-                if outcome
-                    != (RawSendOutcome::Positive {
-                        bytes: expected_wire_len,
-                    })
-                {
-                    return Err(Error::IncompleteSubmit(outcome));
+                    last_outcome = Some(outcome);
+                    sent_count += 1;
                 }
-                if let Some(player) = self
+            }
+
+            if touched_unacked
+                && let Some(player) = self
                     .owner
                     .sessions
                     .get_mut(session)
                     .and_then(|entry| entry.pending_player.as_mut())
-                {
-                    if let Some(slot) = player
-                        .channel
-                        .unacked_reliable
-                        .get_mut(slot_idx)
-                        .and_then(Option::as_mut)
-                    {
-                        slot.retries = slot.retries.saturating_add(1);
-                        slot.sent_at_us = now_us;
-                        if was_fast {
-                            slot.fast_retransmit_due = false;
-                            slot.fast_retransmitted = true;
-                        } else {
-                            slot.rto_us = slot.rto_us.saturating_mul(2).min(MAX_RTO_US);
-                        }
-                    }
-                    player.channel.rx_reliable_pending = 0;
-                    player.channel.last_tx_us = now_us;
-                }
-                last_outcome = Some(outcome);
-                sent_count += 1;
+                && player.channel.earliest_due_dirty
+            {
+                player.channel.recompute_earliest_due();
             }
 
             if sent_count >= MAX_CHANNEL_TIMER_FRAMES_PER_TICK {
@@ -2915,6 +3437,7 @@ impl<N> WindowsInputManager<N> {
             .map(Some)
     }
 
+    #[cfg(test)]
     fn check_join_request(
         &mut self,
         source: SocketAddr,
@@ -2922,6 +3445,17 @@ impl<N> WindowsInputManager<N> {
         context: ServiceContext,
         compatibility: JoinCompatibility,
         now: Instant,
+    ) -> Result<Option<(SessionId, u32)>, JoinRequestError> {
+        self.check_join_request_opt(source, frame, context, compatibility, Some(now))
+    }
+
+    fn check_join_request_opt(
+        &mut self,
+        source: SocketAddr,
+        frame: &[u8],
+        context: ServiceContext,
+        compatibility: JoinCompatibility,
+        now: Option<Instant>,
     ) -> Result<Option<(SessionId, u32)>, JoinRequestError> {
         let Some(payload) = frame.get(24..) else {
             return Ok(None);
@@ -2973,7 +3507,7 @@ impl<N> WindowsInputManager<N> {
                 return Err(JoinRequestError::ChallengeMissing);
             }
         };
-        if now >= expires {
+        if now.unwrap_or_else(Instant::now) >= expires {
             entry.join_challenge = None;
             return Err(JoinRequestError::ChallengeExpired);
         }
@@ -3109,7 +3643,7 @@ impl<N> WindowsInputManager<N> {
         frame: &[u8],
         context: ServiceContext,
         now_us: u64,
-        delay_us: u32,
+        fixed_delay_us: Option<u32>,
         sink: &mut R,
     ) -> Result<
         Option<(
@@ -3207,14 +3741,21 @@ impl<N> WindowsInputManager<N> {
         player
             .channel
             .record_rx(header.sequence, header.flags, now_us);
-        player
+        let acked = player
             .channel
             .process_inbound_acks(header, extension, now_us);
+        if acked > 0 {
+            self.telemetry.reliable_packets_acked =
+                self.telemetry.reliable_packets_acked.saturating_add(acked);
+        }
 
         // 4. Reply-required (0x0200 -> 0x0400) vs channel-state-only update.
         if header.requests_control_ack() {
             let reply_seq = player.channel.next_sequence;
             let history32 = player.channel.rx_history32_ending_at(header.sequence);
+            let delay_us = fixed_delay_us.unwrap_or_else(|| {
+                u32::try_from(self.elapsed_us().saturating_sub(now_us)).unwrap_or(u32::MAX)
+            });
             let split_history = u64::from(history32) | (u64::from(delay_us) << 32);
             let outcome = self
                 .submit_protected_channel_frame(
@@ -4015,25 +4556,21 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                             fail(ManagerPhase::EnvelopeChecked, ManagerCause::JoinRequest(error))
                         };
                         pending_reply = self
-                            .check_join_request(
+                            .check_join_request_opt(
                                 source,
                                 request_bytes,
                                 context,
                                 compatibility,
-                                Instant::now(),
+                                None,
                             )
                             .map_err(rejected)?;
-                        let delay_us = fixed_delay_us.unwrap_or_else(|| {
-                            u32::try_from(self.elapsed_us().saturating_sub(now_us))
-                                .unwrap_or(u32::MAX)
-                        });
                         if let Some((header, control_disp, reply)) = self
                             .handle_pending_channel_frame(
                                 source,
                                 request_bytes,
                                 context,
                                 now_us,
-                                delay_us,
+                                fixed_delay_us,
                                 consumers.reply,
                             )
                             .map_err(|err| match err {
@@ -4201,10 +4738,16 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                                         .get_mut(session)
                                         .and_then(|entry| entry.pending_player.as_mut())
                                     {
-                                        player
+                                        let overflowed = player
                                             .channel
                                             .track_reliable_outbound(1, 0xc001, &payload, now_us);
                                         player.channel.rx_reliable_pending = 0;
+                                        if overflowed {
+                                            self.telemetry.reliable_overflow_drops = self
+                                                .telemetry
+                                                .reliable_overflow_drops
+                                                .saturating_add(1);
+                                        }
                                     }
                                 }
                                 Some(result.map_err(|error| {
