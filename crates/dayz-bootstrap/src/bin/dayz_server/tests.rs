@@ -7953,6 +7953,17 @@ fn static_wrp_door_action_and_live_infected_locomotion() {
         "expected UpdateBuilding(99) with static WRP door phase 0.0 on close"
     );
 
+    // Message 100 addresses logical doors directly. It must never use
+    // ViewGeometry component 56 as a fallback for an invalid door index.
+    for (door, expected) in [(0, true), (56, true), (-1, true), (0, false)] {
+        let pkt = ReplicationMessage::InteractBuilding(
+            dayz_world::replication_wire::InteractBuildingMsg { building: static_oid, door },
+        ).encode_framed().unwrap();
+        coord.handle_game_message(&mut input, peers[0].session, peers[0].source, &pkt, &journal);
+        assert_eq!(coord.static_door_states[&static_oid], [expected, false]);
+    }
+    assert_eq!(coord.door_events_broadcast, 4);
+
     // Spawn a nearby infected, let bubble replicate it, clear spawn protection, and verify animated chase!
     let zmb_id = coord
         .creature_ai
@@ -13340,6 +13351,7 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
                     kind: EntityKind::Item,
                     shape: "SparkPlug".to_owned(),
                     position: ppos,
+                    parent_net_id: Some(car_nid),
                     ..Default::default()
                 },
                 now_ms,
@@ -13347,6 +13359,23 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
             .unwrap();
         let plug_oid = coord.world_runtime.registry().get(plug_nid).unwrap().object_id;
 
+        coord.world_runtime.set_item_location(plug_nid, dayz_world::wire_codec::CreateLocation::Attachment {
+            parent_net_id: car_oid, slot_id: 0,
+        });
+        for (slot, name) in ["CarBattery", "CarRadiator", "HatchbackWheel", "HatchbackWheel",
+            "HatchbackWheel", "HatchbackWheel", "HeadlightH7"].into_iter().enumerate()
+        {
+            let id = coord.world_runtime.spawn_world_object(NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: name.to_owned(),
+                position: car_start_pos,
+                parent_net_id: Some(car_nid),
+                ..Default::default()
+            }, now_ms).unwrap();
+            coord.world_runtime.set_item_location(id, dayz_world::wire_codec::CreateLocation::Attachment {
+                parent_net_id: car_oid, slot_id: slot as i32 + 1,
+            });
+        }
         let tx_before_create = tx_log.borrow().len();
         coord.force_replication_refresh = true;
         advance_and_tick(&mut coord, &mut input, 1_500);
@@ -13472,9 +13501,9 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
 
         // 4. Drive forward via UpdateNetworkInputActions(9) -> moves vehicle + player + emits UpdatePositionVehicle(37) + burns fuel.
         let fuel_before = coord.vehicles.get(&car_nid).unwrap().fluids.fuel_l;
-        let drive_pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
+        let drive_pkt = |ts| ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
             input_data: NetworkInputData {
-                frame_or_timestamp: 42,
+                frame_or_timestamp: ts,
                 chunks: vec![NetworkInputChunk {
                     chunk_id: 1,
                     bit_001: Some(vec![InputU8Sample::from_unit_f32(UA_MOVE_FORWARD as i32, 1.0)]),
@@ -13486,8 +13515,8 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         .encode_framed()
         .unwrap();
         let tx_before_drive = tx_log.borrow().len();
-        for _ in 0..8 {
-            coord.handle_game_message(&mut input, sess, peer_src, &drive_pkt, &journal);
+        for ts in 42..50 {
+            coord.handle_game_message(&mut input, sess, peer_src, &drive_pkt(ts), &journal);
             advance_and_tick(&mut coord, &mut input, 100);
         }
         let car_moved_pos = coord.vehicles.get(&car_nid).unwrap().position;
@@ -13519,10 +13548,21 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         assert!(saw_upd_pos, "expected UpdatePositionVehicle(37) while driving");
 
         // 5. Fill fuel, toggle lights, toggle door, switch seat, exit vehicle.
+        let can = coord.world_runtime.spawn_world_object(NetworkObjectSpec {
+            kind: EntityKind::Item,
+            shape: "CanisterGasoline".to_owned(),
+            position: car_moved_pos,
+            parent_net_id: coord.sessions[&sess].world_net_id,
+            ..Default::default()
+        }, now_ms).unwrap();
+        let can_oid = coord.world_runtime.registry().get(can).unwrap().object_id;
+        coord.world_runtime.set_item_location(can, dayz_world::wire_codec::CreateLocation::Hands {
+            parent_net_id: p_oid,
+        });
         let mut pw_fill = ParamsWriter::new();
         pw_fill.write_int(1);
         pw_fill.write_int(186); // ActionFillFuel
-        pw_fill.write_network_id(0);
+        pw_fill.write_network_id(can_oid);
         pw_fill.write_network_id(car_oid);
         pw_fill.write_network_id(0);
         pw_fill.write_int(0);
@@ -13532,7 +13572,22 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         advance_and_tick(&mut coord, &mut input, 2_600);
         let filled_fuel = coord.vehicles.get(&car_nid).unwrap().fluids.fuel_l;
         assert!(filled_fuel > fuel_before);
+        assert!((coord.world_runtime.item_quantity(can).unwrap().quantity - 10_000.).abs() < 0.01);
 
+        // Move the partly used can into vehicle cargo, never into a crew seat.
+        let mut cargo = ParamsWriter::new();
+        cargo.write_int(8);
+        cargo.write_int(0);
+        cargo.write_int(4);
+        cargo.write_network_id(p_oid);
+        cargo.write_network_id(can_oid);
+        cargo.write_int(6);
+        cargo.write_network_id(car_oid);
+        cargo.write_network_id(can_oid);
+        cargo.write_int(0);
+        coord.dispatch_client_udt_entry(&mut input, sess, &cargo.into_bytes(), peer_src, &journal);
+        assert_eq!(coord.world_runtime.registry().get(can).unwrap().parent_net_id, Some(car_nid));
+        assert_eq!(coord.vehicles[&car_nid].driver_oid(), Some(p_oid));
         let mut pw_lights = ParamsWriter::new();
         pw_lights.write_int(1);
         pw_lights.write_int(303); // ActionSwitchLights
@@ -13572,6 +13627,37 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         coord.dispatch_client_udt_entry(&mut input, sess, &pw_out.into_bytes(), peer_src, &journal);
         assert_eq!(coord.sessions.get(&sess).unwrap().seated_vehicle_oid, None);
 
+        // Re-enter at rest and strike a thin wall. Both seat indices, the
+        // session and driver input must clear even if the first substep hits.
+        advance_and_tick(&mut coord, &mut input, 1_000);
+        let [x,y,z] = coord.vehicles[&car_nid].position;
+        let mut enter = ParamsWriter::new();
+        enter.write_int(1);
+        enter.write_int(268);
+        enter.write_network_id(0);
+        enter.write_network_id(car_oid);
+        enter.write_network_id(0);
+        enter.write_int(0);
+        enter.write_vec3([x,y,z]).unwrap();
+        enter.write_int(8);
+        coord.dispatch_client_udt_entry(&mut input, sess, &enter.into_bytes(), peer_src, &journal);
+        assert_eq!(coord.vehicles[&car_nid].driver_oid(), Some(p_oid));
+        coord.vehicles.get_mut(&car_nid).unwrap().speed_ms = 18.;
+        coord.static_building_colliders = dayz_world::StaticBuildingColliderIndex::from_colliders(vec![
+            dayz_world::StaticBuildingCollider {
+                building_oid: 900, min:[x-4.,y,z+2.2], max:[x+4.,y+4.,z+2.25]
+            }
+        ]);
+        let before = coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health;
+        coord.handle_game_message(&mut input, sess, peer_src, &drive_pkt(51), &journal);
+        advance_and_tick(&mut coord, &mut input, 100);
+        assert!(coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health < before);
+        assert!(!coord.vehicles[&car_nid].has_any_occupant());
+        assert!(!coord.player_vehicle_seat.contains_key(&p_oid));
+        assert!(!coord.vehicle_driver_inputs.contains_key(&car_nid));
+        assert_eq!(coord.sessions[&sess].seated_vehicle_oid, None);
+        assert_eq!(coord.sessions[&sess].seated_seat_index, None);
+
         // Flush VH01 state for car + boat before restart.
         coord.persist_vehicle_state(car_nid);
         coord.persist_vehicle_state(boat_nid);
@@ -13593,6 +13679,13 @@ fn vehicle_lifecycle_seating_driving_parts_fluids_and_persistence_restart() {
         .values()
         .find(|v| v.classname == "OffroadHatchback")
         .expect("reloaded OffroadHatchback");
+    let root = coord2.vehicle_by_object_id[&restored_car.object_id];
+    assert!(coord2.world_runtime.registry().children_of(root).iter().any(|&id| {
+        coord2.world_runtime.registry().get(id).unwrap().shape == "CanisterGasoline"
+            && coord2.world_runtime.item_quantity(id).unwrap().quantity == 10_000.
+    }));
+    assert!(restored_car.chassis_health01 < 1.);
+    assert!(!restored_car.has_any_occupant());
     assert!(restored_car.headlights_on);
     assert_ne!(restored_car.parts.doors_open_mask, 0);
     assert!(
@@ -17159,6 +17252,8 @@ fn stage4_fixed_20hz_ai_cadence_and_inline_lod_override_parity() {
     coord.creature_by_net_id.insert(zmb_net, zmb_id);
     coord.creature_bindings.insert(zmb_id, (zmb_net, zmb_oid));
 
+    // Establish aggro independently of random spawn facing for this cadence test.
+    coord.creature_ai.alert_noise(p_pos, 15.0, Some(peers[0].dpnid as u64));
     coord.force_replication_refresh = true;
     coord.tick_world(&mut input, 16, &journal);
 
@@ -17456,10 +17551,12 @@ fn stage4_per_session_lod_override_on_second_peer_and_catchup_ticks() {
         }
     }
     let tx_catchup = tx_log.borrow().len();
-    coord.started_at -= std::time::Duration::from_millis(120);
-    coord.tick_world(&mut input, 10, &journal);
-    coord.started_at -= std::time::Duration::from_millis(10);
-    coord.tick_world(&mut input, 10, &journal);
+    // Start the stall at the last scheduled AI tick. Real time spent setting up
+    // peers and decrypting can otherwise push the gap past the 200 ms reset.
+    let last = coord.last_ai_tick_ms;
+    coord.tick_world_at(&mut input, 10, &journal, last + 120);
+    coord.tick_world_at(&mut input, 10, &journal, last + 130);
+    assert_eq!(coord.last_ai_tick_ms, last + 100);
     let mut catchup_chunks = 0usize;
     for (dest, wire) in &tx_log.borrow()[tx_catchup..] {
         if *dest != peers[0].source {
@@ -18522,5 +18619,333 @@ fn restored_ground_loot_keeps_root_state_and_spawnable_children_across_weather_t
         ) && world.item_quantity(id).unwrap().quantity == 50.));
         coord.weather_ground_loot(rain, seconds);
         coord.shutdown_persistence();
+    }
+}
+
+fn creature_test_player(
+    coord: &mut Stage4Coordinator,
+    source: std::net::SocketAddr,
+) -> (dayz_session::SessionId, [f32; 3], dayz_world::SpawnedPlayerResult) {
+    let sid = dayz_session::SessionRegistry::new(1)
+        .unwrap()
+        .admit(source, ())
+        .unwrap();
+    let (p, _, _) = coord.prepare_character_for_session(sid, 12, 1, "hunter", "Hunter");
+    coord.world_runtime.register_client(12).unwrap();
+    let player = coord
+        .world_runtime
+        .spawn_player(
+            12,
+            dayz_world::PlayerSpawnRequest {
+                position: p,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let session = coord.sessions.get_mut(&sid).unwrap();
+    session.world_net_id = Some(player.net_id);
+    session.world_object_id = Some(player.object_id);
+    (sid, p, player)
+}
+
+#[test]
+fn wildlife_hunt_cargo_and_timed_skinning_are_single_use() {
+    use super::action_manager::{
+        InventoryUdtMove, StandardActionStartPayload, WireInventoryLocation,
+    };
+    use dayz_enforce::combat::{BallisticProfile, HitDamageRequest, HitZone};
+    use dayz_world::{
+        CreatureKind,
+        entity::{EntityKind, NetworkObjectSpec},
+    };
+    use dayz_world::wire_codec::CreateLocation;
+    let mut coord = Stage4Coordinator::new(
+        None,
+        PlayerSpawnPointsConfig::parse(FALLBACK_CHERNARUS_SPAWN_XML).unwrap(),
+        None,
+    );
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    // Test the gameplay coordinator independently of transport and Steam.
+    let (_, mut input, _, _, _) = spawn_paired_multi_peers(0, 38191, &mut coord, &journal);
+    let (sid, p, player) = creature_test_player(&mut coord, "127.0.0.1:38191".parse().unwrap());
+    let pos = [p[0], p[1], p[2] + 1.5];
+    let mut spawn = |kind, name: &str, position| {
+        let nid = coord
+            .world_runtime
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind,
+                    shape: name.into(),
+                    position,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        (
+            nid,
+            coord.world_runtime.registry().get(nid).unwrap().object_id,
+        )
+    };
+    let (body, oid) = spawn(EntityKind::DayZCreature, "Animal_LepusEuropaeus", pos);
+    let cid = coord
+        .creature_ai
+        .spawn_agent(CreatureKind::Hare, "Animal_LepusEuropaeus", pos, 3., None)
+        .unwrap();
+    coord.creature_ai.bind_net_id(cid, body);
+    coord.creature_bindings.insert(cid, (body, oid));
+    coord.creature_by_net_id.insert(body, cid);
+    coord.creature_by_object_id.insert(oid, cid);
+    let req = HitDamageRequest::from_ballistic(
+        Some(12),
+        body.raw() as u32,
+        HitZone::Torso,
+        BallisticProfile::rifle_556(),
+        1.5,
+        1,
+    );
+    let hit = coord
+        .validate_and_apply_combat_hit(
+            &mut input,
+            12,
+            Some("hunter"),
+            true,
+            Some(player.net_id),
+            player.object_id,
+            p,
+            body,
+            oid,
+            pos,
+            None,
+            HitZone::Torso,
+            &req,
+            None,
+            &journal,
+        )
+        .unwrap();
+    assert!(hit.killed);
+    let registry = coord.world_runtime.registry();
+    assert!(registry.get(body).unwrap().is_destroyed);
+    let cargo = registry.children_of(body);
+    assert_eq!(cargo.len(), 1);
+    let meat = cargo[0];
+    assert_eq!(registry.get(meat).unwrap().shape, "HareLegMeat");
+    assert!(coord.world_runtime.item_quantity(meat).is_some());
+
+    let meat_oid = registry.get(meat).unwrap().object_id;
+    let take = InventoryUdtMove {
+        item_oid: meat_oid,
+        src: None,
+        dst: WireInventoryLocation::Hands {
+            parent_oid: player.object_id,
+            item_oid: meat_oid,
+        },
+    };
+    assert!(
+        coord
+            .validate_inventory_udt_move(
+                "hunter",
+                Some(player.net_id),
+                player.object_id,
+                [p[0] + 50., p[1], p[2]],
+                &take
+            )
+            .is_err()
+    );
+    coord
+        .validate_inventory_udt_move("hunter", Some(player.net_id), player.object_id, p, &take)
+        .unwrap();
+    coord
+        .world_runtime
+        .move_inventory_item(
+            meat,
+            CreateLocation::Hands {
+                parent_net_id: player.object_id,
+            },
+            1,
+        )
+        .unwrap();
+    coord
+        .world_runtime
+        .move_inventory_item(
+            meat,
+            CreateLocation::Cargo {
+                parent_net_id: player.object_id,
+                cargo_idx: 0,
+                row: 0,
+                col: 0,
+                flip: false,
+            },
+            2,
+        )
+        .unwrap();
+
+    let knife = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "KitchenKnife".into(),
+                position: p,
+                ..Default::default()
+            },
+            3,
+        )
+        .unwrap();
+    let tool = coord.world_runtime.registry().get(knife).unwrap().object_id;
+    let skin = StandardActionStartPayload {
+        action_id: 78,
+        main_item_oid: Some(tool),
+        target_oid: Some(oid),
+        target_parent_oid: None,
+        component_idx: None,
+        cursor_hit_pos: Some(pos),
+        ack_id: None,
+        recipe_id: None,
+        part_type: None,
+    };
+    let start = |c: &mut Stage4Coordinator, now| {
+        c.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .action_state
+            .resolve_start(&skin, Some("KitchenKnife"), None, now);
+    };
+    start(&mut coord, 10);
+    coord.tick_continuous_actions(&mut input, 2510);
+    assert!(coord.creature_ai.agent(cid).is_some(), "knife must be held");
+    coord
+        .world_runtime
+        .move_inventory_item(
+            knife,
+            CreateLocation::Hands {
+                parent_net_id: player.object_id,
+            },
+            2511,
+        )
+        .unwrap();
+    coord.session_hands_item.insert(sid, tool);
+    start(&mut coord, 3000);
+    coord.tick_continuous_actions(&mut input, 5499);
+    assert!(coord.creature_ai.agent(cid).is_some());
+    coord.tick_continuous_actions(&mut input, 5500);
+    assert!(coord.creature_ai.agent(cid).is_none());
+    assert!(!coord.creature_bindings.contains_key(&cid));
+    assert!(!coord.creature_by_net_id.contains_key(&body));
+    assert!(!coord.creature_by_object_id.contains_key(&oid));
+    assert_eq!(
+        coord
+            .world_runtime
+            .registry()
+            .get(meat)
+            .unwrap()
+            .parent_net_id,
+        Some(player.net_id)
+    );
+    start(&mut coord, 6000);
+    coord.tick_continuous_actions(&mut input, 8500);
+    assert_eq!(
+        coord
+            .world_runtime
+            .registry()
+            .iter_active()
+            .filter(|o| o.shape == "HareLegMeat")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn smoke_distracts_infected_without_blast_damage() {
+    use dayz_world::{CreatureKind, EntityKind, NetworkObjectSpec};
+    let mut coord = Stage4Coordinator::new(
+        None,
+        PlayerSpawnPointsConfig::parse(FALLBACK_CHERNARUS_SPAWN_XML).unwrap(),
+        None,
+    );
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_, mut input, _, _, _) = spawn_paired_multi_peers(0, 38192, &mut coord, &journal);
+    let source = "127.0.0.1:38192".parse().unwrap();
+    let (sid, p, _) = creature_test_player(&mut coord, source);
+    let infected_pos = [p[0], p[1], p[2] + 3.];
+    let smoke = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "M18SmokeGrenade_Green".into(),
+                position: p,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let oid = coord.world_runtime.registry().get(smoke).unwrap().object_id;
+    let mut request = dayz_world::wire_codec::ParamsWriter::new();
+    request.write_int(1);
+    request.write_int(286);
+    request.write_network_id(oid);
+    request.write_network_id(0);
+    request.write_network_id(0);
+    request.write_int(-1);
+    request.write_vec3(p).unwrap();
+    request.write_int(3);
+    coord.dispatch_client_udt_entry(&mut input, sid, &request.into_bytes(), source, &journal);
+    let due = coord.armed_explosives[&oid].3;
+    let cid = coord
+        .creature_ai
+        .spawn_agent(
+            CreatureKind::Infected,
+            "infected",
+            infected_pos,
+            5.,
+            None,
+        )
+        .unwrap();
+    let nid = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::DayZCreature,
+                shape: "infected".into(),
+                position: infected_pos,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    coord.creature_ai.bind_net_id(cid, nid);
+    coord.creature_bindings.insert(
+        cid,
+        (
+            nid,
+            coord.world_runtime.registry().get(nid).unwrap().object_id,
+        ),
+    );
+    coord.tick_armed_explosives(&mut input, due, &journal);
+    coord.step_creature_ai(&mut input, due + 50, 0.05, &journal);
+    let a = coord.creature_ai.agent(cid).unwrap();
+    assert_eq!(a.health, a.max_health);
+    assert_eq!(a.brain, dayz_world::AiBrainState::Alert);
+    assert_eq!(a.target_player_id, None);
+    assert!(a.position[2] < infected_pos[2]);
+    assert!(coord.armed_explosives.is_empty());
+}
+
+#[test]
+fn wildlife_territories_select_the_matching_graph_and_species() {
+    use super::stage5::{default_creature_classname, infer_wildlife_kind};
+    use dayz_world::CreatureKind::*;
+    for (key, species) in [
+        ("wolf", Wolf),
+        ("bear", Bear),
+        ("reddeer", Deer),
+        ("wildboar", Boar),
+        ("hare", Hare),
+        ("hen", Hen),
+    ] {
+        assert_eq!(infer_wildlife_kind(key), species);
+        assert_eq!(infer_wildlife_kind(default_creature_classname(species)), species);
     }
 }

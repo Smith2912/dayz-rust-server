@@ -53,7 +53,7 @@ impl Stage4Coordinator {
         let Some((nid, _)) = self.accessible(sid, a_oid) else {
             return;
         };
-        if self.field_item_blocked(a_oid)
+        if self.field_item_blocked(a_oid, pos)
             || !self.world_runtime.registry().children_of(nid).is_empty()
         {
             return;
@@ -69,7 +69,7 @@ impl Stage4Coordinator {
                 return;
             };
             if a_oid == *b_oid
-                || self.field_item_blocked(*b_oid)
+                || self.field_item_blocked(*b_oid, pos)
                 || !self.world_runtime.registry().children_of(nid).is_empty()
             {
                 return;
@@ -329,7 +329,7 @@ impl Stage4Coordinator {
             .map_or(1., |q| q.quantity);
         if !qty.is_finite()
             || qty < 1.
-            || self.field_item_blocked(oid)
+            || self.field_item_blocked(oid, self.sessions.get(&sid)?.spawn_pos)
             || self
                 .item_health
                 .get(&nid)

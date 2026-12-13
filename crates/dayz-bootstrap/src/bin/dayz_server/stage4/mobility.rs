@@ -64,6 +64,11 @@ impl Stage4Coordinator {
                 p[2] = prev[2] + dz * max * dt / dist;
             }
         }
+        let torso = match sim.stance {
+            PlayerStance::Prone | PlayerStance::ProneRaised => 0.55,
+            PlayerStance::Crouch | PlayerStance::CrouchRaised => 1.15,
+            _ => 1.75,
+        };
         if let Some(height) = self
             .static_building_colliders
             .features
@@ -77,7 +82,17 @@ impl Stage4Coordinator {
             {
                 return prev;
             }
+            // Check overhead clearance on the raised section of the vault.
+            let raised = |mut q: [f32; 3]| {
+                q[1] += height;
+                q
+            };
+            if self.static_building_colliders.blocks_movement(raised(prev), raised(p), torso) {
+                return prev;
+            }
             st.consume_action(StaminaAction::Vault);
+        } else if !s.climbing_ladder && self.static_building_colliders.blocks_movement(prev, p, torso) {
+            return prev;
         }
         p
     }
@@ -121,6 +136,9 @@ impl Stage4Coordinator {
             );
             if let Some(entry) = self.armed_explosives.get_mut(&oid) {
                 entry.1 = pos;
+            }
+            if landed {
+                self.creature_ai.alert_noise(pos, 18.0, None);
             }
             !landed
         });

@@ -2,6 +2,7 @@
 //! operator-supplied WRP placements, never from the client's cursor alone.
 use crate::wrp_doors::StaticBuildingCollider;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
@@ -56,9 +57,19 @@ impl Feature {
     }
 }
 
+type FeatureCells = HashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Features {
-    cells: HashMap<(i32, i32), Vec<(Feature, StaticBuildingCollider)>>,
+    cells: Arc<FeatureCells>,
+}
+
+/// Fractions along a movement segment covering the full thickness of crossed barriers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BarrierSpan {
+    pub enter: f32,
+    pub exit: f32,
+    pub height: f32,
 }
 
 impl Features {
@@ -70,9 +81,10 @@ impl Features {
         }) {
             return;
         }
+        let cells = Arc::make_mut(&mut self.cells);
         for x in cell(bounds.min[0] - 4.0)..=cell(bounds.max[0] + 4.0) {
             for z in cell(bounds.min[2] - 4.0)..=cell(bounds.max[2] + 4.0) {
-                self.cells
+                cells
                     .entry((x, z))
                     .or_default()
                     .push((kind, bounds.clone()));
@@ -128,10 +140,14 @@ impl Features {
     }
 
     pub fn barrier_crossed(&self, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+        self.barrier_span(a, b).map(|span| span.height)
+    }
+
+    pub(crate) fn barrier_span(&self, a: [f32; 3], b: [f32; 3]) -> Option<BarrierSpan> {
         self.cells
             .get(&(cell(a[0]), cell(a[2])))?
             .iter()
-            .find_map(|(k, wall)| {
+            .filter_map(|(k, wall)| {
                 if *k != Feature::Barrier || wall.min[1] > a[1] + 1.6 || wall.max[1] <= a[1] + 0.25
                 {
                     return None;
@@ -146,10 +162,23 @@ impl Features {
                     return None;
                 }
                 let j = 2 - i;
-                let along = a[j] + (b[j] - a[j]) * (mid - a[i]) / (b[i] - a[i]);
-                (wall.min[j]..=wall.max[j])
-                    .contains(&along)
-                    .then_some(wall.max[1] - a[1])
+                let delta = b[i] - a[i];
+                let center = (mid - a[i]) / delta;
+                let along = a[j] + (b[j] - a[j]) * center;
+                if !(wall.min[j]..=wall.max[j]).contains(&along) {
+                    return None;
+                }
+                let half = (wall.max[i] - wall.min[i]) * 0.5 / delta.abs();
+                Some(BarrierSpan {
+                    enter: center - half,
+                    exit: center + half,
+                    height: wall.max[1] - a[1],
+                })
+            })
+            .reduce(|a, b| BarrierSpan {
+                enter: a.enter.min(b.enter),
+                exit: a.exit.max(b.exit),
+                height: a.height.max(b.height),
             })
     }
 }

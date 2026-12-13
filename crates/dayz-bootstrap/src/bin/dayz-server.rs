@@ -18,3 +18,30 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+
+// Test the portable modules separately where the dedicated runtime is unavailable.
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
+#[allow(dead_code)]
+#[path = "dayz_server/action_manager.rs"]
+mod action_manager;
+
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
+#[path = "dayz_server/field_rules.rs"]
+mod field_rules;
+
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
+#[path = "dayz_server/vehicle_world.rs"]
+mod vehicle_world;
+
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
+#[path = "dayz_server/door_storage.rs"]
+mod door_storage;
+
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
+#[path = "dayz_server/input_window.rs"]
+mod input_window;
+
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
+#[allow(dead_code)]
+#[path = "dayz_server/cli.rs"]
+mod cli;

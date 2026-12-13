@@ -1,5 +1,13 @@
 //! Deterministic, multi-core-capable Infected & Wildlife AI simulation (`CreatureAiWorld`).
 
+mod animation;
+#[cfg(test)]
+mod encounters;
+mod perception;
+mod traversal;
+use perception::{Goal, Perception};
+use traversal::Vault;
+
 use crate::navmesh::{DetourNavMesh, POLY_AREA_GROUND, resolve_nav_surface_y};
 use crate::net_id::NetId;
 use crate::terrain::TerrainHeightfield;
@@ -264,6 +272,11 @@ pub struct CreatureAgent {
     /// Actual achieved horizontal speed (m/s) after navmesh clamping and separation on the last tick.
     /// `None` before the agent's first simulated step so synthetic tests inspecting `velocity` work.
     pub actual_speed_mps: Option<f32>,
+    pub crawling: bool,
+    leg_damage: f32,
+    vault: Option<Vault>,
+    vault_cooldown: f32,
+    last_known: Option<[f32; 3]>,
     rng_state: u64,
 }
 
@@ -470,6 +483,7 @@ pub struct CreatureAiWorld {
     navmesh: Option<Arc<DetourNavMesh>>,
     closed_doors: Vec<[f32; 3]>,
     open_doors: Vec<[f32; 3]>,
+    perception: Perception,
     world_rng_state: u64,
     revision: u64,
 }
@@ -497,6 +511,7 @@ impl CreatureAiWorld {
             navmesh: None,
             closed_doors: Vec::new(),
             open_doors: Vec::new(),
+            perception: Perception::default(),
             world_rng_state: seed.max(1),
             revision: 0,
         }
@@ -523,8 +538,16 @@ impl CreatureAiWorld {
         self.navmesh.as_ref()
     }
 
+    /// Publish both sets together so each cached path is invalidated once.
+    pub fn set_door_positions(&mut self, open: Vec<[f32; 3]>, closed: Vec<[f32; 3]>) {
+        self.open_doors = open;
+        self.closed_doors = closed;
+        self.invalidate_door_paths();
+    }
+
     pub fn set_closed_doors(&mut self, doors: Vec<[f32; 3]>) {
         self.closed_doors = doors;
+        self.invalidate_door_paths();
     }
 
     pub fn closed_doors(&self) -> &[[f32; 3]] {
@@ -533,6 +556,15 @@ impl CreatureAiWorld {
 
     pub fn set_open_doors(&mut self, doors: Vec<[f32; 3]>) {
         self.open_doors = doors;
+        self.invalidate_door_paths();
+    }
+
+    fn invalidate_door_paths(&mut self) {
+        for agent in &mut self.agents {
+            agent.path_replan_timer_secs = 0.;
+            agent.path_waypoints.clear();
+            agent.path_cursor = 0;
+        }
     }
 
     pub fn open_doors(&self) -> &[[f32; 3]] {
@@ -692,6 +724,11 @@ impl CreatureAiWorld {
             pending_attack_damage: 0.0,
             turn_cmd_cooldown_secs: 0.0,
             actual_speed_mps: None,
+            crawling: false,
+            leg_damage: 0.,
+            vault: None,
+            vault_cooldown: 0.,
+            last_known: None,
             rng_state: seed.max(1),
         });
         self.id_to_index.insert(id, idx);
@@ -777,17 +814,28 @@ impl CreatureAiWorld {
         damage: f32,
         attacker_player_id: Option<u64>,
     ) -> Option<(bool, f32)> {
+        self.apply_localized_damage(creature_id, damage, attacker_player_id, false)
+    }
+
+    pub fn apply_localized_damage(
+        &mut self,
+        creature_id: u64,
+        damage: f32,
+        attacker_player_id: Option<u64>,
+        leg_hit: bool,
+    ) -> Option<(bool, f32)> {
         if !damage.is_finite() || damage < 0.0 {
             return None;
         }
         let &idx = self.id_to_index.get(&creature_id)?;
         let agent = self.agents.get_mut(idx)?;
-        if !agent.alive {
-            return Some((false, 0.0));
+        if !agent.alive || damage == 0.0 {
+            return Some((false, agent.health));
         }
         self.revision += 1;
         agent.revision = self.revision;
         agent.health = (agent.health - damage).max(0.0);
+        agent.cancel_vault();
         if agent.health == 0.0 {
             agent.alive = false;
             agent.brain = AiBrainState::Dead;
@@ -801,6 +849,10 @@ impl CreatureAiWorld {
         } else {
             agent.pending_hit_react = Some(if damage >= 35.0 { 2 } else { 1 });
             if agent.kind == CreatureKind::Infected {
+                if leg_hit {
+                    agent.leg_damage += damage;
+                    agent.crawling = agent.leg_damage / agent.max_health >= 0.30;
+                }
                 agent.stagger_timer_secs = if damage >= 15.0 { 0.70 } else { 0.45 };
                 agent.attack_cooldown_remaining_secs =
                     agent.attack_cooldown_remaining_secs.max(0.65);
@@ -810,51 +862,18 @@ impl CreatureAiWorld {
                 agent.velocity = [0.0, 0.0, 0.0];
                 agent.actual_speed_mps = Some(0.0);
             }
-            if let Some(pid) = attacker_player_id
-                && agent.kind.is_hostile()
-            {
+            if let Some(pid) = attacker_player_id {
+                agent.last_known = None;
                 agent.target_player_id = Some(pid);
                 agent.aggro_memory_secs = 12.0;
-                agent.brain = AiBrainState::Chase;
+                agent.brain = if agent.kind.is_prey() {
+                    AiBrainState::Flee
+                } else {
+                    AiBrainState::Chase
+                };
             }
             Some((false, agent.health))
         }
-    }
-
-    /// Alert hostile infected within `radius_m` of a gunshot/explosion origin toward the noise/shooter.
-    pub fn alert_noise(
-        &mut self,
-        origin: [f32; 3],
-        radius_m: f32,
-        source_player_id: Option<u64>,
-    ) -> usize {
-        if !radius_m.is_finite() || radius_m <= 0.0 || origin.iter().any(|v| !v.is_finite()) {
-            return 0;
-        }
-        let r2 = radius_m * radius_m;
-        let mut alerted = 0usize;
-        for agent in &mut self.agents {
-            if !agent.alive || !agent.kind.is_hostile() {
-                continue;
-            }
-            let dx = agent.position[0] - origin[0];
-            let dy = agent.position[1] - origin[1];
-            let dz = agent.position[2] - origin[2];
-            if dx * dx + dy * dy + dz * dz <= r2 {
-                if let Some(pid) = source_player_id
-                    && agent.target_player_id.is_none()
-                {
-                    agent.target_player_id = Some(pid);
-                    agent.aggro_memory_secs = 10.0;
-                    agent.brain = AiBrainState::Chase;
-                }
-                alerted += 1;
-            }
-        }
-        if alerted > 0 {
-            self.revision += 1;
-        }
-        alerted
     }
 
     /// Sequentially advance AI state for up to `max_agents` (or all) agents.
@@ -874,6 +893,8 @@ impl CreatureAiWorld {
         let step_count = max_agents.unwrap_or(self.agents.len()).min(self.agents.len());
         self.revision += 1;
         let tick_rev = self.revision;
+        self.perception.advance(dt_secs);
+        let perception = &self.perception;
 
         let mut outcome = AiTickOutcome {
             agents_stepped: step_count,
@@ -893,6 +914,7 @@ impl CreatureAiWorld {
                 agent,
                 dt_secs,
                 players,
+                perception,
                 terrain,
                 obstacles,
                 static_colliders,
@@ -955,6 +977,8 @@ impl CreatureAiWorld {
 
         self.revision += 1;
         let tick_rev = self.revision;
+        self.perception.advance(dt_secs);
+        let perception = &self.perception;
         let chunk_size = step_count.div_ceil(workers);
 
         let pre_step_xz: Vec<[f32; 2]> = self.agents[..step_count]
@@ -978,6 +1002,7 @@ impl CreatureAiWorld {
                                 agent,
                                 dt_secs,
                                 players,
+                                perception,
                                 terrain,
                                 obstacles,
                                 static_colliders,
@@ -1040,6 +1065,7 @@ impl CreatureAiWorld {
         for agent in &mut self.agents[..step_count] {
             if !agent.alive
                 || agent.kind != CreatureKind::Infected
+                || agent.is_vaulting()
                 || agent.stagger_timer_secs > 0.0
                 || !matches!(agent.brain, AiBrainState::Chase | AiBrainState::Attack)
             {
@@ -1169,6 +1195,13 @@ fn resolve_ai_step(
     closed_doors: &[[f32; 3]],
     open_doors: &[[f32; 3]],
 ) -> Option<([f32; 3], bool)> {
+    let checked = |p, hit| {
+        (!static_colliders.is_some_and(|sc| {
+            sc.features.barrier_crossed(old_pos, p).is_some()
+                || sc.blocks_movement(old_pos, p, 1.65)
+        }))
+        .then_some((p, hit))
+    };
     if let Some(nm) = navmesh {
         if let Some(mv) = nm.move_along_surface_with_doors(
             old_pos,
@@ -1189,7 +1222,7 @@ fn resolve_ai_step(
             {
                 return None;
             }
-            return Some(([mv.position[0], y, mv.position[2]], mv.hit_wall));
+            return checked([mv.position[0], y, mv.position[2]], mv.hit_wall);
         }
         // If spawned/pushed slightly off navmesh, steer gently back onto nearest walkable polygon
         // rather than falling through onto raw terrain inside buildings/obstacles.
@@ -1207,7 +1240,7 @@ fn resolve_ai_step(
                 (old_pos[0] + dx * s, old_pos[2] + dz * s)
             };
             let ry = resolve_nav_surface_y(rx, rz, near_pos[1], poly_area, terrain);
-            return Some(([rx, ry, rz], true));
+            return checked([rx, ry, rz], true);
         }
         return None;
     }
@@ -1232,7 +1265,7 @@ fn resolve_ai_step(
     }) {
         return None;
     }
-    Some(([next_x, next_y, next_z], false))
+    checked([next_x, next_y, next_z], false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1240,6 +1273,7 @@ fn step_single_agent(
     agent: &mut CreatureAgent,
     dt_secs: f32,
     players: &[AiPlayerTarget],
+    perception: &Perception,
     terrain: Option<&TerrainHeightfield>,
     obstacles: &ObstacleGrid,
     static_colliders: Option<&StaticBuildingColliderIndex>,
@@ -1261,9 +1295,20 @@ fn step_single_agent(
     let post_cooldown_dt = (dt_secs - prev_attack_cooldown).max(0.0);
     agent.stagger_timer_secs = (agent.stagger_timer_secs - dt_secs).max(0.0);
     agent.detour_timer_secs = (agent.detour_timer_secs - dt_secs).max(0.0);
+    let mesh_visible = |a: [f32; 3], b: [f32; 3]| {
+        !static_colliders.is_some_and(|sc| sc.mesh_occludes(
+            [a[0], a[1] + 1.2, a[2]],
+            [b[0], b[1] + 1.2, b[2]],
+        ))
+    };
     agent.path_replan_timer_secs = (agent.path_replan_timer_secs - dt_secs).max(0.0);
     agent.turn_cmd_cooldown_secs = (agent.turn_cmd_cooldown_secs - dt_secs).max(0.0);
     let prev_brain = agent.brain;
+    agent.vault_cooldown = (agent.vault_cooldown - dt_secs).max(0.);
+    if let Some(vault) = agent.vault {
+        agent.advance_vault(vault, dt_secs, tick_rev);
+        return;
+    }
 
     if agent.stagger_timer_secs > 0.0 {
         agent.pending_attack_windup_secs = 0.0;
@@ -1295,9 +1340,13 @@ fn step_single_agent(
                 let dy_abs = (target_p.position[1] - agent.position[1]).abs();
                 let fx = agent.yaw_radians.sin();
                 let fz = agent.yaw_radians.cos();
-                let in_front = dist < 0.35 || (dx * fx + dz * fz) >= dist * 0.42;
+                let in_front = (dx * fx + dz * fz) >= dist * 65.0_f32.to_radians().cos();
                 let in_reach = in_front && dist <= reach && dy_abs <= 1.8;
                 let melee_los_clear = in_reach
+                    && !static_colliders.is_some_and(|sc| {
+                        sc.features.barrier_crossed(agent.position, target_p.position).is_some()
+                    })
+                    && mesh_visible(agent.position, target_p.position)
                     && match navmesh {
                         Some(nm) => nm.is_walkable_segment_clear(
                             agent.position,
@@ -1330,41 +1379,10 @@ fn step_single_agent(
         }
     }
 
-    // Locate nearest player within effective awareness radius + player noise radius, or remembered attacker.
-    let mut best_target: Option<(u64, [f32; 3], f32)> = None;
-    let base_aware = agent.kind.awareness_radius();
-    for p in players {
-        let dx = p.position[0] - agent.position[0];
-        let dz = p.position[2] - agent.position[2];
-        let dist_sq = dx * dx + dz * dz;
-        let eff_radius = base_aware + p.noise_radius.max(0.0);
-        let remembered = agent.target_player_id == Some(p.player_id) && agent.aggro_memory_secs > 0.0;
-        let audible = dist_sq <= p.noise_radius.max(0.0).powi(2);
-        let close_nav_los = dist_sq <= 12.0 * 12.0
-            && navmesh.is_some_and(|nm| {
-                nm.is_walkable_segment_clear(agent.position, p.position, closed_doors, open_doors)
-            });
-        let los_clear = remembered
-            || audible
-            || close_nav_los
-            || !static_colliders.is_some_and(|sc| {
-                sc.segment_intersects_static(
-                    [agent.position[0], agent.position[1] + 1.4, agent.position[2]],
-                    [p.position[0], p.position[1] + 1.4, p.position[2]],
-                )
-            });
-        if (dist_sq <= eff_radius * eff_radius || remembered)
-            && los_clear
-            && best_target.is_none_or(|(_, _, best_d2)| dist_sq < best_d2)
-        {
-            best_target = Some((p.player_id, p.position, dist_sq));
-        }
-    }
-
     let mut following_nav_path = false;
-    if let Some((pid, target_pos, dist_sq)) = best_target {
-        agent.target_player_id = Some(pid);
-        agent.aggro_memory_secs = 12.0;
+    if let Some(Goal { player, position: target_pos, distance_sq: dist_sq }) =
+        agent.sense(players, perception, dt_secs, static_colliders, navmesh, closed_doors, open_doors)
+    {
         if agent.kind.is_prey() {
             agent.brain = AiBrainState::Flee;
             let dx = agent.position[0] - target_pos[0];
@@ -1379,8 +1397,12 @@ fn step_single_agent(
             let dz = target_pos[2] - agent.position[2];
             let dy_abs = (target_pos[1] - agent.position[1]).abs();
             let target_yaw = dx.atan2(dz);
-            let in_melee_range = dist_sq <= atk_range * atk_range && dy_abs <= 1.8;
+            let barrier = dist_sq <= atk_range * atk_range && static_colliders.is_some_and(|sc| {
+                sc.features.barrier_crossed(agent.position, target_pos).is_some()
+            });
+            let in_melee_range = player.is_some() && !barrier && dist_sq <= atk_range * atk_range && dy_abs <= 1.8;
             let melee_los_clear = in_melee_range
+                && mesh_visible(agent.position, target_pos)
                 && match navmesh {
                     Some(nm) => nm.is_walkable_segment_clear(
                         agent.position,
@@ -1395,7 +1417,7 @@ fn step_single_agent(
                         )
                     }),
                 };
-            let finishing_swing = agent.pending_attack_target_id == Some(pid);
+            let finishing_swing = agent.pending_attack_target_id.is_some();
             let recovering_swing = agent.kind == CreatureKind::Infected
                 && prev_brain == AiBrainState::Attack
                 && agent.attack_cooldown_remaining_secs > 0.65
@@ -1413,12 +1435,13 @@ fn step_single_agent(
                 let dist = dist_sq.sqrt();
                 let fx = agent.yaw_radians.sin();
                 let fz = agent.yaw_radians.cos();
-                let facing_target = dist < 0.35 || (dx * fx + dz * fz) >= dist * 0.57;
+                let facing_target = (dx * fx + dz * fz) >= dist * 55.0_f32.to_radians().cos();
                 if !completed_swing_this_tick
                     && agent.attack_cooldown_remaining_secs <= 0.0
                     && agent.pending_attack_target_id.is_none()
                     && melee_los_clear
                     && facing_target
+                    && let Some(pid) = player
                 {
                     agent.attack_sequence = agent.attack_sequence.wrapping_add(1);
                     let dmg = if agent.kind == CreatureKind::Infected
@@ -1456,7 +1479,13 @@ fn step_single_agent(
                     }
                 }
             } else {
-                agent.brain = AiBrainState::Chase;
+                agent.brain = if player.is_some() { AiBrainState::Chase } else { AiBrainState::Alert };
+                if let Some(sc) = static_colliders
+                    && let Some(vault) = agent.try_vault(target_pos, terrain, sc, navmesh, closed_doors, open_doors)
+                {
+                    agent.advance_vault(vault, dt_secs, tick_rev);
+                    return;
+                }
                 let direct_dist = dist_sq.sqrt().max(1e-4);
                 let mut steer_target = target_pos;
                 if let Some(nm) = navmesh {
@@ -1511,7 +1540,9 @@ fn step_single_agent(
                     steer_yaw(agent, target_yaw, 5.5, dt_secs);
                     agent.velocity = [0.0, 0.0, 0.0];
                 } else {
-                    let target_speed = if direct_dist <= 10.0 {
+                    let target_speed = if player.is_none() {
+                        agent.kind.jog_speed().min(direct_dist / dt_secs)
+                    } else if direct_dist <= 10.0 {
                         agent.kind.chase_speed()
                     } else {
                         agent.kind.jog_speed()
@@ -1530,7 +1561,10 @@ fn step_single_agent(
             }
         }
     } else {
-        agent.aggro_memory_secs = (agent.aggro_memory_secs - dt_secs).max(0.0);
+        if agent.brain == AiBrainState::Alert {
+            agent.velocity = [0.; 3];
+            agent.last_turn_delta_deg = 0.;
+        }
         agent.target_player_id = None;
         agent.pending_attack_windup_secs = 0.0;
         agent.pending_attack_target_id = None;
@@ -1570,6 +1604,13 @@ fn step_single_agent(
         }
     }
 
+    if agent.crawling {
+        let speed = agent.velocity[0].hypot(agent.velocity[2]);
+        if speed > 0.8 {
+            agent.velocity[0] *= 0.8 / speed;
+            agent.velocity[2] *= 0.8 / speed;
+        }
+    }
     if agent.velocity[0] != 0.0 || agent.velocity[2] != 0.0 {
         let old_x = agent.position[0];
         let old_z = agent.position[2];
@@ -1849,6 +1890,8 @@ mod tests {
 
         // Distant player (20m away) -> jog (~3.15 m/s -> anim Speed 2.0) after smooth accel ramp
         let wpos = wander.position;
+        // This test isolates acceleration. Put the target in the visual cone.
+        world.agents[0].yaw_radians = std::f32::consts::FRAC_PI_2;
         for _ in 0..8 {
             world.step_ai(
                 0.05,

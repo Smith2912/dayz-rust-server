@@ -1,9 +1,16 @@
-//! Static ChernarusPlus WRP building & ODOL v56 `ViewGeometry` door-index resolution (`GetDoorIndex`).
+//! Static WRP placements, ODOL collisions and ViewGeometry door resolution.
 
+use crate::static_mesh::{self, IDENTITY, Placed, Point, sub, transform};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+#[cfg(test)]
+mod fixtures;
+mod geometry;
+mod placements;
 
 const PBO_VERS_TAG: u32 = 0x5665_7273;
 const MAX_PBO_ENTRIES: usize = 200_000;
@@ -20,12 +27,14 @@ pub struct StaticBuildingCollider {
     pub max: [f32; 3],
 }
 
-/// 64m 2D spatial index over pre-baked static WRP building AABB colliders.
+/// Shared 64 m broad phase over WRP placements and optional triangle meshes.
 #[derive(Debug, Clone, Default)]
 pub struct StaticBuildingColliderIndex {
     pub features: crate::traversal::Features,
-    colliders: Vec<StaticBuildingCollider>,
-    cells: HashMap<(i32, i32), Vec<usize>>,
+    meshes: Arc<HashMap<usize, Placed>>,
+    open: Arc<RwLock<HashSet<(u64, usize)>>>,
+    colliders: Arc<[StaticBuildingCollider]>,
+    cells: Arc<HashMap<(i32, i32), Vec<usize>>>,
 }
 
 impl StaticBuildingColliderIndex {
@@ -36,6 +45,11 @@ impl StaticBuildingColliderIndex {
     pub fn from_colliders(colliders: Vec<StaticBuildingCollider>) -> Self {
         let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (idx, c) in colliders.iter().enumerate() {
+            if !(0..3)
+                .all(|i| c.min[i].is_finite() && (0.0..=4096.).contains(&(c.max[i] - c.min[i])))
+            {
+                continue;
+            }
             let min_cx = (c.min[0] / STATIC_COLLIDER_CELL_M).floor() as i32;
             let max_cx = (c.max[0] / STATIC_COLLIDER_CELL_M).floor() as i32;
             let min_cz = (c.min[2] / STATIC_COLLIDER_CELL_M).floor() as i32;
@@ -47,9 +61,9 @@ impl StaticBuildingColliderIndex {
             }
         }
         Self {
-            colliders,
-            cells,
-            features: Default::default(),
+            colliders: colliders.into(),
+            cells: Arc::new(cells),
+            ..Default::default()
         }
     }
 
@@ -66,7 +80,7 @@ impl StaticBuildingColliderIndex {
         if self.colliders.is_empty()
             || !pos.iter().all(|v| v.is_finite())
             || !radius_m.is_finite()
-            || radius_m < 0.0
+            || !(0.0..=50_000.0).contains(&radius_m)
         {
             return false;
         }
@@ -114,76 +128,116 @@ impl StaticBuildingColliderIndex {
         false
     }
 
-    /// Returns `true` if segment `(origin -> target)` intersects any static building collider AABB.
-    /// Applies the indoor same-room bypass rule: a collider is skipped when BOTH endpoints lie
-    /// strictly inside that same AABB.
-    pub fn segment_intersects_static(&self, origin: [f32; 3], target: [f32; 3]) -> bool {
-        if self.colliders.is_empty()
-            || !origin.iter().all(|v| v.is_finite())
-            || !target.iter().all(|v| v.is_finite())
-        {
-            return false;
-        }
-        let min_x = origin[0].min(target[0]);
-        let max_x = origin[0].max(target[0]);
-        let min_z = origin[2].min(target[2]);
-        let max_z = origin[2].max(target[2]);
-        let min_cx = (min_x / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let max_cx = (max_x / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let min_cz = (min_z / STATIC_COLLIDER_CELL_M).floor() as i32;
-        let max_cz = (max_z / STATIC_COLLIDER_CELL_M).floor() as i32;
-
-        // Bound cell traversal for degenerate long segments by stepping along DDA when span is large.
-        let span = ((max_cx - min_cx + 1) as i64) * ((max_cz - min_cz + 1) as i64);
-        if span <= 64 {
-            for cx in min_cx..=max_cx {
-                for cz in min_cz..=max_cz {
-                    if self.check_cell_colliders(cx, cz, origin, target) {
-                        return true;
-                    }
-                }
-            }
-        } else {
-            let dx = target[0] - origin[0];
-            let dz = target[2] - origin[2];
-            let horiz = dx.hypot(dz);
-            let steps = ((horiz / (STATIC_COLLIDER_CELL_M * 0.5)).ceil() as usize).clamp(2, 512);
-            let mut prev_cell = None;
-            for i in 0..=steps {
-                let t = (i as f32) / (steps as f32);
-                let cx = ((origin[0] + dx * t) / STATIC_COLLIDER_CELL_M).floor() as i32;
-                let cz = ((origin[2] + dz * t) / STATIC_COLLIDER_CELL_M).floor() as i32;
-                if prev_cell != Some((cx, cz)) {
-                    prev_cell = Some((cx, cz));
-                    if self.check_cell_colliders(cx, cz, origin, target) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+    pub fn uses_bullet(&self) -> bool {
+        cfg!(bullet)
     }
 
-    fn check_cell_colliders(
-        &self,
-        cx: i32,
-        cz: i32,
-        origin: [f32; 3],
-        target: [f32; 3],
-    ) -> bool {
-        let Some(indices) = self.cells.get(&(cx, cz)) else {
-            return false;
-        };
-        for &idx in indices {
+    /// All clones, including the AI's, observe the same changes.
+    pub fn set_door_open(&self, oid: u64, index: usize, open: bool) {
+        let mut doors = self.open.write().unwrap();
+        if open {
+            doors.insert((oid, index));
+        } else {
+            doors.remove(&(oid, index));
+        }
+    }
+
+    pub fn segment_intersects_static(&self, origin: Point, target: Point) -> bool {
+        self.raycast(origin, target).is_some()
+    }
+
+    /// Closest intersection as (WRP id, fraction along the segment).
+    pub fn raycast(&self, origin: Point, target: Point) -> Option<(u64, f32)> {
+        self.cast(origin, target, [0.; 3], false)
+    }
+    pub fn mesh_occludes(&self, origin: Point, target: Point) -> bool {
+        self.cast(origin, target, [0.; 3], true).is_some()
+    }
+
+    /// Sweep a torso, allowing a 35 cm step. A fallback building envelope
+    /// cannot safely distinguish a wall from an entrance or a staircase.
+    pub fn blocks_movement(&self, mut a: Point, mut b: Point, height: f32) -> bool {
+        let half_y = (height.clamp(0.5, 2.0) - 0.35) * 0.5;
+        a[1] += half_y + 0.35;
+        b[1] += half_y + 0.35;
+        self.cast(a, b, [0.22, half_y, 0.22], true).is_some()
+    }
+
+    fn cast(&self, a: Point, b: Point, half: Point, precise_only: bool) -> Option<(u64, f32)> {
+        if self.is_empty()
+            || (precise_only && self.meshes.is_empty())
+            || !half.iter().all(|v| v.is_finite())
+            || a == b
+            || !a
+                .into_iter()
+                .chain(b)
+                .all(|v| v.is_finite() && v.abs() <= 1_000_000.)
+        {
+            return None;
+        }
+        let open = self.open.read().unwrap();
+        let mut best = None;
+        let mut visit = |idx: usize| {
             let c = &self.colliders[idx];
-            if point_inside_aabb(origin, c.min, c.max) && point_inside_aabb(target, c.min, c.max) {
-                continue;
+            let lo = sub(c.min, half);
+            let hi = std::array::from_fn(|i| c.max[i] + half[i]);
+            let Some(entry) = segment_entry(a, b, lo, hi) else {
+                return;
+            };
+            if best.is_some_and(|(_, t)| t < entry) {
+                return;
             }
-            if segment_hits_aabb(origin, target, c.min, c.max) {
-                return true;
+            let fraction = if let Some(placed) = self.meshes.get(&idx) {
+                let start = sub(a, placed.offset);
+                let end = sub(b, placed.offset);
+                placed
+                    .parts
+                    .iter()
+                    .filter(|part| {
+                        part.door
+                            .is_none_or(|d| !open.contains(&(c.building_oid, d)))
+                    })
+                    .filter_map(|part| part.cast(start, end, placed.basis, half))
+                    .min_by(f32::total_cmp)
+            } else if precise_only || (point_inside_aabb(a, lo, hi) && point_inside_aabb(b, lo, hi))
+            {
+                None
+            } else {
+                Some(entry)
+            };
+            if let Some(t) = fraction
+                && best.is_none_or(|(id, old)| t < old || (t == old && c.building_oid < id))
+            {
+                best = Some((c.building_oid, t));
+            }
+        };
+        let cell = |v: f32| (v / STATIC_COLLIDER_CELL_M).floor() as i32;
+        // Clip to each crossed X slab, visiting only the covered Z interval.
+        // Include both sides of cell boundaries for wide sweeps.
+        let dx = b[0] - a[0];
+        for x in cell(a[0].min(b[0]) - half[0])..=cell(a[0].max(b[0]) + half[0]) {
+            let (z0, z1) = if dx.abs() < 1e-6 {
+                (a[2], b[2])
+            } else {
+                let z_at = |px: f32| a[2] + (b[2] - a[2]) * ((px - a[0]) / dx).clamp(0., 1.);
+                (
+                    z_at(x as f32 * STATIC_COLLIDER_CELL_M - half[0]),
+                    z_at((x + 1) as f32 * STATIC_COLLIDER_CELL_M + half[0]),
+                )
+            };
+            let pad = half[2] + 0.001;
+            for z in cell(z0.min(z1) - pad)..=cell(z0.max(z1) + pad) {
+                if let Some(indices) = self.cells.get(&(x, z)) {
+                    for &idx in indices {
+                        visit(idx)
+                    }
+                }
             }
         }
-        false
+        best
     }
 }
 
@@ -198,7 +252,7 @@ fn point_inside_aabb(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
 }
 
 #[inline]
-fn segment_hits_aabb(origin: [f32; 3], target: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
+fn segment_entry(origin: [f32; 3], target: [f32; 3], min: [f32; 3], max: [f32; 3]) -> Option<f32> {
     let dir = [
         target[0] - origin[0],
         target[1] - origin[1],
@@ -209,7 +263,7 @@ fn segment_hits_aabb(origin: [f32; 3], target: [f32; 3], min: [f32; 3], max: [f3
     for axis in 0..3 {
         if dir[axis].abs() < 1e-8 {
             if origin[axis] < min[axis] || origin[axis] > max[axis] {
-                return false;
+                return None;
             }
         } else {
             let inv = 1.0 / dir[axis];
@@ -221,11 +275,11 @@ fn segment_hits_aabb(origin: [f32; 3], target: [f32; 3], min: [f32; 3], max: [f3
             t_min = t_min.max(t1);
             t_max = t_max.min(t2);
             if t_min > t_max {
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some(t_min)
 }
 
 /// Parse `ODOL` v50+ `ModelInfo` local `bboxMin` / `bboxMax` (`base + 48..72` bytes).
@@ -301,6 +355,8 @@ pub struct StaticBuildingInstance {
 /// Authoritative index mapping pre-baked map `object_id` and `componentIndex` to `doorIndex`.
 #[derive(Debug, Clone, Default)]
 pub struct StaticBuildingDoorIndex {
+    extra_animations: HashMap<usize, Vec<(usize, usize)>>,
+    anchors: HashMap<(u64, usize), Vec<Point>>,
     models: Vec<StaticBuildingModel>,
     by_object_id: HashMap<u64, StaticBuildingInstance>,
 }
@@ -323,6 +379,7 @@ impl StaticBuildingDoorIndex {
         Self {
             models,
             by_object_id,
+            ..Default::default()
         }
     }
 
@@ -351,13 +408,56 @@ impl StaticBuildingDoorIndex {
         Some((inst, model))
     }
 
+    pub fn anchor(&self, oid: u64, door: usize) -> Option<Point> {
+        self.door_points(oid, door).first().copied()
+    }
+
+    /// Doorway center followed by additional portal samples for broad gates.
+    pub fn door_points(&self, oid: u64, door: usize) -> &[Point] {
+        self.anchors.get(&(oid, door)).map_or(&[], Vec::as_slice)
+    }
+
+    /// For unknown component numbers accept only a unique hit on the
+    /// requested building. Two adjacent candidate leaves are ambiguous.
+    pub fn resolve_at_hit(
+        &self,
+        oid: u64,
+        hit: Point,
+    ) -> Option<(&StaticBuildingInstance, &StaticBuildingModel, usize)> {
+        let (inst, model) = self.get_building(oid)?;
+        let mut matches = (0..model.door_count).filter(|&d| {
+            self.door_points(oid, d).iter().any(|p| {
+                (p[0] - hit[0]).hypot(p[2] - hit[2]) <= 1.1 && (p[1] - hit[1]).abs() <= 1.25
+            })
+        });
+        let idx = matches.next()?;
+        matches.next().is_none().then_some((inst, model, idx))
+    }
+
+    pub fn animation_phases(&self, oid: u64, doors: &[bool]) -> Option<Vec<f32>> {
+        let (inst, model) = self.get_building(oid)?;
+        let mut phases = vec![0.; model.anim_count];
+        for (d, a) in model.door_to_anim.iter().copied().enumerate().chain(
+            self.extra_animations
+                .get(&inst.model_idx)
+                .into_iter()
+                .flatten()
+                .copied(),
+        ) {
+            if doors.get(d) == Some(&true) {
+                *phases.get_mut(a)? = 1.
+            }
+        }
+        Some(phases)
+    }
+
     pub fn resolve_door(
         &self,
         object_id: u64,
         component_index: i32,
     ) -> Option<(&StaticBuildingInstance, &StaticBuildingModel, usize)> {
         let (inst, model) = self.get_building(object_id)?;
-        if model.door_count == 0 {
+        if model.door_count == 0 || component_index < 0 {
             return None;
         }
         if let Some(&door_idx) = model.component_to_door.get(&component_index)
@@ -389,30 +489,30 @@ impl StaticBuildingDoorIndex {
             None;
 
         for inst in self.by_object_id.values() {
-            let dx = inst.position[0] - anchor[0];
-            let dz = inst.position[2] - anchor[2];
-            let dist_sq = dx * dx + dz * dz;
-            if dist_sq > max_dist_sq {
-                continue;
-            }
-            let Some(model) = self.models.get(inst.model_idx) else {
+            let Some((_, model, door)) = self.resolve_door(inst.object_id, component_index) else {
                 continue;
             };
-            if model.door_count == 0 {
+            let points = self.door_points(inst.object_id, door);
+            let distance = |&p: &Point| {
+                let delta = sub(p, anchor);
+                static_mesh::dot(delta, delta)
+            };
+            let dist_sq = points
+                .iter()
+                .map(distance)
+                .min_by(f32::total_cmp)
+                .unwrap_or_else(|| distance(&inst.position));
+            let fallback = model.component_to_door.is_empty();
+            if dist_sq > max_dist_sq || (fallback && dist_sq > single_fallback_max_sq) {
                 continue;
             }
-            if let Some(&door_idx) = model.component_to_door.get(&component_index)
-                && door_idx < model.door_count
-            {
-                if best_exact.is_none_or(|(d, ..)| dist_sq < d) {
-                    best_exact = Some((dist_sq, inst, model, door_idx));
-                }
-            } else if model.door_count == 1
-                && model.component_to_door.is_empty()
-                && dist_sq <= single_fallback_max_sq
-                && best_single.is_none_or(|(d, ..)| dist_sq < d)
-            {
-                best_single = Some((dist_sq, inst, model, 0));
+            let best = if fallback {
+                &mut best_single
+            } else {
+                &mut best_exact
+            };
+            if best.is_none_or(|(d, old, ..)| (dist_sq, inst.object_id) < (d, old.object_id)) {
+                *best = Some((dist_sq, inst, model, door));
             }
         }
 
@@ -434,17 +534,25 @@ impl StaticBuildingDoorIndex {
         Ok(doors)
     }
 
-    /// Load classified WRP door mappings and static ODOL building AABB colliders for `ChernarusPlus`.
+    /// Load classified WRP door mappings and placed ODOL colliders for `ChernarusPlus`.
     pub fn load_with_colliders_from_server_root(
         server_root: &Path,
     ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
         Self::load_for_world_with_colliders(server_root, "ChernarusPlus")
     }
 
-    /// Load classified WRP door mappings and static ODOL building AABB colliders for `world_name`.
+    /// Load classified WRP door mappings and placed ODOL colliders for `world_name`.
     pub fn load_for_world_with_colliders(
         server_root: &Path,
         world_name: &str,
+    ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
+        Self::load_with_placements(server_root, world_name, Vec::new())
+    }
+
+    pub fn load_with_placements(
+        server_root: &Path,
+        world_name: &str,
+        groups: Vec<crate::MapGroupInstance>,
     ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
         let spec = crate::wrp_loader::WorldMapSpec::from_world_name(world_name);
         let addon_dirs: Vec<_> = crate::wrp_loader::addon_dirs(server_root).collect();
@@ -466,13 +574,29 @@ impl StaticBuildingDoorIndex {
             return Ok((Self::empty(), StaticBuildingColliderIndex::empty()));
         };
 
-        Self::load_from_world_pbo(&wrp_pbo, &spec.wrp_filename, &[server_root])
+        Self::load_from_world_pbo_with_placements(
+            &wrp_pbo,
+            &spec.wrp_filename,
+            &[server_root],
+            groups,
+        )
     }
 
     pub fn load_from_world_pbo(
         wrp_pbo: &Path,
         wrp_filename: &str,
         roots: &[&Path],
+    ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
+        Self::load_from_world_pbo_with_placements(wrp_pbo, wrp_filename, roots, Vec::new())
+    }
+
+    /// Use the terrain resolver's exact PBO and member, with mission placements
+    /// as the orientation fallback for instances without a WRP transform.
+    pub fn load_from_world_pbo_with_placements(
+        wrp_pbo: &Path,
+        wrp_filename: &str,
+        roots: &[&Path],
+        groups: Vec<crate::MapGroupInstance>,
     ) -> io::Result<(Self, StaticBuildingColliderIndex)> {
         let addon_dirs: Vec<_> = roots
             .iter()
@@ -482,9 +606,11 @@ impl StaticBuildingDoorIndex {
         let mut cfg_classes: HashMap<String, CfgVehicleDoors> = HashMap::new();
 
         for dir in &addon_dirs {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
+            let mut paths = std::fs::read_dir(dir)?
+                .map(|e| e.map(|v| v.path()))
+                .collect::<io::Result<Vec<_>>>()?;
+            paths.sort();
+            for path in paths {
                 if !path.is_file() {
                     continue;
                 }
@@ -492,7 +618,7 @@ impl StaticBuildingDoorIndex {
                     continue;
                 };
                 let lower = fname.to_ascii_lowercase();
-                let structures = lower.contains("structures");
+                let structures = lower.contains("structures") || lower.contains("buildings");
                 let terrain_models = ["plants", "rocks", "ponds", "water", "nature"]
                     .iter()
                     .any(|name| lower.contains(name));
@@ -517,6 +643,7 @@ impl StaticBuildingDoorIndex {
                         );
                     } else if structures
                         && m.full_name.ends_with("config.bin")
+                        && m.data_size <= 64 << 20
                         && let Ok(cfg_bytes) = read_span(&path, m.offset, m.data_size)
                     {
                         let _ = parse_cfg_vehicles_doors(&cfg_bytes, &mut cfg_classes);
@@ -530,88 +657,126 @@ impl StaticBuildingDoorIndex {
             return Ok((Self::empty(), StaticBuildingColliderIndex::empty()));
         }
 
-        let mut model_map: HashMap<(String, String), Option<usize>> = HashMap::new();
-        let mut bbox_cache: HashMap<String, Option<([f32; 3], [f32; 3])>> = HashMap::new();
-        let mut models: Vec<StaticBuildingModel> = Vec::new();
-        let mut instances: Vec<StaticBuildingInstance> = Vec::with_capacity(wrp_entries.len());
-        let mut colliders: Vec<StaticBuildingCollider> = Vec::with_capacity(wrp_entries.len());
-
+        let mut cache = HashMap::new();
+        let mut doors = Self::default();
+        let mut meshes = HashMap::new();
+        let mut colliders = Vec::with_capacity(wrp_entries.len());
         use crate::traversal::{Feature, Features};
         let mut features = Features::default();
+        let mut orientations = HashMap::new();
+        for mut inst in groups {
+            if inst.rpy_deg == [0.; 3] {
+                inst.rpy_deg[2] = 90. - inst.angle_deg
+            }
+            orientations.insert(
+                (
+                    inst.name.to_ascii_lowercase(),
+                    inst.pos.map(|v| v.round() as i32),
+                ),
+                crate::instance_orientation_matrix(&inst),
+            );
+        }
+
         for rec in wrp_entries {
             let feature =
                 Feature::classify(&rec.class_lower).or_else(|| Feature::classify(&rec.p3d_lower));
-            let local_bbox = if let Some(&cached) = bbox_cache.get(&rec.p3d_lower) {
-                cached
-            } else {
-                let parsed = p3d_index
-                    .get(&rec.p3d_lower)
-                    .and_then(|loc| {
-                        read_span(&loc.pbo_path, loc.offset, loc.size.min(512)).ok()
-                    })
-                    .and_then(|hdr| parse_odol_model_bbox(&hdr));
-                bbox_cache.insert(rec.p3d_lower.clone(), parsed);
-                parsed
-            };
-            let (lmin, lmax) =
-                local_bbox.unwrap_or_else(|| fallback_building_local_bbox(&rec.class_lower));
+            let basis = rec
+                .basis
+                .or_else(|| {
+                    orientations
+                        .get(&(
+                            rec.class_lower.clone(),
+                            rec.position.map(|v| v.round() as i32),
+                        ))
+                        .copied()
+                })
+                .unwrap_or(IDENTITY);
+            let (model_idx, local_bbox, geometry) = cache
+                .entry((rec.class_lower.clone(), rec.p3d_lower.clone()))
+                .or_insert_with(|| {
+                    let cfg = inherited_config(&rec.class_lower, &cfg_classes);
+                    let bytes = p3d_index
+                        .get(&rec.p3d_lower)
+                        .filter(|loc| loc.size <= 64 << 20)
+                        .and_then(|loc| read_span(&loc.pbo_path, loc.offset, loc.size).ok())
+                        .unwrap_or_default();
+                    let idx = build_static_building_model(&rec.class_lower, &cfg, &bytes).map(
+                        |(model, extra)| {
+                            let idx = doors.models.len();
+                            doors.models.push(model);
+                            if !extra.is_empty() {
+                                doors.extra_animations.insert(idx, extra);
+                            }
+                            idx
+                        },
+                    );
+                    let geo = geometry::load(&bytes, &cfg, &p3d_index);
+                    let bbox = geo
+                        .as_ref()
+                        .map(|g| g.bounds)
+                        .or_else(|| parse_odol_model_bbox(&bytes))
+                        .unwrap_or_else(|| fallback_building_local_bbox(&rec.class_lower));
+                    (idx, bbox, geo)
+                });
+            if rec.class_lower.is_empty() && geometry.is_none() {
+                continue;
+            }
+            let (min, max) = static_mesh::placed_bounds(basis, rec.position, *local_bbox);
             let bounds = StaticBuildingCollider {
                 building_oid: rec.object_id,
-                min: [
-                    rec.position[0] + lmin[0],
-                    rec.position[1] + lmin[1],
-                    rec.position[2] + lmin[2],
-                ],
-                max: [
-                    rec.position[0] + lmax[0],
-                    rec.position[1] + lmax[1],
-                    rec.position[2] + lmax[2],
-                ],
+                min,
+                max,
             };
             if let Some(kind) = feature {
                 let mut area = bounds.clone();
                 if kind == Feature::Pond {
-                    area.min[1] = rec.position[1] - 12.0;
+                    area.min[1] = rec.position[1] - 12.;
                     area.max[1] = rec.position[1];
                 }
-                features.insert(kind, area);
+                // A gate's full envelope would allow vaulting a closed panel
+                // or charge a vault when walking through its open doorway.
+                if kind != Feature::Barrier || model_idx.is_none() || geometry.is_none() {
+                    features.insert(kind, area);
+                }
                 if kind == Feature::Pond {
                     continue;
                 }
             }
-            colliders.push(bounds);
-
-            let key = (rec.class_lower.clone(), rec.p3d_lower.clone());
-            let model_idx_opt = if let Some(&cached) = model_map.get(&key) {
-                cached
-            } else {
-                let built = build_static_building_model(
-                    &rec.class_lower,
-                    &rec.p3d_lower,
-                    &cfg_classes,
-                    &p3d_index,
+            if let Some(geo) = geometry {
+                meshes.insert(
+                    colliders.len(),
+                    Placed {
+                        basis,
+                        offset: rec.position,
+                        parts: geo.parts.clone(),
+                    },
                 );
-                let idx = built.map(|m| {
-                    let i = models.len();
-                    models.push(m);
-                    i
-                });
-                model_map.insert(key, idx);
-                idx
-            };
-
-            if let Some(model_idx) = model_idx_opt {
-                instances.push(StaticBuildingInstance {
-                    object_id: rec.object_id,
-                    position: rec.position,
-                    model_idx,
-                });
+                for (d, points) in &geo.anchors {
+                    doors.anchors.insert(
+                        (rec.object_id, *d),
+                        points
+                            .iter()
+                            .map(|&p| transform(basis, rec.position, p))
+                            .collect(),
+                    );
+                }
+            }
+            colliders.push(bounds);
+            if let Some(model_idx) = *model_idx {
+                doors.by_object_id.insert(
+                    rec.object_id,
+                    StaticBuildingInstance {
+                        object_id: rec.object_id,
+                        position: rec.position,
+                        model_idx,
+                    },
+                );
             }
         }
-
         let mut index = StaticBuildingColliderIndex::from_colliders(colliders);
+        index.meshes = Arc::new(meshes);
         index.features = features;
-        Ok((Self::from_parts(models, instances), index))
+        Ok((doors, index))
     }
 }
 
@@ -639,6 +804,7 @@ struct CfgVehicleDoors {
 
 #[derive(Debug, Clone)]
 struct WrpClassifiedRecord {
+    basis: Option<[f32; 9]>,
     class_lower: String,
     p3d_lower: String,
     position: [f32; 3],
@@ -885,10 +1051,7 @@ fn parse_rap_class_shallow(buf: &[u8], mut off: usize) -> Option<ParsedRapClass>
     })
 }
 
-fn parse_cfg_vehicles_doors(
-    buf: &[u8],
-    out: &mut HashMap<String, CfgVehicleDoors>,
-) -> Option<()> {
+fn parse_cfg_vehicles_doors(buf: &[u8], out: &mut HashMap<String, CfgVehicleDoors>) -> Option<()> {
     if buf.len() < 16 || &buf[..4] != b"\x00raP" {
         return None;
     }
@@ -970,8 +1133,12 @@ fn parse_wrp_record(buf: &[u8], mut off: usize) -> Option<(WrpClassifiedRecord, 
     let object_id = (u64::from(oid_hi) << 32) | u64::from(oid_lo);
     Some((
         WrpClassifiedRecord {
+            basis: None,
             class_lower: cls.to_ascii_lowercase(),
-            p3d_lower: p3d.replace('/', "\\").to_ascii_lowercase(),
+            p3d_lower: p3d
+                .replace('/', "\\")
+                .trim_start_matches('\\')
+                .to_ascii_lowercase(),
             position: [x, y, z],
             object_id,
         },
@@ -1034,6 +1201,7 @@ fn load_wrp_classified_buildings(
     let Some((mut off, count)) = find_wrp_classified_table_offset(&buf) else {
         return Ok(Vec::new());
     };
+    let table = off - 4;
     let mut out = Vec::with_capacity(count.min(32_768));
     for _ in 0..count {
         let Some((rec, next)) = parse_wrp_record(&buf, off) else {
@@ -1042,10 +1210,16 @@ fn load_wrp_classified_buildings(
         off = next;
         out.push(rec);
     }
+    if out.len() == count {
+        placements::supplement(wrp_pbo, &wrp_member, &buf, table, off, &mut out)?;
+    }
     Ok(out)
 }
 
 fn find_odol_view_geometry_range(bytes: &[u8]) -> Option<(usize, usize)> {
+    lod_range(bytes, VIEW_GEOMETRY_RES)
+}
+fn lod_range(bytes: &[u8], resolution: f32) -> Option<(usize, usize)> {
     if bytes.len() < 16 || &bytes[..4] != b"ODOL" {
         return None;
     }
@@ -1061,14 +1235,17 @@ fn find_odol_view_geometry_range(bytes: &[u8]) -> Option<(usize, usize)> {
     }
     let vg_idx = resolutions
         .iter()
-        .position(|&r| (r - VIEW_GEOMETRY_RES).abs() < 1.0e14)?;
+        .position(|&r| (r - resolution).abs() < resolution * 0.01)?;
 
     let len_bytes = (bytes.len() as u32).to_le_bytes();
     let search_end = bytes.len().min(65_536);
     let min_base = 12 + lod_cnt * 4;
     let mut pos = min_base + lod_cnt * 4;
     while pos + 4 <= search_end {
-        let Some(rel) = bytes[pos..search_end].windows(4).position(|w| w == len_bytes) else {
+        let Some(rel) = bytes[pos..search_end]
+            .windows(4)
+            .position(|w| w == len_bytes)
+        else {
             break;
         };
         let p = pos + rel;
@@ -1095,216 +1272,225 @@ fn find_odol_view_geometry_range(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_named_selection_body(seg: &[u8], mut o: usize) -> Option<(HashSet<u16>, HashSet<u16>)> {
-    if o + 4 > seg.len() {
+type Selection = (HashSet<u16>, HashSet<u16>);
+
+fn parse_named_selection_body(seg: &[u8], mut o: usize) -> Option<Selection> {
+    fn array(seg: &[u8], o: &mut usize, width: usize) -> Option<Vec<u8>> {
+        let n = u32::from_le_bytes(seg.get(*o..*o + 4)?.try_into().ok()?) as usize;
+        *o += 4;
+        if n > 100_000 {
+            return None;
+        }
+        crate::wrp32::read_array(seg, o, n * width)
+    }
+    fn indices(data: Vec<u8>) -> HashSet<u16> {
+        data.chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+    let faces = indices(array(seg, &mut o, 2)?);
+    if seg.get(o..o + 4)? != [0; 4] || *seg.get(o + 4)? > 1 {
         return None;
     }
-    let fc = u32::from_le_bytes(seg[o..o + 4].try_into().ok()?) as usize;
-    o += 4;
-    if fc > 100_000 || o + fc * 2 + 9 > seg.len() {
-        return None;
-    }
-    let mut faces = HashSet::with_capacity(fc);
-    for _ in 0..fc {
-        faces.insert(u16::from_le_bytes([seg[o], seg[o + 1]]));
-        o += 2;
-    }
-    let always0 = u32::from_le_bytes(seg[o..o + 4].try_into().ok()?);
-    o += 4;
-    if always0 != 0 {
-        return None;
-    }
-    if *seg.get(o)? > 1 {
-        return None;
-    }
-    o += 1;
-    let sc = u32::from_le_bytes(seg.get(o..o + 4)?.try_into().ok()?) as usize;
-    o += 4;
-    if sc > 10_000 || o + sc * 4 + 4 > seg.len() {
-        return None;
-    }
-    o += sc * 4;
-    let vc = u32::from_le_bytes(seg[o..o + 4].try_into().ok()?) as usize;
-    o += 4;
-    if vc > 100_000 || o + vc * 2 + 4 > seg.len() {
-        return None;
-    }
-    let mut verts = HashSet::with_capacity(vc);
-    for _ in 0..vc {
-        verts.insert(u16::from_le_bytes([seg[o], seg[o + 1]]));
-        o += 2;
-    }
-    let wc = u32::from_le_bytes(seg[o..o + 4].try_into().ok()?) as usize;
-    o += 4;
-    if wc > 100_000 || o + wc > seg.len() {
-        return None;
-    }
+    o += 5;
+    array(seg, &mut o, 4)?;
+    let verts = indices(array(seg, &mut o, 2)?);
+    array(seg, &mut o, 1)?;
     Some((faces, verts))
 }
 
-#[inline]
-fn is_selection_boundary(seg_low: &[u8], start: usize) -> bool {
-    if start == 0 {
-        return true;
-    }
-    let prev = seg_low[start - 1];
-    !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'\\' || prev == b'/')
-}
-
-fn map_viewgeo_components_to_doors(
-    seg: &[u8],
-    doors: &[(String, String)],
-) -> HashMap<i32, usize> {
-    let seg_low: Vec<u8> = seg.iter().map(|b| b.to_ascii_lowercase()).collect();
-    let mut comps: Vec<(i32, HashSet<u16>, HashSet<u16>)> = Vec::new();
-    let mut seen_comp_names: HashSet<i32> = HashSet::new();
-
-    let comp_prefix = b"component";
-    let mut pos = 0usize;
-    while pos + comp_prefix.len() + 2 <= seg_low.len() {
-        let Some(rel) = seg_low[pos..]
-            .windows(comp_prefix.len())
-            .position(|w| w == comp_prefix)
-        else {
-            break;
-        };
-        let p = pos + rel;
-        if is_selection_boundary(&seg_low, p) {
-            let digits_start = p + comp_prefix.len();
-            if let Some(nul_rel) = seg_low[digits_start..]
-                .iter()
-                .take(12)
-                .position(|&b| b == 0)
-            {
-                let digits = &seg_low[digits_start..digits_start + nul_rel];
-                if !digits.is_empty()
-                    && digits.iter().all(|b| b.is_ascii_digit())
-                    && let Ok(num_str) = std::str::from_utf8(digits)
-                    && let Ok(one_based) = num_str.parse::<i32>()
-                    && one_based >= 1
-                    && !seen_comp_names.contains(&one_based)
-                    && let Some((faces, verts)) =
-                        parse_named_selection_body(seg, digits_start + nul_rel + 1)
-                {
-                    seen_comp_names.insert(one_based);
-                    let ordinal = comps.len() as i32;
-                    comps.push((ordinal, faces, verts));
-                }
-            }
-        }
-        pos = p + comp_prefix.len();
-    }
-
-    let mut comp_to_door = HashMap::new();
-    for (door_idx, (door_name, comp_name)) in doors.iter().enumerate() {
-        let needles: Vec<&str> = if comp_name == door_name {
-            vec![comp_name.as_str()]
-        } else {
-            vec![comp_name.as_str(), door_name.as_str()]
-        };
-        for needle in needles {
-            if needle.is_empty() {
+// Match explicit class/component names first. Only consume a wing suffix if
+// it is not itself the exact name of another independently operable door.
+fn door_owner(name: &str, doors: &[(String, String)]) -> Option<usize> {
+    let mut best = 0;
+    let mut owner = None;
+    for (idx, (door, comp)) in doors.iter().enumerate() {
+        for key in [door, comp] {
+            if key.is_empty() {
                 continue;
             }
-            let mut pat = Vec::with_capacity(needle.len() + 1);
-            pat.extend_from_slice(needle.as_bytes());
-            pat.push(0);
-            let mut search_from = 0usize;
-            while search_from + pat.len() <= seg_low.len() {
-                let Some(rel) = seg_low[search_from..]
-                    .windows(pat.len())
-                    .position(|w| w == pat.as_slice())
-                else {
-                    break;
-                };
-                let p = search_from + rel;
-                if is_selection_boundary(&seg_low, p)
-                    && let Some((df, dv)) = parse_named_selection_body(seg, p + pat.len())
-                {
-                    for (c_idx, cf, cv) in &comps {
-                        let face_hit = !df.is_empty() && df.iter().any(|f| cf.contains(f));
-                        let vert_hit = !dv.is_empty() && dv.iter().any(|v| cv.contains(v));
-                        if face_hit || vert_hit {
-                            comp_to_door.insert(*c_idx, door_idx);
-                        }
-                    }
-                }
-                search_from = p + 1;
+            let Some(suffix) = name.strip_prefix(key) else {
+                continue;
+            };
+            let score = match suffix {
+                "" => usize::MAX,
+                "_l" | "_r" | "_left" | "_right" | "left" | "right" | "_1" | "_2" | "_a" | "_b"
+                | "_wing1" | "_wing2" => key.len(),
+                _ => continue,
+            };
+            if score > best {
+                best = score;
+                owner = Some(idx)
+            } else if score == best && owner != Some(idx) {
+                owner = None
             }
         }
     }
-    comp_to_door
+    owner
 }
 
-fn build_static_building_model(
-    class_lower: &str,
-    p3d_lower: &str,
-    cfg_classes: &HashMap<String, CfgVehicleDoors>,
-    p3d_index: &HashMap<String, PboMemberLoc>,
-) -> Option<StaticBuildingModel> {
-    let mut cur = class_lower;
-    let mut doors: Vec<(String, String)> = Vec::new();
-    let mut anim_sources: Vec<String> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
+#[derive(Default)]
+struct Selections {
+    components: Vec<Selection>,
+    doors: Vec<Selection>,
+}
 
+impl Selections {
+    fn read(seg: &[u8], doors: &[(String, String)]) -> Self {
+        let mut out = Self {
+            components: vec![],
+            doors: vec![Selection::default(); doors.len()],
+        };
+        if doors.is_empty() {
+            return out;
+        }
+        let mut seen = HashSet::new();
+        let mut pos = 0;
+        while pos < seg.len() {
+            let begin = pos;
+            while pos < seg.len()
+                && (seg[pos].is_ascii_alphanumeric() || matches!(seg[pos], b'_' | b'-'))
+            {
+                pos += 1
+            }
+            let end = pos;
+            pos += 1;
+            if end == begin || end - begin > 128 || seg.get(end) != Some(&0) {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&seg[begin..end]).to_ascii_lowercase();
+            if let Some(num) = name
+                .strip_prefix("component")
+                .and_then(|v| v.parse::<u32>().ok())
+                && num > 0
+                && !seen.contains(&num)
+                && let Some(sel) = parse_named_selection_body(seg, pos)
+            {
+                seen.insert(num);
+                out.components.push(sel);
+            }
+            if let Some(idx) = door_owner(&name, doors)
+                && let Some((faces, verts)) = parse_named_selection_body(seg, pos)
+            {
+                out.doors[idx].0.extend(faces);
+                out.doors[idx].1.extend(verts);
+            }
+        }
+        out
+    }
+
+    fn component_map(&self) -> HashMap<i32, usize> {
+        let mut map = HashMap::new();
+        for (ordinal, (cf, cv)) in self.components.iter().enumerate() {
+            let mut best = (0, 0);
+            let mut owner = None;
+            for (idx, (faces, verts)) in self.doors.iter().enumerate() {
+                let score = (
+                    cf.intersection(faces).count(),
+                    cv.intersection(verts).count(),
+                );
+                if score > best {
+                    best = score;
+                    owner = Some(idx)
+                } else if score == best {
+                    owner = None
+                }
+            }
+            if let Some(idx) = owner {
+                map.insert(ordinal as i32, idx);
+            }
+        }
+        map
+    }
+}
+
+fn map_viewgeo_components_to_doors(seg: &[u8], doors: &[(String, String)]) -> HashMap<i32, usize> {
+    Selections::read(seg, doors).component_map()
+}
+
+fn inherited_config<'a>(
+    class_lower: &'a str,
+    cfg_classes: &'a HashMap<String, CfgVehicleDoors>,
+) -> CfgVehicleDoors {
+    let mut cur = class_lower;
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
     while !cur.is_empty() && seen.insert(cur) {
         let Some(cfg) = cfg_classes.get(cur) else {
             break;
         };
-        if doors.is_empty() && !cfg.doors.is_empty() {
-            doors = cfg.doors.clone();
-        }
-        if anim_sources.is_empty() && !cfg.anim_sources.is_empty() {
-            anim_sources = cfg.anim_sources.clone();
-        }
-        cur = cfg.parent_lower.as_str();
+        chain.push(cfg);
+        cur = &cfg.parent_lower;
     }
-
-    if doors.is_empty() {
-        return None;
-    }
-
-    let mut component_to_door = HashMap::new();
-    if let Some(loc) = p3d_index.get(p3d_lower)
-        && let Ok(p3d_bytes) = read_span(&loc.pbo_path, loc.offset, loc.size)
-        && let Some((vg_start, vg_end)) = find_odol_view_geometry_range(&p3d_bytes)
-    {
-        component_to_door = map_viewgeo_components_to_doors(&p3d_bytes[vg_start..vg_end], &doors);
-    }
-
-    let door_count = doors.len();
-    let mut door_to_anim = Vec::with_capacity(door_count);
-    let anim_count = if anim_sources.is_empty() {
-        door_to_anim.extend(0..door_count);
-        door_count
-    } else {
-        let mut next_extra = anim_sources.len();
-        for (d_idx, (dname, _)) in doors.iter().enumerate() {
-            if let Some(pos) = anim_sources.iter().position(|a| a == dname) {
-                door_to_anim.push(pos);
+    let mut result = CfgVehicleDoors::default();
+    for cfg in chain.into_iter().rev() {
+        for d in &cfg.doors {
+            if let Some(old) = result.doors.iter_mut().find(|old| old.0 == d.0) {
+                *old = d.clone()
             } else {
-                door_to_anim.push(next_extra);
-                next_extra += 1;
+                result.doors.push(d.clone())
             }
-            let _ = d_idx;
         }
-        next_extra
-    };
-
-    Some(StaticBuildingModel {
-        class_name: class_lower.to_owned(),
-        door_count,
-        anim_count,
-        door_to_anim,
-        component_to_door,
-    })
+        for a in &cfg.anim_sources {
+            if !result.anim_sources.contains(a) {
+                result.anim_sources.push(a.clone())
+            }
+        }
+    }
+    result
 }
 
+fn build_static_building_model(
+    class_lower: &str,
+    cfg: &CfgVehicleDoors,
+    bytes: &[u8],
+) -> Option<(StaticBuildingModel, Vec<(usize, usize)>)> {
+    let doors = &cfg.doors;
+    if doors.is_empty() || doors.len() > 256 || cfg.anim_sources.len() > 4096 {
+        return None;
+    }
+    let component_to_door = [find_odol_view_geometry_range(bytes), lod_range(bytes, 1e13)]
+        .into_iter()
+        .flatten()
+        .map(|(start, end)| map_viewgeo_components_to_doors(&bytes[start..end], doors))
+        .find(|components| !components.is_empty())
+        .unwrap_or_default();
+    let mut anim_count = cfg.anim_sources.len();
+    let mut door_to_anim = Vec::new();
+    let mut extra = Vec::new();
+    for idx in 0..doors.len() {
+        let mut slots = cfg
+            .anim_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (door_owner(a, doors) == Some(idx)).then_some(i));
+        door_to_anim.push(slots.next().unwrap_or_else(|| {
+            anim_count += 1;
+            anim_count - 1
+        }));
+        extra.extend(slots.map(|slot| (idx, slot)));
+    }
+    Some((
+        StaticBuildingModel {
+            class_name: class_lower.to_owned(),
+            door_count: doors.len(),
+            anim_count,
+            door_to_anim,
+            component_to_door,
+        },
+        extra,
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn push_named_selection(buf: &mut Vec<u8>, name: &str, faces: &[u16], verts: &[u16]) {
+    pub(super) fn push_named_selection(
+        buf: &mut Vec<u8>,
+        name: &str,
+        faces: &[u16],
+        verts: &[u16],
+    ) {
         buf.extend_from_slice(name.as_bytes());
         buf.push(0);
         buf.extend_from_slice(&(faces.len() as u32).to_le_bytes());
@@ -1475,9 +1661,18 @@ mod tests {
             }],
         );
 
-        assert!(idx.resolve_door_near([f32::NAN, 10.0, 200.0], 3, 36.0).is_none());
-        assert!(idx.resolve_door_near([100.0, 10.0, 200.0], 3, 0.0).is_none());
-        assert!(idx.resolve_door_near([116.0, 10.0, 200.0], 3, 36.0).is_none());
+        assert!(
+            idx.resolve_door_near([f32::NAN, 10.0, 200.0], 3, 36.0)
+                .is_none()
+        );
+        assert!(
+            idx.resolve_door_near([100.0, 10.0, 200.0], 3, 0.0)
+                .is_none()
+        );
+        assert!(
+            idx.resolve_door_near([116.0, 10.0, 200.0], 3, 36.0)
+                .is_none()
+        );
 
         let (inst, _, door_idx) = idx
             .resolve_door_near([110.0, 10.0, 200.0], 3, 36.0)
@@ -1519,8 +1714,32 @@ mod tests {
     #[test]
     #[ignore = "requires local DayZ 1.30 install assets"]
     fn real_chernarus_assets_map_229_models_and_known_buildings() {
-        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\DayZ");
-        let idx = StaticBuildingDoorIndex::load_from_server_root(root).expect("load WRP doors");
+        let root = std::env::var_os("DAYZ_SERVER_ROOT")
+            .map(PathBuf::from)
+            .expect("set DAYZ_SERVER_ROOT to a local installation");
+        let (idx, colliders) = StaticBuildingDoorIndex::load_with_colliders_from_server_root(&root)
+            .expect("load WRP doors");
+        let incomplete = idx
+            .models
+            .iter()
+            .filter(|m| (0..m.door_count).any(|d| !m.component_to_door.values().any(|&id| id == d)))
+            .count();
+        eprintln!(
+            "{} models, {} with incomplete component coverage, {} buildings, {} door anchors, {} mesh placements, {} bounds-only placements",
+            idx.model_count(),
+            incomplete,
+            idx.building_count(),
+            idx.anchors.len(),
+            colliders.mesh_count(),
+            colliders.len() - colliders.mesh_count()
+        );
+        assert!(colliders.mesh_count() > 0, "no collision LODs decoded");
+        assert!(!idx.anchors.is_empty(), "no movable geometry found");
+        let nav = crate::DetourNavMesh::open_from_server_root(&root, "ChernarusPlus", None)
+            .unwrap()
+            .expect("missing navmesh");
+        assert!(nav.indexed_tile_count() > 0);
+        crate::load_world_from_roots("ChernarusPlus", std::iter::once(&root)).expect("WRP terrain");
         assert!(
             idx.building_count() >= 10_000,
             "expected >=10k buildings, got {}",

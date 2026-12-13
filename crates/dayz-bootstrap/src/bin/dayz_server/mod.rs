@@ -1,6 +1,7 @@
 mod action_manager;
 mod cli;
 mod dedicated;
+mod door_storage;
 mod field_rules;
 mod input_window;
 mod journal;
@@ -8,6 +9,7 @@ mod metrics_http;
 mod observe;
 mod stage4;
 mod stage5;
+mod vehicle_world;
 mod transport;
 
 #[cfg(test)]
