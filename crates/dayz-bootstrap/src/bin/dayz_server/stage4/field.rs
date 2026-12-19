@@ -73,6 +73,20 @@ pub(super) fn vessel(name: &str) -> bool {
     )
 }
 
+pub(super) fn is_animal_snare_trap(classname: &str) -> bool {
+    let low = classname.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "trap_rabbitsnare"
+            | "rabbitsnaretrap"
+            | "trap_fishnet"
+            | "fishnettrap"
+            | "trap_smallfish"
+            | "smallfishtrap"
+            | "snaretrap"
+    )
+}
+
 impl Stage4Coordinator {
     pub(super) fn patient(
         &self,
@@ -232,6 +246,7 @@ impl Stage4Coordinator {
             }
             if id != 155
                 && !(id == 132 && item.is_none())
+                && !(matches!(id, 199 | 288 | 289 | 290) && item.is_none())
                 && item.and_then(|o| self.accessible(sid, o)).is_none()
             {
                 return false;
@@ -490,7 +505,7 @@ impl Stage4Coordinator {
                 self.force_replication_refresh = true;
                 consume = 1.;
             }
-            79..=81 if (id != 81 && item.contains("tent")) || item.contains("trap") => {
+            79..=81 if (id != 81 && item.contains("tent")) || is_animal_snare_trap(item) => {
                 let (nid, _) = held.as_ref()?;
                 let pos = point.unwrap_or(ahead);
                 let pos = self.snap_pos_to_terrain(pos[0], p[1], pos[2]);
@@ -524,7 +539,7 @@ impl Stage4Coordinator {
             }
             26 | 57 if self.field.deployed.contains(&toid) && oid != toid => {
                 let nid = held.as_ref()?.0;
-                if (id == 26 && !target_name.contains("trap"))
+                if (id == 26 && !is_animal_snare_trap(target_name))
                     || (id == 57 && !target_name.contains("tent"))
                 {
                     return None;
@@ -540,8 +555,9 @@ impl Stage4Coordinator {
                     },
                     now,
                 )?;
+                self.persist_root_container_if_needed(nid);
             }
-            193 if target_name.contains("trap") => {
+            193 if is_animal_snare_trap(target_name) => {
                 if self
                     .world_runtime
                     .registry()
@@ -942,6 +958,11 @@ impl Stage4Coordinator {
                 }
                 let pos = self.world_runtime.registry().get(nid)?.position;
                 let marker = self.spawn_product("UndergroundStash", pos, now)?;
+                let marker_nid = self
+                    .world_runtime
+                    .registry()
+                    .get_by_object_id(marker)
+                    .map(|o| o.net_id);
                 self.relocate(
                     server,
                     sid,
@@ -956,12 +977,23 @@ impl Stage4Coordinator {
                     now,
                 )?;
                 self.field.buried.insert(marker, toid);
-                if let Some(marker_nid) = self
+                if let Some(m_nid) = marker_nid {
+                    self.gameplay_rpc.unregister_ground_item(m_nid.raw());
+                }
+                self.gameplay_rpc.unregister_ground_item(nid.raw());
+                for child_nid in self
                     .world_runtime
-                    .registry()
-                    .get_by_object_id(marker)
-                    .map(|o| o.net_id)
+                    .collect_children_bfs(nid, MAX_INVENTORY_ITEMS)
                 {
+                    self.gameplay_rpc.unregister_ground_item(child_nid.raw());
+                }
+                if let Some(store) = self.world_store.as_mut() {
+                    if let Some(old_saved) = self.ce_persisted_ids.remove(&nid) {
+                        self.world_store_dirty |= store.remove(old_saved).is_some();
+                    }
+                    self.world_store_dirty |= store.remove(toid).is_some();
+                }
+                if let Some(marker_nid) = marker_nid {
                     self.persist_container_object(marker_nid);
                 }
                 wear = 3.;
@@ -988,6 +1020,15 @@ impl Stage4Coordinator {
                     },
                     now,
                 )?;
+                if let Some(obj) = self.world_runtime.registry().get(nid) {
+                    let hp01 = self.item_health.get(&nid).copied().unwrap_or(100.0) / 100.0;
+                    self.gameplay_rpc.register_ground_item(GroundItemEntry {
+                        object_net_id: nid.raw(),
+                        classname: obj.shape.clone(),
+                        position: Vec3::new(pos[0], pos[1], pos[2]),
+                        health01: hp01,
+                    });
+                }
                 self.persist_container_object(nid);
                 if let Some(store) = self.world_store.as_mut() {
                     if let Some(saved) = self.ce_persisted_ids.remove(&mn) {
@@ -1133,7 +1174,404 @@ impl Stage4Coordinator {
                 now,
             )
             .ok()?;
+        let mut has_food_stage = false;
+        if let Some(q_state) = default_item_quantity_for_classname(name) {
+            has_food_stage = q_state.has_food_stage;
+            self.world_runtime.register_item_quantity(nid, q_state);
+        }
+        self.world_runtime.set_item_wetness(nid, 0.0);
+        self.item_health.insert(nid, 100.0);
+        let oid = self.world_runtime.registry().get(nid)?.object_id;
+        if has_food_stage {
+            self.field.food_stages.insert(oid, FoodStageType::Raw);
+        }
+        self.gameplay_rpc.register_ground_item(GroundItemEntry {
+            object_net_id: nid.raw(),
+            classname: name.to_owned(),
+            position: Vec3::new(pos[0], pos[1], pos[2]),
+            health01: 1.0,
+        });
         self.force_replication_refresh = true;
-        Some(self.world_runtime.registry().get(nid)?.object_id)
+        Some(oid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snare_helper_matches_only_animal_snares() {
+        for snare in [
+            "Trap_RabbitSnare",
+            "RabbitSnareTrap",
+            "Trap_FishNet",
+            "FishNetTrap",
+            "Trap_SmallFish",
+            "SmallFishTrap",
+            "SnareTrap",
+        ] {
+            assert!(is_animal_snare_trap(snare), "{snare}");
+        }
+        for combat in ["BearTrap", "LandMineTrap", "TripwireTrap", "MediumTent"] {
+            assert!(!is_animal_snare_trap(combat), "{combat}");
+        }
+    }
+
+    #[test]
+    fn spawn_product_registers_quantity_ground_item_wetness_and_raw_food_stage() {
+        let mut coord = Stage4Coordinator::from_server_root(Path::new("."));
+        let pos = [5000.0, 10.0, 5000.0];
+        let carp_oid = coord.spawn_product("Carp", pos, 100).unwrap();
+        let carp_nid = coord.world_runtime.registry().get_by_object_id(carp_oid).unwrap().net_id;
+        let carp_qty = coord.world_runtime.item_quantity(carp_nid).expect("carp qty");
+        assert!(carp_qty.has_food_stage);
+        assert_eq!(carp_qty.quantity, 200.0);
+        assert_eq!(coord.world_runtime.item_wetness(carp_nid), 0.0);
+        assert_eq!(coord.field.food_stages.get(&carp_oid), Some(&FoodStageType::Raw));
+        assert!(coord.gameplay_rpc.ground_item(carp_nid.raw()).is_some());
+
+        let plank_oid = coord.spawn_product("WoodenPlank", pos, 200).unwrap();
+        let plank_nid = coord.world_runtime.registry().get_by_object_id(plank_oid).unwrap().net_id;
+        let plank_qty = coord.world_runtime.item_quantity(plank_nid).expect("plank qty");
+        assert!(!plank_qty.has_food_stage);
+        assert_eq!(plank_qty.quantity, 1.0);
+        assert_eq!(coord.world_runtime.item_wetness(plank_nid), 0.0);
+        assert!(coord.field.food_stages.get(&plank_oid).is_none());
+        assert!(coord.gameplay_rpc.ground_item(plank_nid.raw()).is_some());
+    }
+
+    #[test]
+    fn underground_stash_nested_cargo_survives_two_restarts_and_dig_out() {
+        use crate::dayz_server::transport::{DiagnosticServices, LocalTransportAdmission};
+        use dayz_config::{
+            admin_lists::{AccessControlLists, BeServerConfig},
+            beta_config::DedicatedServerConfig,
+            cli_compat::DedicatedCliArgs,
+            messages_xml::MessagesConfig,
+        };
+        use dayz_enforce::{
+            storage_file::AsyncFilePlayersDb,
+            world_storage::AsyncWorldObjectStore,
+        };
+        use dayz_session::handshake::HandshakeOwner;
+        use dayz_session::handshake::input_driver_windows::{DatagramIo, DatagramPoll};
+        use dayz_session::handshake::manager_windows::{
+            ControlValues, ManagerControl, ReplySink, WindowsInputManager,
+        };
+        use dayz_session::handshake::server_input_windows::ServerInputRuntime;
+        use dayz_session::outer_association::OuterAssociations;
+        use dayz_transport::RawSendOutcome;
+        use dayz_transport::control_event_windows::OwnedControlEvent;
+        use dayz_world::wire_codec::ParamsWriter;
+        use std::cell::RefCell;
+        use std::net::SocketAddr;
+        use std::rc::Rc;
+
+        struct DummyIo;
+        impl ReplySink for DummyIo {
+            type Error = &'static str;
+            fn submit(
+                &mut self,
+                _peer: SocketAddr,
+                bytes: &[u8],
+            ) -> Result<RawSendOutcome, Self::Error> {
+                Ok(RawSendOutcome::Positive { bytes: bytes.len() })
+            }
+        }
+        impl DatagramIo for DummyIo {
+            type ReceiveError = &'static str;
+            fn receive(&mut self, _buf: &mut [u8; 2047]) -> Result<DatagramPoll, Self::ReceiveError> {
+                Ok(DatagramPoll::WouldBlock)
+            }
+        }
+
+        let make_input = |journal: &Journal| {
+            let manager = WindowsInputManager::new(
+                HandshakeOwner::new(2, 2).unwrap(),
+                OuterAssociations::new(256, 2).unwrap(),
+                ManagerControl {
+                    state: 0,
+                    flag: false,
+                    timer_bits: 0,
+                },
+                ControlValues {
+                    client: 0,
+                    server: 0,
+                },
+                OwnedControlEvent::new(false, false).unwrap(),
+            );
+            ServerInputRuntime::new(
+                DummyIo,
+                manager,
+                LocalTransportAdmission::default(),
+                DiagnosticServices::new(journal.clone()).unwrap(),
+            )
+        };
+
+        let attach_player = |coord: &mut Stage4Coordinator, pos: [f32; 3]| -> (SessionId, u64, SocketAddr) {
+            let src: SocketAddr = "127.0.0.1:41201".parse().unwrap();
+            let sess = dayz_session::SessionRegistry::new(1).unwrap().admit(src, ()).unwrap();
+            let uid = "stash-tester-1".to_owned();
+            coord.prepare_character_for_session(sess, 10, 2001, &uid, "StashTester");
+            let p_nid = coord
+                .world_runtime
+                .spawn_world_object(
+                    NetworkObjectSpec {
+                        kind: EntityKind::DayZPlayer,
+                        shape: "SurvivorM_Boris".to_owned(),
+                        position: pos,
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            let p_oid = coord.world_runtime.registry().get(p_nid).unwrap().object_id;
+            coord.sync_mission_player_pose(&uid, pos, Some(0.0));
+            if let Some(s) = coord.sessions.get_mut(&sess) {
+                s.client_state = 9;
+                s.client_sim_ready = true;
+                s.world_net_id = Some(p_nid);
+                s.world_object_id = Some(p_oid);
+                s.spawn_pos = pos;
+            }
+            (sess, p_oid, src)
+        };
+
+        let send_action = |coord: &mut Stage4Coordinator,
+                           input: &mut ServerInputRuntime<DummyIo, OwnedControlEvent, LocalTransportAdmission, DiagnosticServices>,
+                           sess: SessionId,
+                           src: SocketAddr,
+                           action_id: i32,
+                           main_oid: u64,
+                           target_oid: u64,
+                           pos: [f32; 3],
+                           journal: &Journal| {
+            let mut pw = ParamsWriter::new();
+            pw.write_int(1);
+            pw.write_int(action_id);
+            pw.write_network_id(main_oid);
+            pw.write_network_id(target_oid);
+            pw.write_network_id(0);
+            pw.write_int(0);
+            pw.write_vec3(pos).unwrap();
+            pw.write_int(1);
+            coord.dispatch_client_udt_entry(input, sess, &pw.into_bytes(), src, journal);
+        };
+
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("dayz_stash_two_restarts_{}_{seq}", std::process::id()));
+        let persistence_dir = root.join("storage_1");
+        let mpmissions = root.join("mpmissions");
+        std::fs::create_dir_all(&persistence_dir).unwrap();
+        std::fs::create_dir_all(mpmissions.join("dayzOffline.chernarusplus")).unwrap();
+
+        let cfg = DedicatedServerConfig::from_raw_texts(
+            "hostname=\"StashTest\"; maxPlayers=4; verifySignatures=0; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+            DedicatedCliArgs {
+                persistence_dir: Some(persistence_dir.clone()),
+                ..Default::default()
+            },
+            &mpmissions,
+            "<types/>",
+            FALLBACK_CHERNARUS_SPAWN_XML,
+        )
+        .unwrap()
+        .with_ops_configs(
+            MessagesConfig::default(),
+            None,
+            BeServerConfig::default(),
+            None,
+            AccessControlLists::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stash_pos = [6500.0, 10.0, 2500.0];
+        let journal: Journal = Rc::new(RefCell::new(Vec::new()));
+
+        // Session 0: Create WoodenCrate -> SmallProtectorCase -> BandageDressing + Raw ChickenBreastMeat, then bury it.
+        {
+            let players_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+            let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+            let mut coord = Stage4Coordinator::from_dedicated_config_live(
+                &cfg,
+                Some(&root),
+                players_db,
+                world_store,
+                false,
+            );
+            let mut input = make_input(&journal);
+            let (sess, p_oid, src) = attach_player(&mut coord, stash_pos);
+
+            let crate_oid = coord.spawn_product("WoodenCrate", stash_pos, 10).unwrap();
+            let crate_nid = coord.world_runtime.registry().get_by_object_id(crate_oid).unwrap().net_id;
+            let case_oid = coord.spawn_product("SmallProtectorCase", stash_pos, 20).unwrap();
+            let case_nid = coord.world_runtime.registry().get_by_object_id(case_oid).unwrap().net_id;
+            let band_oid = coord.spawn_product("BandageDressing", stash_pos, 30).unwrap();
+            let band_nid = coord.world_runtime.registry().get_by_object_id(band_oid).unwrap().net_id;
+            let meat_oid = coord.spawn_product("ChickenBreastMeat", stash_pos, 40).unwrap();
+            let meat_nid = coord.world_runtime.registry().get_by_object_id(meat_oid).unwrap().net_id;
+
+            coord
+                .world_runtime
+                .move_inventory_item(
+                    case_nid,
+                    CreateLocation::Cargo {
+                        parent_net_id: crate_oid,
+                        cargo_idx: 0,
+                        row: 0,
+                        col: 0,
+                        flip: false,
+                    },
+                    50,
+                )
+                .unwrap();
+            coord
+                .world_runtime
+                .move_inventory_item(
+                    band_nid,
+                    CreateLocation::Cargo {
+                        parent_net_id: case_oid,
+                        cargo_idx: 0,
+                        row: 0,
+                        col: 0,
+                        flip: false,
+                    },
+                    60,
+                )
+                .unwrap();
+            coord
+                .world_runtime
+                .move_inventory_item(
+                    meat_nid,
+                    CreateLocation::Cargo {
+                        parent_net_id: crate_oid,
+                        cargo_idx: 0,
+                        row: 1,
+                        col: 0,
+                        flip: false,
+                    },
+                    70,
+                )
+                .unwrap();
+
+            let shovel_oid = coord.spawn_product("Shovel", stash_pos, 80).unwrap();
+            let shovel_nid = coord.world_runtime.registry().get_by_object_id(shovel_oid).unwrap().net_id;
+            coord
+                .world_runtime
+                .move_inventory_item(
+                    shovel_nid,
+                    CreateLocation::Hands {
+                        parent_net_id: p_oid,
+                    },
+                    90,
+                )
+                .unwrap();
+            coord.session_hands_item.insert(sess, shovel_oid);
+
+            send_action(&mut coord, &mut input, sess, src, 210, shovel_oid, crate_oid, stash_pos, &journal);
+            coord.started_at -= std::time::Duration::from_millis(3_000);
+            coord.tick_world(&mut input, 50, &journal);
+
+            assert_eq!(coord.field.buried.len(), 1);
+            assert!(coord.gameplay_rpc.ground_item(crate_nid.raw()).is_none());
+            assert!(coord.gameplay_rpc.ground_item(case_nid.raw()).is_none());
+            assert!(coord.gameplay_rpc.ground_item(band_nid.raw()).is_none());
+            assert!(coord.gameplay_rpc.ground_item(meat_nid.raw()).is_none());
+            coord.shutdown_persistence();
+        }
+
+        // Restart 1: Verify buried stash & nested cargo restored with ground_item unregistered and CreateLocation::Cargo, then shut down again WITHOUT digging up.
+        {
+            let players_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+            let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+            let mut coord = Stage4Coordinator::from_dedicated_config_live(
+                &cfg,
+                Some(&root),
+                players_db,
+                world_store,
+                false,
+            );
+            assert_eq!(coord.field.buried.len(), 1, "buried map must repopulate after restart 1");
+            let (&marker_oid, &buried_crate_oid) = coord.field.buried.iter().next().unwrap();
+            let marker_nid = coord.world_runtime.registry().get_by_object_id(marker_oid).unwrap().net_id;
+            let crate_nid = coord.world_runtime.registry().get_by_object_id(buried_crate_oid).unwrap().net_id;
+            assert!(matches!(
+                coord.world_runtime.item_location(crate_nid),
+                Some(CreateLocation::Cargo { parent_net_id, .. }) if *parent_net_id == marker_oid
+            ));
+            assert!(coord.gameplay_rpc.ground_item(marker_nid.raw()).is_none());
+            assert!(coord.gameplay_rpc.ground_item(crate_nid.raw()).is_none());
+
+            let nested = coord.world_runtime.collect_children_bfs(crate_nid, 32);
+            assert_eq!(nested.len(), 3, "WoodenCrate must hold SmallProtectorCase, BandageDressing, ChickenBreastMeat after restart 1");
+            for nid in &nested {
+                assert!(coord.gameplay_rpc.ground_item(nid.raw()).is_none());
+            }
+            coord.shutdown_persistence();
+        }
+
+        // Restart 2: Verify buried stash & nested cargo STILL intact, then dig out via ActionDigOutStash (211)!
+        {
+            let players_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+            let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+            let mut coord = Stage4Coordinator::from_dedicated_config_live(
+                &cfg,
+                Some(&root),
+                players_db,
+                world_store,
+                false,
+            );
+            let mut input = make_input(&journal);
+            let (sess, p_oid, src) = attach_player(&mut coord, stash_pos);
+
+            let (&marker_oid, &buried_crate_oid) = coord.field.buried.iter().next().unwrap();
+            let marker_nid = coord.world_runtime.registry().get_by_object_id(marker_oid).unwrap().net_id;
+            let crate_nid = coord.world_runtime.registry().get_by_object_id(buried_crate_oid).unwrap().net_id;
+
+            let shovel_oid = coord.spawn_product("Shovel", stash_pos, 10).unwrap();
+            let shovel_nid = coord.world_runtime.registry().get_by_object_id(shovel_oid).unwrap().net_id;
+            coord
+                .world_runtime
+                .move_inventory_item(
+                    shovel_nid,
+                    CreateLocation::Hands {
+                        parent_net_id: p_oid,
+                    },
+                    20,
+                )
+                .unwrap();
+            coord.session_hands_item.insert(sess, shovel_oid);
+
+            send_action(&mut coord, &mut input, sess, src, 211, shovel_oid, marker_oid, stash_pos, &journal);
+            coord.started_at -= std::time::Duration::from_millis(3_000);
+            coord.tick_world(&mut input, 50, &journal);
+
+            assert!(coord.field.buried.is_empty(), "dig out must clear buried entry");
+            assert!(coord.world_runtime.registry().get(marker_nid).is_none(), "UndergroundStash marker must despawn");
+            assert!(matches!(
+                coord.world_runtime.item_location(crate_nid),
+                Some(CreateLocation::Ground { .. })
+            ));
+            assert!(coord.gameplay_rpc.ground_item(crate_nid.raw()).is_some());
+
+            let nested = coord.world_runtime.collect_children_bfs(crate_nid, 32);
+            assert_eq!(nested.len(), 3, "dug-out crate must retain all 3 nested items");
+            let meat_oid = nested
+                .iter()
+                .filter_map(|&nid| coord.world_runtime.registry().get(nid))
+                .find(|o| o.shape == "ChickenBreastMeat")
+                .expect("ChickenBreastMeat inside crate")
+                .object_id;
+            assert_eq!(coord.field.food_stages.get(&meat_oid), Some(&FoodStageType::Raw));
+            coord.shutdown_persistence();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

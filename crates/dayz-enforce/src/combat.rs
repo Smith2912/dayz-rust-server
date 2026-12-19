@@ -1239,15 +1239,23 @@ impl FirearmSpec {
         let semi_only: &[FireMode] = &[FireMode::Semi];
         let burst_auto: &[FireMode] = &[FireMode::Semi, FireMode::Burst, FireMode::FullAuto];
 
-        if low.contains("m4a1") || low.contains("aug") || low.contains("ak101") {
+        if low.contains("m4a1")
+            || low.contains("aug")
+            || low.contains("ak101")
+            || low.contains("pioneer")
+            || low.contains("scout")
+            || low.contains("scarl")
+            || low.contains("m249")
+        {
+            let is_bolt = low.contains("pioneer") || low.contains("scout");
             Self {
                 caliber_name: "5.56x45",
                 ballistic: BallisticProfile::rifle_556(),
                 muzzle_velocity_mps: 880.0,
                 armor_penetration: 0.35,
-                rpm: 900.0,
-                fire_modes: auto_modes,
-                auto_cycles_action: true,
+                rpm: if is_bolt { 45.0 } else { 900.0 },
+                fire_modes: if is_bolt { semi_only } else { auto_modes },
+                auto_cycles_action: !is_bolt,
                 internal_mag_capacity: 0,
                 base_jam_chance_by_level: [0.001, 0.003, 0.015, 0.06, 1.0],
                 wear_per_shot: 0.22,
@@ -1328,6 +1336,7 @@ impl FirearmSpec {
                 suppressed_sound_radius_m: 170.0,
             }
         } else if low.contains("svd")
+            || low.contains("sv98")
             || low.contains("mosin")
             || low.contains("winchester")
             || low.contains("blaze")
@@ -1336,16 +1345,31 @@ impl FirearmSpec {
             || low.contains("lar")
             || low.contains("tundra")
             || low.contains("savannah")
+            || low.contains("cz550")
+            || low.contains("m14")
+            || low.contains("scarh")
         {
-            let is_semi = low.contains("svd") || low.contains("fal") || low.contains("lar");
-            let is_fal = low.contains("fal") || low.contains("lar");
+            let is_semi = low.contains("svd")
+                || low.contains("fal")
+                || low.contains("lar")
+                || low.contains("m14")
+                || low.contains("scarh");
+            let is_fal = low.contains("fal") || low.contains("lar") || low.contains("scarh");
             let internal_cap = if low.contains("mosin") || low.contains("winchester") || low.contains("tundra") {
                 5
             } else {
                 0
             };
             Self {
-                caliber_name: if is_fal || low.contains("winchester") || low.contains("tundra") || low.contains("blaze") || low.contains("b95") {
+                caliber_name: if is_fal
+                    || low.contains("winchester")
+                    || low.contains("tundra")
+                    || low.contains("blaze")
+                    || low.contains("b95")
+                    || low.contains("savannah")
+                    || low.contains("cz550")
+                    || low.contains("m14")
+                {
                     ".308"
                 } else {
                     "7.62x54R"
@@ -1832,7 +1856,7 @@ impl WeaponRuntimeState {
                     let transfer = (*cnt).min(space);
                     *cnt -= transfer;
                     self.internal_ammo_count += transfer;
-                    if !self.chambered {
+                    if !self.has_live_round() {
                         self.refill_chamber(None);
                     }
                     true
@@ -1849,8 +1873,12 @@ impl WeaponRuntimeState {
                 true
             }
             AT_WPN_EJECT_BULLET if !self.is_jammed => {
-                self.refill_chamber(mag_ammo);
-                true
+                if !self.has_live_round() {
+                    self.refill_chamber(mag_ammo);
+                    true
+                } else {
+                    false
+                }
             }
             AT_WPN_SET_NEXT_MUZZLE_MODE => {
                 let len = spec.fire_modes.len().max(1) as u8;
@@ -1871,10 +1899,21 @@ impl WeaponRuntimeState {
 
     /// Update weapon state from `INPUT_UDT_WEAPON_REMOTE_EVENT(10)` transitions.
     pub fn apply_remote_event(&mut self, event_id: i32, mag_oid: Option<u64>) {
+        self.apply_remote_event_with_mag(event_id, mag_oid, None);
+    }
+
+    /// Update weapon state from `INPUT_UDT_WEAPON_REMOTE_EVENT(10)` transitions,
+    /// feeding `Mechanism` chamber cycling from an attached magazine when present.
+    pub fn apply_remote_event_with_mag(
+        &mut self,
+        event_id: i32,
+        mag_oid: Option<u64>,
+        mag_ammo: Option<&mut u16>,
+    ) {
         match WeaponRemoteEventKind::from_packed_or_id(event_id) {
             WeaponRemoteEventKind::Mechanism => {
                 if self.chamber_fired_out && !self.is_jammed {
-                    self.refill_chamber(None);
+                    self.refill_chamber(mag_ammo);
                 }
             }
             WeaponRemoteEventKind::TriggerJam => {
@@ -1915,6 +1954,364 @@ impl WeaponRuntimeState {
                 self.attached_suppressor_oid = None;
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmmoBoxContents {
+    pub ammo_classname: &'static str,
+    pub count: u16,
+}
+
+/// Unpack a DayZ `AmmoBox_*` (or `NailBox`) classname into its loose round classname and count.
+pub fn unpack_ammo_box(classname: &str) -> Option<AmmoBoxContents> {
+    let low = classname.trim().to_ascii_lowercase();
+    let (ammo_classname, count) = match low.as_str() {
+        "ammobox_00buck_10rnd" => ("Ammo_12gaPellets", 10),
+        "ammobox_12garubberslug_10rnd" => ("Ammo_12gaRubberSlug", 10),
+        "ammobox_12gaslug_10rnd" => ("Ammo_12gaSlug", 10),
+        "ammobox_22_50rnd" => ("Ammo_22", 50),
+        "ammobox_308win_20rnd" => ("Ammo_308Win", 20),
+        "ammobox_308wintracer_20rnd" => ("Ammo_308WinTracer", 20),
+        "ammobox_357_20rnd" => ("Ammo_357", 20),
+        "ammobox_380_35rnd" => ("Ammo_380", 35),
+        "ammobox_45acp_25rnd" => ("Ammo_45ACP", 25),
+        "ammobox_545x39_20rnd" => ("Ammo_545x39", 20),
+        "ammobox_545x39tracer_20rnd" => ("Ammo_545x39Tracer", 20),
+        "ammobox_556x45_20rnd" => ("Ammo_556x45", 20),
+        "ammobox_556x45tracer_20rnd" => ("Ammo_556x45Tracer", 20),
+        "ammobox_762x39_20rnd" => ("Ammo_762x39", 20),
+        "ammobox_762x39tracer_20rnd" => ("Ammo_762x39Tracer", 20),
+        "ammobox_762x54_20rnd" => ("Ammo_762x54", 20),
+        "ammobox_762x54tracer_20rnd" => ("Ammo_762x54Tracer", 20),
+        "ammobox_9x19_25rnd" => ("Ammo_9x19", 25),
+        "ammobox_9x39_20rnd" => ("Ammo_9x39", 20),
+        "ammobox_9x39ap_20rnd" => ("Ammo_9x39AP", 20),
+        "nailbox" => ("Nail", 70),
+        _ => return None,
+    };
+    Some(AmmoBoxContents {
+        ammo_classname,
+        count,
+    })
+}
+
+/// Normalized caliber tag for loose `Ammo_*` piles.
+pub fn ammo_caliber_tag(classname: &str) -> Option<&'static str> {
+    let low = classname.trim().to_ascii_lowercase();
+    if !low.starts_with("ammo_") {
+        return None;
+    }
+    if low.starts_with("ammo_12ga") {
+        Some("12ga")
+    } else if low == "ammo_22" {
+        Some("22")
+    } else if low.starts_with("ammo_308win") {
+        Some("308")
+    } else if low == "ammo_357" {
+        Some("357")
+    } else if low == "ammo_380" {
+        Some("380")
+    } else if low == "ammo_45acp" {
+        Some("45acp")
+    } else if low.starts_with("ammo_545x39") {
+        Some("545x39")
+    } else if low.starts_with("ammo_556x45") {
+        Some("556x45")
+    } else if low.starts_with("ammo_762x39") {
+        Some("762x39")
+    } else if low.starts_with("ammo_762x54") {
+        Some("762x54")
+    } else if low == "ammo_9x19" {
+        Some("9x19")
+    } else if low.starts_with("ammo_9x39") {
+        Some("9x39")
+    } else if low.contains("bolt") {
+        Some("bolt")
+    } else if low.starts_with("ammo_flare") {
+        Some("flare")
+    } else if low.starts_with("ammo_40mm_") {
+        Some("40mm")
+    } else {
+        None
+    }
+}
+
+/// Normalized caliber tag for detachable `Mag_*` / `Clip_*` items.
+pub fn magazine_caliber_tag(classname: &str) -> Option<&'static str> {
+    let low = classname.trim().to_ascii_lowercase();
+    if !(low.starts_with("mag_") || low.starts_with("clip_")) {
+        return None;
+    }
+    if low.starts_with("mag_saiga") {
+        Some("12ga")
+    } else if low.starts_with("mag_mkii") || low.starts_with("mag_ruger1022") {
+        Some("22")
+    } else if low.starts_with("mag_fal")
+        || low.starts_with("mag_cz550")
+        || low.starts_with("mag_m14")
+        || low.starts_with("mag_scarh")
+        || low.starts_with("mag_leeenfield")
+    {
+        Some("308")
+    } else if low.starts_with("mag_deagle") {
+        Some("357")
+    } else if low.starts_with("mag_ij70")
+        || low.starts_with("mag_cz61")
+        || low.starts_with("mag_pm73")
+    {
+        Some("380")
+    } else if low.starts_with("mag_1911")
+        || low.starts_with("mag_fnx45")
+        || low.starts_with("mag_ump")
+    {
+        Some("45acp")
+    } else if low.starts_with("mag_ak74") || low.starts_with("mag_ssg82") {
+        Some("545x39")
+    } else if low.starts_with("mag_stanag")
+        || low.starts_with("mag_cmag")
+        || low.starts_with("mag_ak101")
+        || low.starts_with("mag_aug")
+        || low.starts_with("mag_famas")
+        || low.starts_with("mag_scout")
+        || low.starts_with("mag_pioneer")
+        || low.starts_with("mag_scarl")
+        || low.starts_with("mag_m249")
+    {
+        Some("556x45")
+    } else if low.starts_with("mag_akm")
+        || low.starts_with("mag_cz527")
+        || low.starts_with("mag_cr527")
+        || low.starts_with("clip_762x39")
+    {
+        Some("762x39")
+    } else if low.starts_with("mag_svd")
+        || low.starts_with("mag_sv98")
+        || low.starts_with("mag_mp18")
+        || low.starts_with("clip_762x54")
+    {
+        Some("762x54")
+    } else if low.starts_with("mag_glock")
+        || low.starts_with("mag_cz75")
+        || low.starts_with("mag_cr75")
+        || low.starts_with("mag_mp5")
+        || low.starts_with("mag_p1")
+        || low.starts_with("mag_luger")
+        || low.starts_with("mag_pp19")
+        || low.starts_with("mag_bizon")
+    {
+        Some("9x19")
+    } else if low.starts_with("mag_vss")
+        || low.starts_with("mag_val")
+        || low.starts_with("mag_vikhr")
+    {
+        Some("9x39")
+    } else {
+        None
+    }
+}
+
+/// Normalized caliber tag for firearms (`Weapon_Base`).
+pub fn weapon_caliber_tag(classname: &str) -> Option<&'static str> {
+    let low = classname.trim().to_ascii_lowercase();
+    if low.contains("saiga")
+        || low.contains("vaiga")
+        || low.contains("mp133")
+        || low.contains("bk133")
+        || low.contains("izh43")
+        || low.contains("bk43")
+        || low.contains("r12")
+    {
+        Some("12ga")
+    } else if low.contains("mkii") || low.contains("amphibia") || low.contains("ruger1022") {
+        Some("22")
+    } else if low.contains("fal")
+        || low.contains("lar")
+        || low.contains("cz550")
+        || low.contains("savannah")
+        || low.contains("winchester")
+        || low.contains("tundra")
+        || low.contains("blaze")
+        || low.contains("b95")
+        || low.contains("m14")
+        || low.contains("scarh")
+        || low.contains("longhorn")
+    {
+        Some("308")
+    } else if low.contains("deagle")
+        || low.contains("magnum")
+        || low.contains("revolver")
+        || low.contains("repeater")
+    {
+        Some("357")
+    } else if low.contains("ij70")
+        || low.contains("makarov")
+        || low.contains("cz61")
+        || low.contains("pm73")
+    {
+        Some("380")
+    } else if low.contains("1911")
+        || low.contains("fnx")
+        || low.contains("ump")
+        || low.contains("derringer")
+    {
+        Some("45acp")
+    } else if low.contains("ak74") || low.contains("aks74u") || low.contains("ssg82") {
+        Some("545x39")
+    } else if low.contains("m4a1")
+        || low.contains("m16")
+        || low.contains("aug")
+        || low.contains("ak101")
+        || low.contains("famas")
+        || low.contains("pioneer")
+        || low.contains("scout")
+        || low.contains("scarl")
+        || low.contains("m249")
+    {
+        Some("556x45")
+    } else if low.contains("akm")
+        || low.contains("sks")
+        || low.contains("cr527")
+        || low.contains("cz527")
+    {
+        Some("762x39")
+    } else if low.contains("svd")
+        || low.contains("sv98")
+        || low.contains("mosin")
+        || low.contains("mp18")
+        || low.contains("izh18")
+    {
+        Some("762x54")
+    } else if low.contains("glock")
+        || low.contains("cz75")
+        || low.contains("cr75")
+        || low.contains("mp5")
+        || low.contains("p1")
+        || low.contains("luger")
+        || low.contains("pp19")
+        || low.contains("bizon")
+    {
+        Some("9x19")
+    } else if low.contains("vss") || low.contains("asval") || low.contains("vikhr") {
+        Some("9x39")
+    } else if low.contains("crossbow") {
+        Some("bolt")
+    } else if low.contains("flaregun") {
+        Some("flare")
+    } else if low.contains("m79") {
+        Some("40mm")
+    } else {
+        None
+    }
+}
+
+/// Default loose `Ammo_*` classname produced when emptying a magazine (`ActionEmptyMagazine`).
+pub fn loose_ammo_for_magazine(mag_classname: &str) -> Option<&'static str> {
+    match magazine_caliber_tag(mag_classname)? {
+        "12ga" => Some("Ammo_12gaPellets"),
+        "22" => Some("Ammo_22"),
+        "308" => Some("Ammo_308Win"),
+        "357" => Some("Ammo_357"),
+        "380" => Some("Ammo_380"),
+        "45acp" => Some("Ammo_45ACP"),
+        "545x39" => Some("Ammo_545x39"),
+        "556x45" => Some("Ammo_556x45"),
+        "762x39" => Some("Ammo_762x39"),
+        "762x54" => Some("Ammo_762x54"),
+        "9x19" => Some("Ammo_9x19"),
+        "9x39" => Some("Ammo_9x39"),
+        _ => None,
+    }
+}
+
+/// Maximum loose stack size for a `Ammo_*` classname.
+pub fn ammo_stack_max(ammo_classname: &str) -> u16 {
+    match ammo_caliber_tag(ammo_classname) {
+        Some("12ga") => 10,
+        Some("22") => 50,
+        Some("380") => 35,
+        Some("45acp" | "9x19") => 25,
+        Some("308" | "357" | "545x39" | "556x45" | "762x39" | "762x54" | "9x39") => 20,
+        Some("bolt" | "flare") => 5,
+        Some("40mm") => 1,
+        _ => 20,
+    }
+}
+
+/// Returns `true` when loose `ammo_classname` can be loaded into `mag_classname`.
+pub fn ammo_compatible_with_magazine(ammo_classname: &str, mag_classname: &str) -> bool {
+    match (ammo_caliber_tag(ammo_classname), magazine_caliber_tag(mag_classname)) {
+        (Some(a), Some(m)) => a == m,
+        _ => false,
+    }
+}
+
+/// Returns `true` when loose `ammo_classname` can be chambered/loaded into `weapon_classname`.
+pub fn weapon_compatible_with_ammo(weapon_classname: &str, ammo_classname: &str) -> bool {
+    match (weapon_caliber_tag(weapon_classname), ammo_caliber_tag(ammo_classname)) {
+        (Some(w), Some(a)) => w == a,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `mag_classname` fits `weapon_classname`.
+pub fn weapon_compatible_with_magazine(weapon_classname: &str, mag_classname: &str) -> bool {
+    let w_low = weapon_classname.trim().to_ascii_lowercase();
+    let m_low = mag_classname.trim().to_ascii_lowercase();
+    if !(m_low.starts_with("mag_") || m_low.starts_with("clip_")) {
+        return false;
+    }
+    if w_low.contains("m4a1") || w_low.contains("m16") || w_low.contains("famas")
+        || w_low.contains("scarl")
+    {
+        return m_low.starts_with("mag_stanag")
+            || m_low.starts_with("mag_cmag")
+            || m_low.starts_with("mag_famas");
+    }
+    if w_low.contains("aug") {
+        return m_low.starts_with("mag_aug")
+            || m_low.starts_with("mag_stanag")
+            || m_low.starts_with("mag_cmag");
+    }
+    if w_low.contains("ak101") {
+        return m_low.starts_with("mag_ak101");
+    }
+    if w_low.contains("pioneer") || w_low.contains("scout") {
+        return m_low.starts_with("mag_scout")
+            || m_low.starts_with("mag_pioneer")
+            || m_low.starts_with("mag_stanag")
+            || m_low.starts_with("mag_cmag");
+    }
+    if w_low.contains("ak74") || w_low.contains("aks74u") {
+        return m_low.starts_with("mag_ak74");
+    }
+    if w_low.contains("ssg82") {
+        return m_low.starts_with("mag_ssg82");
+    }
+    if w_low.contains("akm") {
+        return m_low.starts_with("mag_akm");
+    }
+    if w_low.contains("cr527") || w_low.contains("cz527") {
+        return m_low.starts_with("mag_cz527") || m_low.starts_with("mag_cr527");
+    }
+    if w_low.contains("cz550") || w_low.contains("savannah") {
+        return m_low.starts_with("mag_cz550");
+    }
+    if w_low.contains("fal") || w_low.contains("lar") {
+        return m_low.starts_with("mag_fal");
+    }
+    if w_low.contains("svd") {
+        return m_low.starts_with("mag_svd");
+    }
+    if w_low.contains("sv98") {
+        return m_low.starts_with("mag_sv98");
+    }
+    if w_low.contains("saiga") || w_low.contains("vaiga") {
+        return m_low.starts_with("mag_saiga");
+    }
+    match (weapon_caliber_tag(weapon_classname), magazine_caliber_tag(mag_classname)) {
+        (Some(w), Some(m)) => w == m,
+        _ => false,
     }
 }
 
@@ -2664,5 +3061,75 @@ mod tests {
         let out = resolve_hit_against_player(&mut vitals, &mut armor, &req);
         assert_eq!(out.armor_mitigation, 0.0);
         assert!(out.remaining_health.is_finite() && out.remaining_health > 0.0);
+    }
+
+    #[test]
+    fn manual_action_external_mag_cycling_and_ammo_box_helpers() {
+        for rifle in ["CR527", "CZ527", "CZ550", "SSG82", "Pioneer", "Scout", "SV98"] {
+            let mut w = WeaponRuntimeState::new(rifle, false);
+            assert!(!w.spec().auto_cycles_action, "{rifle} must be manual action");
+            assert_eq!(w.spec().internal_mag_capacity, 0, "{rifle} uses external mag");
+
+            let mut mag_ammo = 5u16;
+            let attach = w.apply_weapon_action(AT_WPN_ATTACH_MAGAZINE, Some(0x1111), Some(&mut mag_ammo));
+            assert!(attach.accepted && w.has_live_round());
+            assert_eq!(mag_ammo, 4);
+
+            // Firing ejects/spends the chambered round and leaves chamber_fired_out = true.
+            let shot = w.try_fire(1_000, Some(&mut mag_ammo), 77);
+            assert!(shot.fired);
+            assert!(!w.has_live_round());
+            assert!(w.chamber_fired_out);
+            assert_eq!(mag_ammo, 4);
+
+            // Mechanism remote event cycles next round from attached magazine.
+            w.apply_remote_event_with_mag(
+                WeaponRemoteEventKind::Mechanism as i32,
+                Some(0x1111),
+                Some(&mut mag_ammo),
+            );
+            assert!(w.has_live_round(), "{rifle} must chamber next round on Mechanism");
+            assert!(!w.chamber_fired_out);
+            assert_eq!(mag_ammo, 3);
+        }
+
+        // Empty magazine leaves chamber empty on Mechanism.
+        let mut ssg = WeaponRuntimeState::new("SSG82", false);
+        let mut one = 1u16;
+        assert!(ssg.apply_weapon_action(AT_WPN_ATTACH_MAGAZINE, Some(0x2222), Some(&mut one)).accepted);
+        assert_eq!(one, 0);
+        assert!(ssg.try_fire(1_000, Some(&mut one), 1).fired);
+        ssg.apply_remote_event_with_mag(WeaponRemoteEventKind::Mechanism as i32, Some(0x2222), Some(&mut one));
+        assert!(!ssg.has_live_round());
+
+        // Ammo box unpack and magazine/ammo compatibility checks.
+        let box_556 = unpack_ammo_box("AmmoBox_556x45_20Rnd").unwrap();
+        assert_eq!(box_556.ammo_classname, "Ammo_556x45");
+        assert_eq!(box_556.count, 20);
+        assert!(ammo_compatible_with_magazine("Ammo_556x45", "Mag_STANAG_30Rnd"));
+        assert!(!ammo_compatible_with_magazine("Ammo_762x39", "Mag_STANAG_30Rnd"));
+        assert_eq!(loose_ammo_for_magazine("Mag_CZ550_10Rnd"), Some("Ammo_308Win"));
+        assert!(weapon_compatible_with_magazine("CZ550", "Mag_CZ550_10Rnd"));
+        assert!(!weapon_compatible_with_magazine("CZ550", "Mag_STANAG_30Rnd"));
+
+        // Mag_Bizon_64Rnd (9x19) and Mag_Pioneer_5Rnd (5.56x45) compatibility + loose ammo.
+        assert_eq!(magazine_caliber_tag("Mag_Bizon_64Rnd"), Some("9x19"));
+        assert_eq!(magazine_caliber_tag("Mag_Pioneer_5Rnd"), Some("556x45"));
+        assert_eq!(loose_ammo_for_magazine("Mag_Bizon_64Rnd"), Some("Ammo_9x19"));
+        assert_eq!(loose_ammo_for_magazine("Mag_Pioneer_5Rnd"), Some("Ammo_556x45"));
+        assert!(ammo_compatible_with_magazine("Ammo_9x19", "Mag_Bizon_64Rnd"));
+        assert!(ammo_compatible_with_magazine("Ammo_556x45", "Mag_Pioneer_5Rnd"));
+        assert!(weapon_compatible_with_magazine("Bizon", "Mag_Bizon_64Rnd"));
+        assert!(weapon_compatible_with_magazine("Pioneer", "Mag_Pioneer_5Rnd"));
+
+        // AT_WPN_EJECT_BULLET must NOT burn mag ammo when a live round is already chambered.
+        let mut live_rifle = WeaponRuntimeState::new("CZ550", false);
+        let mut rifle_mag = 5u16;
+        assert!(live_rifle.apply_weapon_action(AT_WPN_ATTACH_MAGAZINE, Some(0x3333), Some(&mut rifle_mag)).accepted);
+        assert_eq!(rifle_mag, 4);
+        assert!(live_rifle.has_live_round());
+        assert!(!live_rifle.apply_weapon_action(AT_WPN_EJECT_BULLET, None, Some(&mut rifle_mag)).accepted);
+        assert_eq!(rifle_mag, 4, "live chamber must not burn magazine ammo on AT_WPN_EJECT_BULLET");
+        assert!(live_rifle.has_live_round());
     }
 }

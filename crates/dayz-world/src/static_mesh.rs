@@ -120,7 +120,7 @@ fn sweep(tri: Triangle, origin: Point, delta: Point, half: Point) -> Option<f32>
         let (t1, t2) = (lo / speed, hi / speed);
         enter = enter.max(t1.min(t2));
         exit = exit.min(t1.max(t2));
-        enter <= exit && exit >= 0.
+        enter <= exit + 1e-4 && exit >= -1e-4
     };
     if !overlaps(normal) {
         return None;
@@ -176,5 +176,33 @@ mod native {
         fn drop(&mut self) {
             unsafe { dz_mesh_free(self.0.as_ptr()) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_cast_hits_diagonal_seam_and_edge_without_1ulp_dropout() {
+        // Two triangles forming a vertical 1x1 wall at z = 0 (seam along diagonal (0,0)-(1,1)).
+        let part = Part::new(
+            None,
+            vec![
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+                [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            ],
+        )
+        .unwrap();
+        // Ray piercing right through the shared diagonal seam and exact edge at non-power-of-two offset.
+        assert!(
+            part.cast([0.3, 0.3, 1.3], [0.3, 0.3, -0.7], IDENTITY, [0.0; 3])
+                .is_some(),
+            "diagonal seam ray must not drop due to 1-ULP rounding"
+        );
+        assert!(
+            part.cast([0.5, 0.9, 1.1], [0.5, 0.9, -0.9], IDENTITY, [0.0; 3])
+                .is_some()
+        );
     }
 }

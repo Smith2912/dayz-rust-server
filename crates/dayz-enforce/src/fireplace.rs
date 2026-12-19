@@ -114,6 +114,25 @@ impl FireplaceState {
         }
     }
 
+    pub fn new_indoor(entity_oid: u64, position: [f32; 3], is_oven: bool) -> Self {
+        Self {
+            entity_oid,
+            position,
+            is_burning: false,
+            has_ashes: false,
+            is_oven,
+            has_stone_circle: false,
+            roof_above: true,
+            no_ignite: false,
+            fire_state: FireplaceFireState::NoFire,
+            fuel_energy: 0.0,
+            kindling_energy: 0.0,
+            temperature_c: 20.0,
+            wetness01: 0.0,
+            cooking_slots: Vec::new(),
+        }
+    }
+
     pub fn add_consumable(&mut self, classname: &str, count: u16) -> bool {
         let low = classname.trim().to_ascii_lowercase();
         let (pool, per_unit, capacity) = match low.as_str() {
@@ -437,5 +456,20 @@ mod tests {
         assert_eq!(fp.cooking_slots[2].stage, FoodStageType::Dried);
         assert_eq!(fp.cooking_slots[3].stage, FoodStageType::Rotten);
         assert_eq!(fp.radial_warmth_and_drying(0.), (0., 0.));
+    }
+
+    #[test]
+    fn indoor_fireplace_and_oven_resist_storm_rain_and_wind() {
+        for is_oven in [false, true] {
+            let mut fp = FireplaceState::new_indoor(77, [6500.0, 15.0, 2500.0], is_oven);
+            assert!(fp.roof_above);
+            assert_eq!(fp.is_oven, is_oven);
+            assert!(fp.add_consumable("Rag", 1));
+            assert!(fp.add_consumable("Firewood", 1));
+            fp.try_ignite(true, 1.0, 1.0).expect("indoor fire resists storm");
+            let out = fp.tick(30.0, 1.0, 5.0);
+            assert!(!out.extinguished_by_rain);
+            assert!(fp.is_burning);
+        }
     }
 }

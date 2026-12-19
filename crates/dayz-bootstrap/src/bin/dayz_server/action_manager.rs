@@ -177,10 +177,10 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 17, ascii_id: 17, name: "ActionTurnOnTransmitter", category: ActionCategory::TurnOnInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 18, ascii_id: 18, name: "ActionTurnOffTransmitter", category: ActionCategory::TurnOffInHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 19, ascii_id: 19, name: "ActionPlaceFireplaceIndoor", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 20, ascii_id: 20, name: "ActionPlaceOvenIndoor", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 20, ascii_id: 20, name: "ActionPlaceOvenIndoor", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 21, ascii_id: 21, name: "ActionCreateIndoorFireplace", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 22, ascii_id: 22, name: "ActionCreateGreenhouseGardenPlot", category: ActionCategory::Field, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 23, ascii_id: 23, name: "ActionCreateIndoorOven", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 23, ascii_id: 23, name: "ActionCreateIndoorOven", category: ActionCategory::PlaceFireplace, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 24, ascii_id: 24, name: "ActionAttach", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 25, ascii_id: 25, name: "ActionAttachOnProxy", category: ActionCategory::GenericSingleUse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 26, ascii_id: 26, name: "ActionAttachOnTrap", category: ActionCategory::Field, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
@@ -356,9 +356,9 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 196, ascii_id: 196, name: "ActionViewOptics", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
     ActionMeta { ci_id: 197, ascii_id: 197, name: "ActionToggleNVMode", category: ActionCategory::Field, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
     ActionMeta { ci_id: 198, ascii_id: 198, name: "ActionViewBinoculars", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
-    ActionMeta { ci_id: 199, ascii_id: 199, name: "ActionFoldBaseBuildingObject", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
-    ActionMeta { ci_id: 200, ascii_id: 200, name: "ActionMountBarbedWire", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
-    ActionMeta { ci_id: 201, ascii_id: 201, name: "ActionUnmountBarbedWire", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 199, ascii_id: 199, name: "ActionFoldBaseBuildingObject", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 200, ascii_id: 200, name: "ActionMountBarbedWire", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 201, ascii_id: 201, name: "ActionUnmountBarbedWire", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
     ActionMeta { ci_id: 202, ascii_id: 202, name: "ActionDialCombinationLock", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 1200  },
     ActionMeta { ci_id: 203, ascii_id: 203, name: "ActionDialCombinationLockOnTarget", category: ActionCategory::ComboLockDial, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 1200  },
     ActionMeta { ci_id: 204, ascii_id: 204, name: "ActionFillCoolant", category: ActionCategory::VehicleFillFluid, use_main_item: true, has_target: true, use_proxies: true, use_ack: true, default_duration_ms: 2500  },
@@ -445,9 +445,9 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 285, ascii_id: 285, name: "ActionCheckPulseTarget", category: ActionCategory::CheckPulse, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 286, ascii_id: 286, name: "ActionUnpin", category: ActionCategory::UnpinOrArmExplosive, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 287, ascii_id: 287, name: "ActionPin", category: ActionCategory::PinExplosive, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 288, ascii_id: 288, name: "ActionRaiseFlag", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 289, ascii_id: 289, name: "ActionLowerFlag", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 290, ascii_id: 290, name: "ActionDeconstructShelter", category: ActionCategory::GenericInteract, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 288, ascii_id: 288, name: "ActionRaiseFlag", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 289, ascii_id: 289, name: "ActionLowerFlag", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 290, ascii_id: 290, name: "ActionDeconstructShelter", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 291, ascii_id: 291, name: "ActionDetachFromTarget", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 292, ascii_id: 292, name: "ActionDetachFromTarget_SpecificSlot_WoodenLogs", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 293, ascii_id: 293, name: "ActionDetachFromTarget_SpecificSlot_WoodenPlanks", category: ActionCategory::GenericInteract, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
@@ -754,7 +754,9 @@ pub(super) fn parse_action_start_params(entry: &[u8]) -> Option<StandardActionSt
             {
                 let (recipe_id, part_type) = match m.category {
                     ActionCategory::Craft if !r.is_empty() => (r.read_int().ok(), None),
-                    ActionCategory::BuildOrDismantle if !r.is_empty() => {
+                    ActionCategory::BuildOrDismantle | ActionCategory::VehicleRepair
+                        if !r.is_empty() =>
+                    {
                         (None, r.read_string().ok())
                     }
                     _ => (None, None),
@@ -1882,6 +1884,10 @@ pub(super) enum ResolvedActionKind {
     BuildOrDismantle { is_dismantle: bool },
     RepairItem,
     FirearmAction,
+    LoadMagazine,
+    EmptyMagazine,
+    UnpackBox,
+    CombatTrapAction,
     Splint,
     Restrain,
     Unrestrain,
@@ -1902,6 +1908,7 @@ pub(super) enum ResolvedActionKind {
     OpenItem,
     ToggleBarrel { want_open: bool, is_holes: bool },
     ToggleEnergyItem { turn_on: bool },
+    GroundTransmitter { action_id: i32 },
     ArmExplosive,
     DisarmExplosive,
     NoOpAccepted,
@@ -1944,9 +1951,46 @@ impl PlayerActionState {
         let static_target = is_static_wrp_bit63(target_oid);
 
         let fire_target = target_classname.is_some_and(|c| {
-            c.eq_ignore_ascii_case("Fireplace") || starts_with_ascii_icase(c, b"barrelholes_")
+            c.eq_ignore_ascii_case("Fireplace") || c.eq_ignore_ascii_case("FireplaceIndoor") || c.eq_ignore_ascii_case("OvenIndoor") || starts_with_ascii_icase(c, b"barrelholes_")
+        });
+        let is_combat_trap_name = |c: &str| -> bool {
+            let low = c.trim().to_ascii_lowercase();
+            if low.contains("snare") || low.contains("fish") {
+                return false;
+            }
+            low.contains("beartrap")
+                || low.contains("landmine")
+                || low.contains("tripwire")
+        };
+        let is_combat_explosive_name = |c: &str| -> bool {
+            let low = c.trim().to_ascii_lowercase();
+            low.contains("claymore")
+                || low == "plastic_explosive"
+                || low == "improvisedexplosive"
+        };
+        let is_combat_deploy_item = main_item_classname
+            .is_some_and(|c| is_combat_trap_name(c) || is_combat_explosive_name(c));
+        let is_combat_trap_target = target_classname.is_some_and(is_combat_trap_name);
+        let is_tripwire_or_explosive_target = target_classname.is_some_and(|c| {
+            let low = c.trim().to_ascii_lowercase();
+            low.contains("tripwire") || is_combat_explosive_name(c)
         });
         let kind = match category {
+            _ if matches!(payload.action_id, 41 | 42 | 58 | 60 | 61 | 235) => {
+                ResolvedActionKind::CombatTrapAction
+            }
+            _ if matches!(payload.action_id, 79 | 80 | 81) && is_combat_deploy_item => {
+                ResolvedActionKind::CombatTrapAction
+            }
+            _ if payload.action_id == 193 && is_combat_trap_target => {
+                ResolvedActionKind::CombatTrapAction
+            }
+            _ if matches!(payload.action_id, 24 | 25 | 26 | 326) && is_tripwire_or_explosive_target => {
+                ResolvedActionKind::CombatTrapAction
+            }
+            _ if payload.action_id == 152 => ResolvedActionKind::LoadMagazine,
+            _ if payload.action_id == 153 => ResolvedActionKind::EmptyMagazine,
+            _ if payload.action_id == 172 => ResolvedActionKind::UnpackBox,
             Some(ActionCategory::GenericSingleUse)
                 if fire_target && matches!(payload.action_id, 24 | 25 | 35) =>
             {
@@ -2015,7 +2059,7 @@ impl PlayerActionState {
                 recipe_id: payload.recipe_id,
             },
             Some(ActionCategory::BuildOrDismantle) => ResolvedActionKind::BuildOrDismantle {
-                is_dismantle: matches!(payload.action_id, 156 | 157 | 183 | 185 | 258 | 290),
+                is_dismantle: matches!(payload.action_id, 156 | 157 | 183 | 185 | 201 | 258 | 290),
             },
             Some(ActionCategory::RepairItem) => ResolvedActionKind::RepairItem,
             Some(ActionCategory::FirearmAction) => ResolvedActionKind::FirearmAction,
@@ -2051,6 +2095,13 @@ impl PlayerActionState {
                 action_id: payload.action_id,
             },
             Some(ActionCategory::OpenItem) => ResolvedActionKind::OpenItem,
+            Some(ActionCategory::GenericInteract)
+                if matches!(payload.action_id, 254..=256) =>
+            {
+                ResolvedActionKind::GroundTransmitter {
+                    action_id: payload.action_id,
+                }
+            }
             Some(ActionCategory::GenericInteract)
                 if matches!(payload.action_id, 259 | 260 | 261 | 262) =>
             {
@@ -2094,6 +2145,10 @@ impl PlayerActionState {
                     | ResolvedActionKind::CookOnStick
                     | ResolvedActionKind::BuildOrDismantle { .. }
                     | ResolvedActionKind::RepairItem
+                    | ResolvedActionKind::LoadMagazine
+                    | ResolvedActionKind::EmptyMagazine
+                    | ResolvedActionKind::UnpackBox
+                    | ResolvedActionKind::CombatTrapAction
                     | ResolvedActionKind::Splint
                     | ResolvedActionKind::Restrain
                     | ResolvedActionKind::Unrestrain
@@ -2740,9 +2795,26 @@ mod tests {
         assert_eq!(st.resolve_start(&base(24), Some("Rag"), Some("Fireplace"), 0), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(133), Some("Matchbox"), Some("Fireplace"), 0), ResolvedActionKind::IgniteFireplace);
         assert_eq!(st.end_or_interrupt(), Some(ResolvedActionKind::IgniteFireplace));
+        assert_eq!(st.resolve_start(&base(133), Some("Matchbox"), Some("FireplaceIndoor"), 0), ResolvedActionKind::IgniteFireplace);
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(133), Some("Matchbox"), Some("OvenIndoor"), 0), ResolvedActionKind::IgniteFireplace);
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(24), Some("Firewood"), Some("FireplaceIndoor"), 0), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(24), Some("Firewood"), Some("OvenIndoor"), 0), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(19), None, None, 100), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(21), None, None, 110), ResolvedActionKind::PlaceFireplace);
         assert_eq!(st.resolve_start(&base(43), None, None, 120), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(20), None, None, 121), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(23), None, None, 122), ResolvedActionKind::PlaceFireplace);
+        assert_eq!(st.resolve_start(&base(199), None, None, 123), ResolvedActionKind::BuildOrDismantle { is_dismantle: false });
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(200), None, None, 124), ResolvedActionKind::BuildOrDismantle { is_dismantle: false });
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(201), None, None, 125), ResolvedActionKind::BuildOrDismantle { is_dismantle: true });
+        let _ = st.end_or_interrupt();
+        assert_eq!(st.resolve_start(&base(288), None, None, 126), ResolvedActionKind::BuildOrDismantle { is_dismantle: false });
+        assert_eq!(st.resolve_start(&base(289), None, None, 127), ResolvedActionKind::BuildOrDismantle { is_dismantle: false });
+        assert_eq!(st.resolve_start(&base(290), None, None, 128), ResolvedActionKind::BuildOrDismantle { is_dismantle: true });
         assert!(matches!(
             st.resolve_start(&base(111), Some("BakedBeansCan_Opened"), None, 130),
             ResolvedActionKind::ForceFeedTarget(ConsumableEffect::Eat { .. })

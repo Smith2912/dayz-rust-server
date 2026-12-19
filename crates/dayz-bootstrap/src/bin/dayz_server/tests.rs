@@ -22787,3 +22787,270 @@ fn door_failure_logging_persists_past_200_toggles_and_interact_building_routes_d
     drop(coord);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn update_dayz_player_disconnects_immediately_on_nan_and_infinity() {
+    use dayz_config::{
+        beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs,
+    };
+    use dayz_enforce::{
+        storage_file::AsyncFilePlayersDb, world_storage::AsyncWorldObjectStore,
+    };
+    use dayz_world::{
+        replication_wire::{ReplicationMessage, UpdateDayZPlayerMsg},
+        wire_codec::encode_dayz_player_update_state_array,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let root = diagnostic_report_case();
+    let mission_dir = root.join("mpmissions").join("dayzOffline.chernarusplus");
+    let persistence_dir = root.join("storage_1");
+    std::fs::create_dir_all(&mission_dir).unwrap();
+    std::fs::create_dir_all(&persistence_dir).unwrap();
+    std::fs::write(
+        mission_dir.join("cfgplayerspawnpoints.xml"),
+        FALLBACK_CHERNARUS_SPAWN_XML,
+    )
+    .unwrap();
+    std::fs::write(mission_dir.join("types.xml"), "<types/>").unwrap();
+    std::fs::write(
+        root.join("serverDZ.cfg"),
+        "hostname=\"NonFiniteKick\"; maxPlayers=8; verifySignatures=0; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+    )
+    .unwrap();
+
+    let cfg = DedicatedServerConfig::load_from_server_root(
+        &root,
+        DedicatedCliArgs {
+            config_path: Some(root.join("serverDZ.cfg")),
+            persistence_dir: Some(persistence_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let players_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+    let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+    let mut coord = super::stage4::Stage4Coordinator::from_dedicated_config_live(
+        &cfg,
+        Some(&root),
+        players_db,
+        world_store,
+        false,
+    );
+    coord.anti_cheat_enabled = true;
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_srv_addr, mut input, sp, _tx_log, peers) =
+        spawn_paired_multi_peers(2, 38260, &mut coord, &journal);
+
+    // Peer 0 sends raw wire f32::NAN in UpdateDayZPlayer -> must disconnect immediately
+    // (not masked by constrain_step).
+    let sess0 = peers[0].session;
+    let oid0 = coord.sessions[&sess0].world_object_id.unwrap();
+    let pos0 = coord.sessions[&sess0].spawn_pos;
+    let mut nan_state = encode_dayz_player_update_state_array(pos0, [0.0, 0.0, 0.0, 1.0]);
+    nan_state[2..6].copy_from_slice(&f32::NAN.to_le_bytes());
+    let nan_pkt = ReplicationMessage::UpdateDayZPlayer(UpdateDayZPlayerMsg {
+        object_id: oid0,
+        update_state: Some(nan_state.to_vec()),
+        input_for_remotes: None,
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(&mut input, sess0, peers[0].source, &nan_pkt, &journal);
+    assert!(
+        !coord.sessions.contains_key(&sess0),
+        "UpdateDayZPlayer with f32::NAN must disconnect immediately"
+    );
+
+    // Peer 1 sends raw wire f32::INFINITY in UpdateDayZPlayer -> must disconnect immediately.
+    let sess1 = peers[1].session;
+    let oid1 = coord.sessions[&sess1].world_object_id.unwrap();
+    let pos1 = coord.sessions[&sess1].spawn_pos;
+    let mut inf_state = encode_dayz_player_update_state_array(pos1, [0.0, 0.0, 0.0, 1.0]);
+    inf_state[10..14].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    let inf_pkt = ReplicationMessage::UpdateDayZPlayer(UpdateDayZPlayerMsg {
+        object_id: oid1,
+        update_state: Some(inf_state.to_vec()),
+        input_for_remotes: None,
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(&mut input, sess1, peers[1].source, &inf_pkt, &journal);
+    assert!(
+        !coord.sessions.contains_key(&sess1),
+        "UpdateDayZPlayer with f32::INFINITY must disconnect immediately"
+    );
+
+    let kick_events = journal
+        .borrow()
+        .iter()
+        .filter(|ev| ev.stage == "anticheat_movement_kicked")
+        .count();
+    assert_eq!(kick_events, 2, "expected 2 non-finite movement kick events");
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn infected_los_09m_cover_blocks_prone_near_and_crouch_midpoint_while_open_flat_hits() {
+    use dayz_config::{
+        beta_config::DedicatedServerConfig, cli_compat::DedicatedCliArgs,
+    };
+    use dayz_enforce::{
+        player_sim::PlayerStance,
+        storage_file::AsyncFilePlayersDb,
+        world_storage::AsyncWorldObjectStore,
+    };
+    use dayz_world::{
+        StaticBuildingCollider, StaticBuildingColliderIndex,
+        creature_ai::CreatureKind,
+        entity::{EntityKind, NetworkObjectSpec},
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let root = diagnostic_report_case();
+    let mission_dir = root.join("mpmissions").join("dayzOffline.chernarusplus");
+    let persistence_dir = root.join("storage_1");
+    std::fs::create_dir_all(&mission_dir).unwrap();
+    std::fs::create_dir_all(&persistence_dir).unwrap();
+    std::fs::write(
+        mission_dir.join("cfgplayerspawnpoints.xml"),
+        FALLBACK_CHERNARUS_SPAWN_XML,
+    )
+    .unwrap();
+    std::fs::write(mission_dir.join("types.xml"), "<types/>").unwrap();
+    std::fs::write(
+        root.join("serverDZ.cfg"),
+        "hostname=\"Cover09m\"; maxPlayers=8; verifySignatures=0; class Missions { class DayZ { template=\"dayzOffline.chernarusplus\"; }; };",
+    )
+    .unwrap();
+
+    let cfg = DedicatedServerConfig::load_from_server_root(
+        &root,
+        DedicatedCliArgs {
+            config_path: Some(root.join("serverDZ.cfg")),
+            persistence_dir: Some(persistence_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let players_db = AsyncFilePlayersDb::open(&persistence_dir).unwrap();
+    let world_store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+    let mut coord = super::stage4::Stage4Coordinator::from_dedicated_config_live(
+        &cfg,
+        Some(&root),
+        players_db,
+        world_store,
+        false,
+    );
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let (_srv_addr, mut input, sp, _tx_log, peers) =
+        spawn_paired_multi_peers(1, 38270, &mut coord, &journal);
+    let sess0 = peers[0].session;
+    let uid0 = peers[0].uid.clone();
+    let dpnid0 = coord.sessions[&sess0].dpnid.max(1) as u32;
+    let p0_pos = coord.enforce_mission.player_sim(&uid0).unwrap().position;
+
+    let z_pos = [p0_pos.x, p0_pos.y, p0_pos.z + 1.4];
+    let cid = coord
+        .creature_ai
+        .spawn_agent(CreatureKind::Infected, "ZmbM_PatrolNormal_Autumn", z_pos, 10.0, None)
+        .unwrap();
+    let net_id = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::DayZCreature,
+                shape: "ZmbM_PatrolNormal_Autumn".to_owned(),
+                position: z_pos,
+                orientation: super::stage5::yaw_to_mat3(std::f32::consts::PI),
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            coord.elapsed_ms(),
+        )
+        .unwrap();
+    let obj_id = coord.world_runtime.registry().get(net_id).unwrap().object_id;
+    coord.creature_ai.bind_net_id(cid, net_id);
+    coord.creature_by_object_id.insert(obj_id, cid);
+    coord.creature_by_net_id.insert(net_id, cid);
+    coord.creature_bindings.insert(cid, (net_id, obj_id));
+    coord.tick_world(&mut input, 10, &journal);
+    coord.session_creature_synced.entry(sess0).or_default().insert(cid);
+    coord.sessions.get_mut(&sess0).unwrap().spawn_protected_until_ms = 0;
+    let _ = coord
+        .creature_ai
+        .apply_damage_with_attacker(cid, 1.0, Some(u64::from(dpnid0)));
+
+    // 1. 0.9m cover near zombie (z + 0.85..1.05): Prone (0.25m core ray) is blocked.
+    coord.static_building_colliders = StaticBuildingColliderIndex::from_solid_boxes(vec![
+        StaticBuildingCollider {
+            building_oid: 0x8004_0000_9999_0011,
+            min: [p0_pos.x - 10.0, p0_pos.y - 0.5, p0_pos.z + 0.85],
+            max: [p0_pos.x + 10.0, p0_pos.y + 0.90, p0_pos.z + 1.05],
+        },
+    ]);
+    coord.enforce_mission.player_sim_mut(&uid0).unwrap().stance = PlayerStance::Prone;
+    coord.enforce_mission.player_sim_mut(&uid0).unwrap().vitals.health = 100.0;
+    let los_before_prone = coord.infected_los_log_count;
+    for i in 0..40 {
+        let t = coord.elapsed_ms() + (i + 1) * 50;
+        coord.step_creature_ai(&mut input, t, 0.05, &journal);
+    }
+    assert_eq!(
+        coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health,
+        100.0,
+        "prone player behind 0.9m near cover must not take melee hit"
+    );
+    assert!(coord.infected_los_log_count > los_before_prone);
+
+    // 2. 0.9m cover at midpoint (z + 0.50..0.90): Crouch (0.50m core ray) is blocked.
+    coord.static_building_colliders = StaticBuildingColliderIndex::from_solid_boxes(vec![
+        StaticBuildingCollider {
+            building_oid: 0x8004_0000_9999_0012,
+            min: [p0_pos.x - 10.0, p0_pos.y - 0.5, p0_pos.z + 0.50],
+            max: [p0_pos.x + 10.0, p0_pos.y + 0.90, p0_pos.z + 0.90],
+        },
+    ]);
+    coord.enforce_mission.player_sim_mut(&uid0).unwrap().stance = PlayerStance::Crouch;
+    coord.enforce_mission.player_sim_mut(&uid0).unwrap().vitals.health = 100.0;
+    let los_before_crouch = coord.infected_los_log_count;
+    for i in 0..40 {
+        let t = coord.elapsed_ms() + (i + 1) * 50;
+        coord.step_creature_ai(&mut input, t, 0.05, &journal);
+    }
+    assert_eq!(
+        coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health,
+        100.0,
+        "crouched player behind 0.9m midpoint cover must not take melee hit"
+    );
+    assert!(coord.infected_los_log_count > los_before_crouch);
+
+    // 3. Open flat ground (no cover): Crouch and Prone hits land normally.
+    coord.static_building_colliders = StaticBuildingColliderIndex::empty();
+    for stance in [PlayerStance::Crouch, PlayerStance::Prone] {
+        coord.enforce_mission.player_sim_mut(&uid0).unwrap().stance = stance;
+        coord.enforce_mission.player_sim_mut(&uid0).unwrap().vitals.health = 100.0;
+        for i in 0..40 {
+            let t = coord.elapsed_ms() + (i + 1) * 50;
+            coord.step_creature_ai(&mut input, t, 0.05, &journal);
+            if coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health < 100.0 {
+                break;
+            }
+        }
+        assert!(
+            coord.enforce_mission.player_sim(&uid0).unwrap().vitals.health < 100.0,
+            "{stance:?} hit on open flat ground must land"
+        );
+    }
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -202,6 +202,157 @@ pub struct PersistedChildItem {
     pub is_attachment: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedContainerChild {
+    pub item: PersistedChildItem,
+    pub food_stage: u8,
+    pub ammo_count: Option<u16>,
+    pub slot_id: i32,
+    pub children: Vec<PersistedContainerChild>,
+}
+
+impl PersistedContainerChild {
+    pub fn leaf(item: PersistedChildItem) -> Self {
+        Self {
+            item,
+            food_stage: 0,
+            ammo_count: None,
+            slot_id: 0,
+            children: Vec::new(),
+        }
+    }
+}
+
+const MAX_CONTAINER_TREE_DEPTH: usize = 16;
+const MAX_CONTAINER_TREE_NODES: usize = 512;
+
+fn has_nested_tree_data(children: &[PersistedContainerChild]) -> bool {
+    children.iter().any(|c| {
+        !c.children.is_empty() || c.food_stage != 0 || c.ammo_count.is_some() || c.slot_id != 0
+    })
+}
+
+fn encode_child_item_fields(out: &mut Vec<u8>, child: &PersistedChildItem) {
+    let cls_bytes = child.classname.as_bytes();
+    let cls_len = cls_bytes.len().min(MAX_WORLD_CLASSNAME_BYTES);
+    out.extend_from_slice(&(cls_len as u16).to_le_bytes());
+    out.extend_from_slice(&cls_bytes[..cls_len]);
+    out.extend_from_slice(&child.health01.clamp(0.0, 1.0).to_le_bytes());
+    out.extend_from_slice(&child.wetness01.clamp(0.0, 1.0).to_le_bytes());
+    out.push(u8::from(child.is_attachment));
+    match child.quantity {
+        Some(q) if q.is_finite() => {
+            out.push(1);
+            out.extend_from_slice(&q.to_le_bytes());
+        }
+        _ => {
+            out.push(0);
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+}
+
+fn decode_child_item_fields(payload: &[u8], pos: &mut usize) -> Option<PersistedChildItem> {
+    let cls_len = usize::from(u16::from_le_bytes(
+        payload.get(*pos..*pos + 2)?.try_into().ok()?,
+    ));
+    *pos += 2;
+    if cls_len == 0 || cls_len > MAX_WORLD_CLASSNAME_BYTES {
+        return None;
+    }
+    let cls_slice = payload.get(*pos..*pos + cls_len)?;
+    let classname = std::str::from_utf8(cls_slice).ok()?.to_owned();
+    *pos += cls_len;
+    let health01 = f32::from_le_bytes(payload.get(*pos..*pos + 4)?.try_into().ok()?);
+    *pos += 4;
+    let child_wet = f32::from_le_bytes(payload.get(*pos..*pos + 4)?.try_into().ok()?);
+    *pos += 4;
+    let is_attachment = *payload.get(*pos)? != 0;
+    *pos += 1;
+    let child_has_qty = *payload.get(*pos)? != 0;
+    *pos += 1;
+    let child_qty_val = f32::from_le_bytes(payload.get(*pos..*pos + 4)?.try_into().ok()?);
+    *pos += 4;
+    Some(PersistedChildItem {
+        classname,
+        health01,
+        quantity: (child_has_qty && child_qty_val.is_finite()).then_some(child_qty_val),
+        wetness01: child_wet,
+        is_attachment,
+    })
+}
+
+fn encode_nested_children(
+    out: &mut Vec<u8>,
+    children: &[PersistedContainerChild],
+    depth: usize,
+    budget: &mut usize,
+) {
+    if depth >= MAX_CONTAINER_TREE_DEPTH || *budget == 0 {
+        out.extend_from_slice(&0u16.to_le_bytes());
+        return;
+    }
+    let count = children.len().min(*budget).min(512);
+    *budget -= count;
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for node in &children[..count] {
+        encode_child_item_fields(out, &node.item);
+        out.push(node.food_stage);
+        match node.ammo_count {
+            Some(a) => {
+                out.push(1);
+                out.extend_from_slice(&a.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&node.slot_id.to_le_bytes());
+        encode_nested_children(out, &node.children, depth + 1, budget);
+    }
+}
+
+fn decode_nested_children(
+    payload: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Vec<PersistedContainerChild>> {
+    if depth > MAX_CONTAINER_TREE_DEPTH {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes(
+        payload.get(*pos..*pos + 2)?.try_into().ok()?,
+    ));
+    *pos += 2;
+    if count > *budget {
+        return None;
+    }
+    *budget -= count;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let item = decode_child_item_fields(payload, pos)?;
+        let food_stage = *payload.get(*pos)?;
+        *pos += 1;
+        let has_ammo = *payload.get(*pos)? != 0;
+        *pos += 1;
+        let ammo_val = u16::from_le_bytes(payload.get(*pos..*pos + 2)?.try_into().ok()?);
+        *pos += 2;
+        let slot_id = i32::from_le_bytes(payload.get(*pos..*pos + 4)?.try_into().ok()?);
+        *pos += 4;
+        let children = decode_nested_children(payload, pos, depth + 1, budget)?;
+        out.push(PersistedContainerChild {
+            item,
+            food_stage,
+            ammo_count: has_ammo.then_some(ammo_val),
+            slot_id,
+            children,
+        });
+    }
+    Some(out)
+}
+
 /// Compact persisted container cargo/attachments/quantity/wetness payload (`b"CT01"`).
 pub fn encode_world_container_payload(
     wetness01: f32,
@@ -224,23 +375,44 @@ pub fn encode_world_container_payload(
     let count = children.len().min(512);
     out.extend_from_slice(&(count as u16).to_le_bytes());
     for child in &children[..count] {
-        let cls_bytes = child.classname.as_bytes();
-        let cls_len = cls_bytes.len().min(MAX_WORLD_CLASSNAME_BYTES);
-        out.extend_from_slice(&(cls_len as u16).to_le_bytes());
-        out.extend_from_slice(&cls_bytes[..cls_len]);
-        out.extend_from_slice(&child.health01.clamp(0.0, 1.0).to_le_bytes());
-        out.extend_from_slice(&child.wetness01.clamp(0.0, 1.0).to_le_bytes());
-        out.push(u8::from(child.is_attachment));
-        match child.quantity {
-            Some(q) if q.is_finite() => {
+        encode_child_item_fields(&mut out, child);
+    }
+    out
+}
+
+/// Encode `CT01` with an optional trailing `NC01` recursive nested-cargo block when nested
+/// items or item metadata (`food_stage` / `ammo_count` / `slot_id`) are present.
+pub fn encode_world_container_tree_payload(
+    wetness01: f32,
+    quantity: Option<f32>,
+    children: &[PersistedContainerChild],
+) -> Vec<u8> {
+    let count = children.len().min(512);
+    let direct: Vec<PersistedChildItem> = children[..count]
+        .iter()
+        .map(|c| c.item.clone())
+        .collect();
+    let mut out = encode_world_container_payload(wetness01, quantity, &direct);
+    if !has_nested_tree_data(&children[..count]) {
+        return out;
+    }
+    out.extend_from_slice(b"NC01");
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    let mut budget = MAX_CONTAINER_TREE_NODES.saturating_sub(count);
+    for node in &children[..count] {
+        out.push(node.food_stage);
+        match node.ammo_count {
+            Some(a) => {
                 out.push(1);
-                out.extend_from_slice(&q.to_le_bytes());
+                out.extend_from_slice(&a.to_le_bytes());
             }
-            _ => {
+            None => {
                 out.push(0);
-                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
             }
         }
+        out.extend_from_slice(&node.slot_id.to_le_bytes());
+        encode_nested_children(&mut out, &node.children, 1, &mut budget);
     }
     out
 }
@@ -251,10 +423,9 @@ fn container_offset(payload: &[u8]) -> usize {
     if payload.starts_with(b"WP01") { 20 } else { 0 }
 }
 
-pub fn decode_world_container_payload(
+fn decode_ct01_with_end(
     payload: &[u8],
-) -> Option<(f32, Option<f32>, Vec<PersistedChildItem>)> {
-    let payload = payload.get(container_offset(payload)..)?;
+) -> Option<(f32, Option<f32>, Vec<PersistedChildItem>, usize)> {
     if payload.len() < 15 || &payload[0..4] != b"CT01" {
         return None;
     }
@@ -266,33 +437,64 @@ pub fn decode_world_container_payload(
     let mut pos = 15usize;
     let mut children = Vec::with_capacity(count);
     for _ in 0..count {
-        let cls_len = usize::from(u16::from_le_bytes(payload.get(pos..pos + 2)?.try_into().ok()?));
+        children.push(decode_child_item_fields(payload, &mut pos)?);
+    }
+    Some((wetness01, quantity, children, pos))
+}
+
+pub fn decode_world_container_payload(
+    payload: &[u8],
+) -> Option<(f32, Option<f32>, Vec<PersistedChildItem>)> {
+    let payload = payload.get(container_offset(payload)..)?;
+    let (wetness01, quantity, children, _) = decode_ct01_with_end(payload)?;
+    Some((wetness01, quantity, children))
+}
+
+pub fn decode_world_container_tree_payload(
+    payload: &[u8],
+) -> Option<(f32, Option<f32>, Vec<PersistedContainerChild>)> {
+    let payload = payload.get(container_offset(payload)..)?;
+    let (wetness01, quantity, direct, end_pos) = decode_ct01_with_end(payload)?;
+    let rest = payload.get(end_pos..).unwrap_or(&[]);
+    if !rest.starts_with(b"NC01") {
+        return Some((
+            wetness01,
+            quantity,
+            direct
+                .into_iter()
+                .map(PersistedContainerChild::leaf)
+                .collect(),
+        ));
+    }
+    let mut pos = end_pos + 4;
+    let nc_count = usize::from(u16::from_le_bytes(
+        payload.get(pos..pos + 2)?.try_into().ok()?,
+    ));
+    pos += 2;
+    if nc_count != direct.len() {
+        return None;
+    }
+    let mut budget = MAX_CONTAINER_TREE_NODES.saturating_sub(nc_count);
+    let mut out = Vec::with_capacity(nc_count);
+    for item in direct {
+        let food_stage = *payload.get(pos)?;
+        pos += 1;
+        let has_ammo = *payload.get(pos)? != 0;
+        pos += 1;
+        let ammo_val = u16::from_le_bytes(payload.get(pos..pos + 2)?.try_into().ok()?);
         pos += 2;
-        if cls_len == 0 || cls_len > MAX_WORLD_CLASSNAME_BYTES {
-            return None;
-        }
-        let cls_slice = payload.get(pos..pos + cls_len)?;
-        let classname = std::str::from_utf8(cls_slice).ok()?.to_owned();
-        pos += cls_len;
-        let health01 = f32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?);
+        let slot_id = i32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?);
         pos += 4;
-        let child_wet = f32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?);
-        pos += 4;
-        let is_attachment = *payload.get(pos)? != 0;
-        pos += 1;
-        let child_has_qty = *payload.get(pos)? != 0;
-        pos += 1;
-        let child_qty_val = f32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?);
-        pos += 4;
-        children.push(PersistedChildItem {
-            classname,
-            health01,
-            quantity: (child_has_qty && child_qty_val.is_finite()).then_some(child_qty_val),
-            wetness01: child_wet,
-            is_attachment,
+        let children = decode_nested_children(payload, &mut pos, 1, &mut budget)?;
+        out.push(PersistedContainerChild {
+            item,
+            food_stage,
+            ammo_count: has_ammo.then_some(ammo_val),
+            slot_id,
+            children,
         });
     }
-    Some((wetness01, quantity, children))
+    Some((wetness01, quantity, out))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1924,5 +2126,182 @@ mod tests {
         assert_eq!(decoded_children[0].classname, "Apple");
         assert_eq!(decoded_children[0].quantity, Some(75.0));
         assert!(decoded_children[1].is_attachment);
+    }
+
+    #[test]
+    fn nested_nc01_container_roundtrips_with_legacy_ct01_and_dr01_dr03_compatibility() {
+        let dir = TempWorldDir::new("nested_nc01_legacy");
+
+        // 1. Nested tree payload: UndergroundStash -> WoodenCrate -> SmallProtectorCase -> BandageDressing + Raw ChickenBreastMeat
+        let tree = vec![PersistedContainerChild {
+            item: PersistedChildItem {
+                classname: "WoodenCrate".to_owned(),
+                health01: 0.95,
+                quantity: None,
+                wetness01: 0.1,
+                is_attachment: false,
+            },
+            food_stage: 0,
+            ammo_count: None,
+            slot_id: 0,
+            children: vec![
+                PersistedContainerChild {
+                    item: PersistedChildItem {
+                        classname: "SmallProtectorCase".to_owned(),
+                        health01: 0.85,
+                        quantity: None,
+                        wetness01: 0.0,
+                        is_attachment: false,
+                    },
+                    food_stage: 0,
+                    ammo_count: None,
+                    slot_id: 0,
+                    children: vec![PersistedContainerChild {
+                        item: PersistedChildItem {
+                            classname: "BandageDressing".to_owned(),
+                            health01: 1.0,
+                            quantity: Some(4.0),
+                            wetness01: 0.0,
+                            is_attachment: false,
+                        },
+                        food_stage: 0,
+                        ammo_count: None,
+                        slot_id: 0,
+                        children: Vec::new(),
+                    }],
+                },
+                PersistedContainerChild {
+                    item: PersistedChildItem {
+                        classname: "ChickenBreastMeat".to_owned(),
+                        health01: 1.0,
+                        quantity: Some(250.0),
+                        wetness01: 0.0,
+                        is_attachment: false,
+                    },
+                    food_stage: 1, // Raw
+                    ammo_count: None,
+                    slot_id: 0,
+                    children: Vec::new(),
+                },
+            ],
+        }];
+        let nc_payload = encode_world_container_tree_payload(0.25, None, &tree);
+
+        // 2. Legacy CT01 record (no NC01 suffix)
+        let legacy_ct01 = encode_world_container_payload(
+            0.3,
+            Some(2.0),
+            &[PersistedChildItem {
+                classname: "Rag".to_owned(),
+                health01: 0.8,
+                quantity: Some(3.0),
+                wetness01: 0.1,
+                is_attachment: false,
+            }],
+        );
+
+        // 3. Legacy DR01, DR02, DR03 door-state records alongside StashContainer records
+        let mut dr01 = b"DR01".to_vec();
+        dr01.extend_from_slice(&0x8000_0000_0000_0001u64.to_le_bytes());
+        dr01.extend_from_slice(&2u16.to_le_bytes());
+        dr01.extend_from_slice(&[1, 0]);
+
+        let mut dr02 = b"DR02".to_vec();
+        dr02.extend_from_slice(&0x8000_0000_0000_0002u64.to_le_bytes());
+        dr02.extend_from_slice(&1u16.to_le_bytes());
+        dr02.push(1);
+        dr02.extend_from_slice(&1u16.to_le_bytes());
+        dr02.extend_from_slice(&0u16.to_le_bytes());
+        dr02.extend_from_slice(&100.0f32.to_le_bytes());
+        dr02.extend_from_slice(&10.0f32.to_le_bytes());
+        dr02.extend_from_slice(&200.0f32.to_le_bytes());
+
+        let mut dr03 = b"DR03".to_vec();
+        dr03.extend_from_slice(&0x8000_0000_0000_0003u64.to_le_bytes());
+        dr03.extend_from_slice(&1u16.to_le_bytes());
+        dr03.push(0);
+        dr03.extend_from_slice(&1u16.to_le_bytes());
+        dr03.extend_from_slice(&0u16.to_le_bytes());
+        dr03.extend_from_slice(&105.0f32.to_le_bytes());
+        dr03.extend_from_slice(&10.0f32.to_le_bytes());
+        dr03.extend_from_slice(&205.0f32.to_le_bytes());
+
+        {
+            let mut store = AsyncWorldObjectStore::open(&dir.0).unwrap();
+            store
+                .upsert(PersistedWorldObject {
+                    object_id: 4001,
+                    kind: WorldObjectKind::StashContainer,
+                    classname: "UndergroundStash".to_owned(),
+                    position: [4000.0, 10.0, 4000.0],
+                    yaw: 0.0,
+                    health01: 1.0,
+                    state_flags: 0,
+                    payload: nc_payload,
+                })
+                .unwrap();
+            store
+                .upsert(PersistedWorldObject {
+                    object_id: 4002,
+                    kind: WorldObjectKind::StashContainer,
+                    classname: "WoodenCrate".to_owned(),
+                    position: [4002.0, 10.0, 4002.0],
+                    yaw: 0.5,
+                    health01: 0.9,
+                    state_flags: 0,
+                    payload: legacy_ct01,
+                })
+                .unwrap();
+            for (oid, dr) in [(4010, dr01.clone()), (4011, dr02.clone()), (4012, dr03.clone())] {
+                store
+                    .upsert(PersistedWorldObject {
+                        object_id: oid,
+                        kind: WorldObjectKind::DoorState,
+                        classname: "Land_House_1W01".to_owned(),
+                        position: [4010.0, 10.0, 4010.0],
+                        yaw: 0.0,
+                        health01: 1.0,
+                        state_flags: 1,
+                        payload: dr,
+                    })
+                    .unwrap();
+            }
+            // Patch wetness on nested container and ensure NC01 survives intact.
+            assert!(store.update_ground_wetness(4001, 0.75));
+            store.shutdown_and_flush().unwrap();
+        }
+
+        let reopened = AsyncWorldObjectStore::open(&dir.0).unwrap();
+        let stash = reopened.get(4001).unwrap();
+        // Legacy flat decoder still reads top-level WoodenCrate
+        let (wet_flat, _, flat_children) = decode_world_container_payload(&stash.payload).unwrap();
+        assert!((wet_flat - 0.75).abs() < 1e-4);
+        assert_eq!(flat_children.len(), 1);
+        assert_eq!(flat_children[0].classname, "WoodenCrate");
+
+        // Tree decoder reads full nested hierarchy + food_stage
+        let (wet_tree, _, dec_tree) = decode_world_container_tree_payload(&stash.payload).unwrap();
+        assert!((wet_tree - 0.75).abs() < 1e-4);
+        assert_eq!(dec_tree.len(), 1);
+        assert_eq!(dec_tree[0].children.len(), 2);
+        assert_eq!(dec_tree[0].children[0].item.classname, "SmallProtectorCase");
+        assert_eq!(dec_tree[0].children[0].children[0].item.classname, "BandageDressing");
+        assert_eq!(dec_tree[0].children[0].children[0].item.quantity, Some(4.0));
+        assert_eq!(dec_tree[0].children[1].item.classname, "ChickenBreastMeat");
+        assert_eq!(dec_tree[0].children[1].food_stage, 1);
+
+        // Legacy CT01 decodes via tree decoder as 1-level leaf
+        let legacy_loaded = reopened.get(4002).unwrap();
+        let (lwet, lqty, ltree) = decode_world_container_tree_payload(&legacy_loaded.payload).unwrap();
+        assert!((lwet - 0.3).abs() < 1e-4);
+        assert_eq!(lqty, Some(2.0));
+        assert_eq!(ltree.len(), 1);
+        assert_eq!(ltree[0].item.classname, "Rag");
+        assert!(ltree[0].children.is_empty());
+
+        // DR01-DR03 bytes remain intact
+        assert_eq!(reopened.get(4010).unwrap().payload, dr01);
+        assert_eq!(reopened.get(4011).unwrap().payload, dr02);
+        assert_eq!(reopened.get(4012).unwrap().payload, dr03);
     }
 }

@@ -2397,12 +2397,25 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
         return;
     }
 
+    let target_core_height = |target_h: f32| -> Option<f32> {
+        if target_h <= 0.4 {
+            Some(0.25)
+        } else if target_h <= 0.85 {
+            Some(0.5)
+        } else {
+            None
+        }
+    };
     let mesh_visible = |a: [f32; 3], b: [f32; 3], target_h: f32, dy_abs: f32| {
         if !HAS_WORLD_GEO {
             return true;
         }
+        let core_h = target_core_height(target_h);
         !static_colliders.is_some_and(|sc| {
             sc.mesh_occludes([a[0], a[1] + 1.2, a[2]], [b[0], b[1] + target_h, b[2]])
+                || core_h.is_some_and(|ch| {
+                    sc.mesh_occludes([a[0], a[1] + 1.2, a[2]], [b[0], b[1] + ch, b[2]])
+                })
                 || (dy_abs > 0.5
                     && sc.mesh_occludes([a[0], a[1] + 0.5, a[2]], [b[0], b[1] + 0.5, b[2]]))
         })
@@ -2458,7 +2471,20 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                                                 target_pos[1] + target_h,
                                                 target_pos[2],
                                             ],
-                                        )
+                                        ) || target_core_height(target_h).is_some_and(|ch| {
+                                            sc.segment_intersects_static(
+                                                [
+                                                    agent.position[0],
+                                                    agent.position[1] + 1.2,
+                                                    agent.position[2],
+                                                ],
+                                                [
+                                                    target_pos[0],
+                                                    target_pos[1] + ch,
+                                                    target_pos[2],
+                                                ],
+                                            )
+                                        })
                                     }),
                                 }));
                     if melee_los_clear {
@@ -2529,7 +2555,16 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                                 sc.segment_intersects_static(
                                     [agent.position[0], agent.position[1] + 1.2, agent.position[2]],
                                     [target_pos[0], target_pos[1] + target_h, target_pos[2]],
-                                )
+                                ) || target_core_height(target_h).is_some_and(|ch| {
+                                    sc.segment_intersects_static(
+                                        [
+                                            agent.position[0],
+                                            agent.position[1] + 1.2,
+                                            agent.position[2],
+                                        ],
+                                        [target_pos[0], target_pos[1] + ch, target_pos[2]],
+                                    )
+                                })
                             }),
                         }));
             let finishing_swing = agent.pending_attack_target_id.is_some();

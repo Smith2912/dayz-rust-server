@@ -225,9 +225,15 @@ impl BaseStructureState {
         let Some(tail) = data.get(start..).and_then(|x| x.strip_prefix(b"MAT1")) else {
             return;
         };
-        if tail.len() != MATERIALS.len() * 2 + if self.combo_lock.is_some() { 9 } else { 0 } {
+        let mat1_len = MATERIALS.len() * 2 + if self.combo_lock.is_some() { 9 } else { 0 };
+        if tail.len() < mat1_len {
             return;
         }
+        let extra = &tail[mat1_len..];
+        if !extra.is_empty() && !extra.starts_with(b"CT01") {
+            return;
+        }
+        let tail = &tail[..mat1_len];
         self.attached_materials.clear();
         for (&class, bytes) in MATERIALS.iter().zip(tail.chunks_exact(2)) {
             self.deposit(class, u16::from_le_bytes([bytes[0], bytes[1]]));
@@ -245,6 +251,14 @@ impl BaseStructureState {
                 lock.raid_health = hp;
             }
         }
+    }
+
+    pub fn extract_cargo_tail(data: &[u8], has_lock: bool) -> Option<&[u8]> {
+        let start = if has_lock { 35 } else { 21 };
+        let tail = data.get(start..)?.strip_prefix(b"MAT1")?;
+        let mat1_len = MATERIALS.len() * 2 + if has_lock { 9 } else { 0 };
+        let extra = tail.get(mat1_len..)?;
+        extra.starts_with(b"CT01").then_some(extra)
     }
 
     pub fn is_locked(&self) -> bool {
@@ -277,7 +291,7 @@ impl BaseStructureState {
             (Fence | Watchtower, 8) => &[("woodenplank", 5), ("nail", 10)],
             (Fence | Watchtower, 9) => &[("woodenplank", 4), ("nail", 8)],
             (Watchtower, 10) => &[("metalplate", 6), ("nail", 20)],
-            (Fence, 11 | 12) => &[("barbedwire", 1)],
+            (Fence | Watchtower, 11 | 12) => &[("barbedwire", 1)],
             (Fence | Watchtower, 13) => &[("camonet", 1)],
             _ => return None,
         })
@@ -294,6 +308,190 @@ impl BaseStructureState {
         }
     }
 
+    fn word(&self, word: u8) -> i32 {
+        match word {
+            0 => self.sync_parts_01,
+            1 => self.sync_parts_02,
+            2 => self.sync_parts_03,
+            _ => 0,
+        }
+    }
+
+    fn word_mut(&mut self, word: u8) -> &mut i32 {
+        match word {
+            0 => &mut self.sync_parts_01,
+            1 => &mut self.sync_parts_02,
+            _ => &mut self.sync_parts_03,
+        }
+    }
+
+    fn resolve_watchtower_part(
+        &self,
+        low: &str,
+    ) -> Result<(u8, u8, usize, &'static str, &'static [(&'static str, u16)], (u8, i32), Option<(u8, i32)>, u8), &'static str> {
+        // tool_kind: 0 = shovel/dig, 1 = pliers, 2 = none, 3 = hammer/hatchet
+        if let Some(rest) = low.strip_prefix("level_") {
+            if self.kind != BaseStructureKind::Watchtower {
+                return Err("invalid_structure_part");
+            }
+            let (lvl_byte, tail) = if let Some(t) = rest.strip_prefix("1_") {
+                (1u8, t)
+            } else if let Some(t) = rest.strip_prefix("2_") {
+                (2u8, t)
+            } else if let Some(t) = rest.strip_prefix("3_") {
+                (3u8, t)
+            } else {
+                return Err("unknown_part");
+            };
+            match (lvl_byte, tail) {
+                (1, "base") => return Ok((0, 0, 0, "level_1_base", &[("woodenlog", 4)], (0, 0), None, 0)),
+                (1, "stairs") => return Ok((0, 9, 9, "level_1_stairs", &[("woodenplank", 4), ("nail", 8)], (0, 1), None, 3)),
+                (1, "roof") => return Ok((0, 14, 14, "level_1_roof", &[("woodenplank", 5), ("nail", 10)], (0, 1), None, 3)),
+                (1, "camonet") => return Ok((0, 13, 13, "level_1_camonet", &[("camonet", 1)], (0, 1), None, 2)),
+                (1, "barbedwire_1") => return Ok((0, 11, 11, "level_1_barbedwire_1", &[("barbedwire", 1)], (0, 1), None, 1)),
+                (1, "barbedwire_2") => return Ok((0, 12, 12, "level_1_barbedwire_2", &[("barbedwire", 1)], (0, 1), None, 1)),
+                (2, "base") => return Ok((1, 0, 16, "level_2_base", &[("woodenlog", 4)], (0, 1), None, 3)),
+                (2, "stairs") => return Ok((1, 1, 17, "level_2_stairs", &[("woodenplank", 4), ("nail", 8)], (1, 1), None, 3)),
+                (2, "roof") => return Ok((1, 2, 18, "level_2_roof", &[("woodenplank", 5), ("nail", 10)], (1, 1), None, 3)),
+                (2, "camonet") => return Ok((1, 3, 19, "level_2_camonet", &[("camonet", 1)], (1, 1), None, 2)),
+                (3, "base") => return Ok((2, 0, 24, "level_3_base", &[("woodenlog", 4)], (1, 1), None, 3)),
+                (3, "roof") => return Ok((2, 1, 25, "level_3_roof", &[("metalplate", 6), ("nail", 20)], (2, 1), None, 3)),
+                (3, "camonet") => return Ok((2, 2, 26, "level_3_camonet", &[("camonet", 1)], (2, 1), None, 2)),
+                _ => {}
+            }
+            if let Some(wall_rest) = tail.strip_prefix("wall_") {
+                let (wall_idx, sub) = if let Some(s) = wall_rest.strip_prefix("1_") {
+                    (1u8, s)
+                } else if let Some(s) = wall_rest.strip_prefix("2_") {
+                    (2u8, s)
+                } else if let Some(s) = wall_rest.strip_prefix("3_") {
+                    (3u8, s)
+                } else {
+                    (1u8, wall_rest)
+                };
+                if sub == "camonet" {
+                    let (word, bit, pid, cname): (u8, u8, usize, &'static str) = match (lvl_byte, wall_idx) {
+                        (1, 1) => (0, 13, 13, "level_1_wall_1_camonet"),
+                        (1, 2) => (0, 27, 27, "level_1_wall_2_camonet"),
+                        (1, 3) => (0, 28, 28, "level_1_wall_3_camonet"),
+                        (2, 1) => (1, 3, 19, "level_2_wall_1_camonet"),
+                        (2, 2) => (1, 22, 29, "level_2_wall_2_camonet"),
+                        (2, 3) => (1, 23, 30, "level_2_wall_3_camonet"),
+                        (3, 1) => (2, 2, 26, "level_3_wall_1_camonet"),
+                        (3, 2) => (2, 21, 31, "level_3_wall_2_camonet"),
+                        (3, 3) => (2, 22, 31, "level_3_wall_3_camonet"),
+                        _ => return Err("unknown_part"),
+                    };
+                    let prereq_word = lvl_byte - 1;
+                    return Ok((word, bit, pid, cname, &[("camonet", 1)], (prereq_word, 1), None, 2));
+                }
+                let (sub_idx, mats): (u8, &'static [(&'static str, u16)]) = match sub {
+                    "base_down" => (0, &[("woodenplank", 4), ("nail", 8)]),
+                    "base_up" => (1, &[("woodenplank", 4), ("nail", 8)]),
+                    "wood_down" => (2, &[("woodenplank", 5), ("nail", 10)]),
+                    "wood_up" => (3, &[("woodenplank", 5), ("nail", 10)]),
+                    "metal_down" => (4, &[("metalplate", 3), ("nail", 12)]),
+                    "metal_up" => (5, &[("metalplate", 3), ("nail", 12)]),
+                    _ => return Err("unknown_part"),
+                };
+                let (word, base_bit): (u8, u8) = match (lvl_byte, wall_idx) {
+                    (1, 1) => (0, 1),
+                    (1, 2) => (0, 15),
+                    (1, 3) => (0, 21),
+                    (2, w) => (1, 4 + (w - 1) * 6),
+                    (3, w) => (2, 3 + (w - 1) * 6),
+                    _ => return Err("unknown_part"),
+                };
+                let bit = base_bit + sub_idx;
+                let prereq = match sub_idx {
+                    0 | 1 => (lvl_byte - 1, 1),
+                    2 | 4 => (word, 1 << base_bit),
+                    3 | 5 => (word, 1 << (base_bit + 1)),
+                    _ => return Err("unknown_part"),
+                };
+                let conflict = match sub_idx {
+                    2 | 3 => Some((word, 1 << (bit + 2))),
+                    4 | 5 => Some((word, 1 << (bit - 2))),
+                    _ => None,
+                };
+                let pid = (usize::from(word) * 10 + usize::from(bit)).min(31);
+                let cname = match (lvl_byte, sub) {
+                    (1, "base_down") => "level_1_wall_base_down",
+                    (1, "base_up") => "level_1_wall_base_up",
+                    (1, "wood_down") => "level_1_wall_wood_down",
+                    (1, "wood_up") => "level_1_wall_wood_up",
+                    (1, "metal_down") => "level_1_wall_metal_down",
+                    (1, "metal_up") => "level_1_wall_metal_up",
+                    (2, "base_down") => "level_2_wall_base_down",
+                    (2, "base_up") => "level_2_wall_base_up",
+                    (2, "wood_down") => "level_2_wall_wood_down",
+                    (2, "wood_up") => "level_2_wall_wood_up",
+                    (2, "metal_down") => "level_2_wall_metal_down",
+                    (2, "metal_up") => "level_2_wall_metal_up",
+                    (3, "base_down") => "level_3_wall_base_down",
+                    (3, "base_up") => "level_3_wall_base_up",
+                    (3, "wood_down") => "level_3_wall_wood_down",
+                    (3, "wood_up") => "level_3_wall_wood_up",
+                    (3, "metal_down") => "level_3_wall_metal_down",
+                    _ => "level_3_wall_metal_up",
+                };
+                return Ok((word, bit, pid, cname, mats, prereq, conflict, 3));
+            }
+            return Err("unknown_part");
+        }
+        Err("unknown_part")
+    }
+
+    fn has_built_dependents(&self, word: u8, bit: u8) -> bool {
+        let mask = 1 << bit;
+        match word {
+            0 if bit == 0 => {
+                (self.sync_parts_01 & !1) != 0 || self.sync_parts_02 != 0 || self.sync_parts_03 != 0
+            }
+            0 => {
+                if (0..KNOWN_PARTS.len())
+                    .any(|i| (self.sync_parts_01 & (1 << i)) != 0 && Self::prerequisites(i) & mask != 0)
+                {
+                    return true;
+                }
+                for base_bit in [15u8, 21u8] {
+                    if bit == base_bit && (self.sync_parts_01 & ((1 << (base_bit + 2)) | (1 << (base_bit + 4)))) != 0 {
+                        return true;
+                    }
+                    if bit == base_bit + 1 && (self.sync_parts_01 & ((1 << (base_bit + 3)) | (1 << (base_bit + 5)))) != 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+            1 if bit == 0 => (self.sync_parts_02 & !1) != 0 || self.sync_parts_03 != 0,
+            1 => {
+                for base_bit in [4u8, 10u8, 16u8] {
+                    if bit == base_bit && (self.sync_parts_02 & ((1 << (base_bit + 2)) | (1 << (base_bit + 4)))) != 0 {
+                        return true;
+                    }
+                    if bit == base_bit + 1 && (self.sync_parts_02 & ((1 << (base_bit + 3)) | (1 << (base_bit + 5)))) != 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+            2 if bit == 0 => (self.sync_parts_03 & !1) != 0,
+            2 => {
+                for base_bit in [3u8, 9u8, 15u8] {
+                    if bit == base_bit && (self.sync_parts_03 & ((1 << (base_bit + 2)) | (1 << (base_bit + 4)))) != 0 {
+                        return true;
+                    }
+                    if bit == base_bit + 1 && (self.sync_parts_03 & ((1 << (base_bit + 3)) | (1 << (base_bit + 5)))) != 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Validate dependencies and the full bill before debiting any material.
     pub fn construct(
         &mut self,
@@ -301,50 +499,60 @@ impl BaseStructureState {
         tool: &str,
         dismantle: bool,
     ) -> Result<BasePartOutcome, &'static str> {
-        let idx = KNOWN_PARTS
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case(part))
-            .ok_or("unknown_part")?;
-        let materials = self.materials(idx).ok_or("invalid_structure_part")?;
+        let low = part.trim().to_ascii_lowercase();
+        let (word, bit, pid, part_name, materials, prereq, conflict, tool_kind) =
+            if let Some(idx) = KNOWN_PARTS.iter().position(|p| *p == low) {
+                let mats = self.materials(idx).ok_or("invalid_structure_part")?;
+                let req = Self::prerequisites(idx);
+                let conf = match idx {
+                    3 | 4 => Some((0u8, 1 << (idx + 2))),
+                    5 | 6 => Some((0u8, 1 << (idx - 2))),
+                    _ => None,
+                };
+                let tk = match idx {
+                    0 if self.kind == BaseStructureKind::Shelter => 2,
+                    0 => 0,
+                    7 | 11 | 12 => 1,
+                    13 => 2,
+                    _ => 3,
+                };
+                (0u8, idx as u8, idx, KNOWN_PARTS[idx], mats, (0u8, req), conf, tk)
+            } else {
+                self.resolve_watchtower_part(&low)?
+            };
+
         if self.is_locked() || self.is_opened {
             return Err("gate_unavailable");
         }
-        let correct_tool = match idx {
-            0 if self.kind == BaseStructureKind::Shelter => tool.is_empty(),
+        let correct_tool = match tool_kind {
             0 => matches!(tool, "shovel" | "fieldshovel" | "pickaxe" | "farminghoe"),
-            7 | 11 | 12 => tool == "pliers",
-            13 => tool.is_empty(),
+            1 => tool == "pliers",
+            2 => tool.is_empty(),
             _ if dismantle => matches!(tool, "crowbar" | "hatchet" | "woodaxe" | "firefighteraxe"),
             _ => matches!(tool, "hammer" | "hatchet"),
         };
         if !correct_tool {
             return Err("wrong_tool");
         }
-        let bit = 1 << idx;
-        let built = self.sync_parts_01;
-        if (built & bit != 0) != dismantle {
+        let mask = 1 << bit;
+        let built = self.word(word);
+        if (built & mask != 0) != dismantle {
             return Err("part_state_mismatch");
         }
         if dismantle {
-            if (0..KNOWN_PARTS.len())
-                .any(|i| built & (1 << i) != 0 && Self::prerequisites(i) & bit != 0)
-            {
+            if self.has_built_dependents(word, bit) {
                 return Err("dependent_part");
             }
             for &(class, n) in materials {
                 let qty = self.attached_materials.entry(class.into()).or_default();
                 *qty = qty.saturating_add(n.div_ceil(2));
             }
-            self.sync_parts_01 &= !bit;
-            self.part_health[idx] = 0.;
+            *self.word_mut(word) &= !mask;
+            self.part_health[pid.min(31)] = 0.;
         } else {
-            let required = Self::prerequisites(idx);
-            let conflict = match idx {
-                3 | 4 => 1 << (idx + 2),
-                5 | 6 => 1 << (idx - 2),
-                _ => 0,
-            };
-            if built & required != required || built & conflict != 0 {
+            let req_word = self.word(prereq.0);
+            let conf_hit = conflict.is_some_and(|(cw, cm)| self.word(cw) & cm != 0);
+            if req_word & prereq.1 != prereq.1 || conf_hit {
                 return Err("part_dependency");
             }
             if materials
@@ -356,15 +564,15 @@ impl BaseStructureState {
             for &(class, n) in materials {
                 *self.attached_materials.get_mut(class).unwrap() -= n;
             }
-            self.sync_parts_01 |= bit;
-            self.part_health[idx] = 100.;
+            *self.word_mut(word) |= mask;
+            self.part_health[pid.min(31)] = 100.;
         }
-        self.interacted_part_id = idx as i32;
+        self.interacted_part_id = pid as i32;
         self.performed_action_id = if dismantle { 2 } else { 1 };
         self.refresh_derived_flags();
         Ok(BasePartOutcome {
-            part_id: idx,
-            part_name: KNOWN_PARTS[idx].into(),
+            part_id: pid,
+            part_name: part_name.into(),
             built: !dismantle,
             tool_wear: if tool.is_empty() {
                 0.
@@ -378,6 +586,53 @@ impl BaseStructureState {
             sync_parts_03: self.sync_parts_03,
             gate_state: self.gate_state,
         })
+    }
+
+    pub fn is_flag_raised(&self) -> bool {
+        self.kind == BaseStructureKind::Flagpole && self.is_opened
+    }
+
+    pub fn raise_flag(&mut self) -> Result<bool, &'static str> {
+        if self.kind != BaseStructureKind::Flagpole {
+            return Err("not_a_flagpole");
+        }
+        if !self.has_base {
+            return Err("flagpole_no_base");
+        }
+        if self.is_opened {
+            return Err("flag_already_raised");
+        }
+        self.is_opened = true;
+        self.gate_state = 1;
+        self.performed_action_id = 1;
+        Ok(true)
+    }
+
+    pub fn lower_flag(&mut self) -> Result<bool, &'static str> {
+        if self.kind != BaseStructureKind::Flagpole {
+            return Err("not_a_flagpole");
+        }
+        if !self.has_base {
+            return Err("flagpole_no_base");
+        }
+        if !self.is_opened {
+            return Err("flag_already_lowered");
+        }
+        self.is_opened = false;
+        self.gate_state = 0;
+        self.performed_action_id = 2;
+        Ok(false)
+    }
+
+    pub fn can_fold(&self) -> bool {
+        self.kind != BaseStructureKind::Tent
+            && !self.has_base
+            && self.sync_parts_01 == 0
+            && self.sync_parts_02 == 0
+            && self.sync_parts_03 == 0
+            && !self.is_locked()
+            && !self.is_opened
+            && self.attached_materials.values().all(|&q| q == 0)
     }
 
     fn refresh_derived_flags(&mut self) {
@@ -516,5 +771,125 @@ mod tests {
         assert!(tower.construct("wall_base_up", "crowbar", true).is_err());
         assert_eq!(tower.attached_materials["nail"], 4);
         assert_eq!(tower.attached_materials["woodenplank"], 2);
+    }
+
+    #[test]
+    fn watchtower_three_levels_barbed_wire_flagpole_and_mat1_cargo_tail() {
+        let mut tower = BaseStructureState::new(10, "Watchtower", [100.0, 5.0, 100.0], 0.0);
+        assert!(tower.can_fold());
+        assert!(tower.deposit("woodenlog", 12));
+        assert!(tower.deposit("woodenplank", 50));
+        assert!(tower.deposit("metalplate", 12));
+        assert!(tower.deposit("nail", 120));
+        assert!(tower.deposit("barbedwire", 2));
+        assert!(tower.deposit("camonet", 3));
+
+        // Level 2 cannot be built before level 1 base.
+        assert_eq!(
+            tower.construct("level_2_base", "hammer", false).unwrap_err(),
+            "part_dependency"
+        );
+        tower.construct("level_1_base", "shovel", false).unwrap();
+        assert!(!tower.can_fold());
+        tower.construct("level_1_stairs", "hammer", false).unwrap();
+        tower.construct("level_1_roof", "hammer", false).unwrap();
+        tower
+            .construct("level_1_wall_2_base_down", "hammer", false)
+            .unwrap();
+        tower
+            .construct("level_1_wall_2_wood_down", "hammer", false)
+            .unwrap();
+        tower.construct("barbedwire_1", "pliers", false).unwrap();
+
+        // Level 2 & Level 3 construction.
+        tower.construct("level_2_base", "hammer", false).unwrap();
+        tower.construct("level_2_stairs", "hammer", false).unwrap();
+        tower.construct("level_2_roof", "hammer", false).unwrap();
+        tower
+            .construct("level_2_wall_1_base_down", "hammer", false)
+            .unwrap();
+        tower
+            .construct("level_2_wall_1_metal_down", "hammer", false)
+            .unwrap();
+        tower.construct("level_2_camonet", "", false).unwrap();
+
+        tower.construct("level_3_base", "hammer", false).unwrap();
+        tower
+            .construct("level_3_wall_3_base_up", "hammer", false)
+            .unwrap();
+        tower
+            .construct("level_3_wall_3_wood_up", "hammer", false)
+            .unwrap();
+        let roof3 = tower.construct("level_3_roof", "hammer", false).unwrap();
+        assert!(roof3.sync_parts_01 != 0);
+        assert!(roof3.sync_parts_02 != 0);
+        assert!(roof3.sync_parts_03 != 0);
+
+        // Dependent upper level blocks dismantling lower level base.
+        assert_eq!(
+            tower.construct("level_2_base", "crowbar", true).unwrap_err(),
+            "dependent_part"
+        );
+        assert_eq!(
+            tower.construct("level_1_base", "shovel", true).unwrap_err(),
+            "dependent_part"
+        );
+
+        // Unmount barbed wire with pliers and verify salvage.
+        tower.construct("barbedwire_1", "pliers", true).unwrap();
+        assert_eq!(tower.attached_materials["barbedwire"], 2);
+
+        // Dismantle level 3 cleanly.
+        tower.construct("level_3_roof", "crowbar", true).unwrap();
+        tower
+            .construct("level_3_wall_3_wood_up", "crowbar", true)
+            .unwrap();
+        tower
+            .construct("level_3_wall_3_base_up", "crowbar", true)
+            .unwrap();
+        tower.construct("level_3_base", "crowbar", true).unwrap();
+        assert_eq!(tower.sync_parts_03, 0);
+
+        // Flagpole raise / lower lifecycle.
+        let mut flag = BaseStructureState::new(11, "TerritoryFlag", [0.0; 3], 0.0);
+        assert_eq!(flag.raise_flag().unwrap_err(), "flagpole_no_base");
+        flag.deposit("woodenlog", 1);
+        flag.construct("base", "shovel", false).unwrap();
+        assert_eq!(flag.raise_flag(), Ok(true));
+        assert!(flag.is_flag_raised());
+        assert_eq!(flag.lower_flag(), Ok(false));
+        assert!(!flag.is_flag_raised());
+
+        // Legacy BB01+MAT1 without cargo tail and BB01+MAT1+CT01 with cargo tail both restore supplies cleanly.
+        let mut tent = BaseStructureState::new(12, "MediumTent", [5.0; 3], 0.0);
+        tent.has_base = true;
+        tent.deposit("camonet", 1);
+        let legacy_payload = tent.save_payload();
+        assert!(BaseStructureState::extract_cargo_tail(&legacy_payload, false).is_none());
+
+        let mut tent_restored = BaseStructureState::new(12, "MediumTent", [5.0; 3], 0.0);
+        tent_restored.restore_supplies(&legacy_payload);
+        assert_eq!(tent_restored.attached_materials.get("camonet"), Some(&1));
+
+        let mut payload_with_cargo = legacy_payload.clone();
+        let cargo_bytes = crate::world_storage::encode_world_container_payload(
+            0.1,
+            None,
+            &[crate::world_storage::PersistedChildItem {
+                classname: "Apple".to_owned(),
+                health01: 1.0,
+                quantity: Some(125.0),
+                wetness01: 0.0,
+                is_attachment: false,
+            }],
+        );
+        payload_with_cargo.extend_from_slice(&cargo_bytes);
+        let mut tent_with_cargo = BaseStructureState::new(12, "MediumTent", [5.0; 3], 0.0);
+        tent_with_cargo.restore_supplies(&payload_with_cargo);
+        assert_eq!(tent_with_cargo.attached_materials.get("camonet"), Some(&1));
+        let tail = BaseStructureState::extract_cargo_tail(&payload_with_cargo, false).unwrap();
+        let (_, _, items) = crate::world_storage::decode_world_container_payload(tail).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].classname, "Apple");
     }
 }

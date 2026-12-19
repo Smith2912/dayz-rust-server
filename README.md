@@ -111,7 +111,7 @@ cargo test --workspace --offline --locked
 cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
 ```
 
-The workspace automated test suite (`cargo test --workspace --offline --locked`) passed **1,286** tests across **77** test suites with **77** ignored (asset/live-root tests). [CI](.github/workflows/ci.yml) also checks Windows and the optional native Bullet collision backend. For the Windows source checkout, see [LAN playtest scripts](scripts/README.md).
+The workspace automated test suite (`cargo test --workspace --offline --locked`) passed **1,323** tests across **77** test suites with **77** ignored (asset/live-root tests). [CI](.github/workflows/ci.yml) also checks Windows and the optional native Bullet collision backend. For the Windows source checkout, see [LAN playtest scripts](scripts/README.md).
 
 ---
 
@@ -146,14 +146,14 @@ The workspace automated test suite (`cargo test --workspace --offline --locked`)
 |---:|---|---|---|
 | 1 | Transport, Framing, Crypto & Session Handshake | 🟡 Retail checks pending | IPv4 and IPv6, Extended-ACK, and login queue updates tested over UDP. [Verification guide](docs/TRANSPORT.md) |
 | 2 | Auth, PBO Signatures, Query & Anti-Cheat | 🟡 External verification pending | LAN and direct connect supported. [Steam public listing and BattlEye adapter setup](docs/AUTH_AND_DISCOVERY.md) |
-| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Retail checks pending | Complete `1.30.164484` ID tables, NetSync/animations (`EnableAutoAnimInstUpdateOnHandsChange`, dead player corpses), movement batches and UDP voice tests. [Wire coverage and remaining checks](docs/WIRE_PROTOCOL.md) |
+| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Retail checks pending | Complete `1.30.164484` ID tables, NetSync/animations (`EnableAutoAnimInstUpdateOnHandsChange`, dead player corpses), movement batches, ground `BaseRadio`/`PASBroadcaster` (`254..=256`, `RD01` battery persistence), and VoN single-delivery UDP vs game-channel fallback tests. [Wire coverage and remaining checks](docs/WIRE_PROTOCOL.md) |
 | 4 | World, Terrain, Static Doors & NavMesh | 🟡 Retail verification pending | WRP32, multi-wing gates, dynamic `_DE` building doors, unmapped static multi-door fallback & failure logging, restart tests, Detour and static triangle collision with optional Bullet. [Coverage and checks](docs/WORLD_COLLISION.md) |
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
-| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, smooth `UpdateNetworkInputActions`/`UpdateDayZPlayer` clamp recovery, medical effects, water movement, drop orientation and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
-| 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Combat validation and inventory fixes need live client playtesting. Trap triggers remain unverified. |
-| 8 | Infected AI & Wildlife | 🟡 Server implemented, retail checks pending | Directional detection, stance-aware melee LOS (wall/low-cover & clamp guards), distractions, vaulting, crawling, six wildlife species, hunting and carcass loot. [Verification guide](docs/CREATURE_PLAYTEST.md) |
-| 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Server rules and partial retail coverage | Installed recipe lookup, material costs, fire and plot persistence. [Verification checklist](docs/CRAFTING_PLAYTEST.md) |
-| 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | 🟡 Retail checks pending | Server driving, suspension, collision damage, ejection and persistent cargo implemented. [Vehicle tests and playtest](docs/VEHICLES.md) |
+| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Smooth movement recovery (`NaN`/`Inf` immediate kick, no tick-1 `RejectedDisconnect` freeze), `UndergroundStash` nested cargo (`CT01`+`NC01`) & post-restart `ActionDigOutStash`, `spawn_product` metadata (`quantity`, `wetness`, `FoodStageType::Raw`, `register_ground_item`), skinning player corpse cleanup, drop orientation, and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
+| 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Server-side external-mag bolt/pump cycling (`CR527`, `CZ550`, `SSG82`, `Pioneer`, `SV98`), `ActionLoadMagazine(152)`, `ActionEmptyMagazine(153)`, `ActionUnpackBox(172)`, `FirearmAction(311..=321)`, `Mag_Bizon_64Rnd`/`Mag_Pioneer_5Rnd`, proximity traps (`BearTrap`, `LandMineTrap`, `TripwireTrap` w/ 2.5s grace & `world_store` persistence), disarm/remote detonator (`41, 42, 58, 60, 61, 235`), and PvP `relative_hit_dir_deg` tested; live 2-client retail playtest pending. |
+| 8 | Infected AI & Wildlife | 🟡 Server implemented, retail checks pending | Directional detection, stance-aware melee LOS (wall/0.9m low-cover core rays & clamp guards), distractions, vaulting, crawling, six wildlife species, hunting, carcass `spawn_product` metadata, and player-corpse skinning cleanup. [Verification guide](docs/CREATURE_PLAYTEST.md) |
+| 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Server rules and partial retail coverage | Installed recipe lookup, deployed `Tent` cargo persistence (`BB01`+`MAT1`+`CT01`/`NC01`), indoor fireplaces/ovens (`19..=23`) on static WRP buildings, base actions (`199, 200, 201, 288, 289, 290`), Watchtower upper levels (`level_1_*..level_3_*`), and plot persistence tested; live 2-client check pending. [Verification checklist](docs/CRAFTING_PLAYTEST.md) |
+| 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | 🟡 Retail checks pending | Server driving, suspension, collision damage, crash/ejection shock unconsciousness & engine shutoff, `VehicleRepair` NetSync broadcast & targeted wheel/part repair, and persistent cargo implemented. [Vehicle tests and playtest](docs/VEHICLES.md) |
 | 11 | Persistence, Modding & Enforce Scripting | ✅ Done (Automated E2E) | Full sandboxed Enforce VM (preprocessor/OOP/generics/`init.c`), PBO script loader, `@CF`/`@VPPAdminTools` RPCs & `sigVer=2` E2E, plus vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity + `import-vanilla`/`export-vanilla` CLI; optional live retail `DayZ_x64.exe` loopback smoke-test runs on Windows via `scripts/run-stage12-modded-loopback.ps1` |
 | 12 | Ops, Multi-Map, Linux Port & QA / Soak | Linux and Windows · simulated QA | [Map setup, metrics and soak testing](docs/LINUX_AND_SOAK.md) |
 
@@ -185,7 +185,7 @@ The workspace automated test suite (`cargo test --workspace --offline --locked`)
 - ✅ **DONE** — Retail NetSync `[Bools | Ints | Floats]` alignment across `ZombieBase` and item, vehicle and building encoders
 - ✅ **DONE** — Spatial bubble actor priority, controlled-object exclusion, immediate refresh on radius or control changes and cancellation of deferred creates
 - ✅ **DONE** — `UpdateNetworkInputActions(9)` supports 1–64 timestamped on-foot moves and a bit-packed transport snapshot with optional rotation and network ID prefix. Repeated input ticks are processed once.
-- ✅ **DONE** — UDP loopback tests for proximity, tuned radio and raised megaphone delivery, plus relay tests for quota and listener filtering
+- ✅ **DONE** — UDP loopback tests for proximity, tuned radio and raised megaphone delivery, ground `BaseRadio`/`PASBroadcaster` (`254..=256`, `RD01` battery/drop/drain persistence), VoN single-delivery UDP relay with game-channel fallback only when raw UDP is unavailable/fails, and relay tests for quota and listener filtering
 - 🟡 **PARTIAL / PLAYTEST** — Unverified field layouts, RPC behaviors, controller deltas and older transport history remain open. Retail audio playback and device tuning need a [multi-client playtest](docs/WIRE_PROTOCOL.md#retail-checks).
 
 ### 4. World, Terrain, Static Buildings/Doors & NavMesh
@@ -208,44 +208,44 @@ The workspace automated test suite (`cargo test --workspace --offline --locked`)
 - 🟡 **RETAIL PLAYTEST** — Verify multi-hour turnover with connected players, item quantity and condition display, wetness, event placement and audiovisual effects. Wetness currently runs server-side. Retail effect and timing parity remain unverified.
 
 ### 6. Player Movement, Inventory, Actions & Survival/Medical
-- ✅ **DONE** — Authoritative on-foot movement validation (`UpdateNetworkInputActions` & `UpdateDayZPlayer` smooth clamp recovery without permanent freeze or lag-spike kicks), 1 ms tick loop, terrain height tracking, and single-batch fall damage
+- ✅ **DONE** — Authoritative on-foot movement validation (`UpdateNetworkInputActions` & `UpdateDayZPlayer` smooth clamp recovery without tick-1 `RejectedDisconnect` freeze, immediate `NaN`/`Inf` disconnect), 1 ms tick loop, terrain height tracking, and single-batch fall damage
 - ✅ **DONE** — Default vanilla starting loadout, `CreateLocation` (`Ground`, `Attachment`, `Cargo`, `Hands`, `ProxyCargo`), ground-to-hands/inventory manipulation, drop orientation (`loot_orientation_matrix` / `tick_throws`), thrown-item pickup, and stack split/combine
-- ✅ **DONE** — Core interactions working live: doors, water pumps, eat/drink, bandaging, opening canned food, and roadflare toggle
+- ✅ **DONE** — Core interactions working server-side: doors (static/dynamic `_DE`/multi-door fallback + persistent failure logging), water pumps, eat/drink, bandaging, opening canned food, roadflare toggle, `UndergroundStash` nested cargo (`CT01`+`NC01`) & post-restart `ActionDigOutStash`, `spawn_product` metadata (`quantity`, `wetness`, `FoodStageType::Raw`, `register_ground_item`), and player-corpse skinning cleanup
 - ✅ **DONE** — Core vitals and HUD sync (`ERPC_SYNC_DISPLAY_STATUS`): health, blood, shock, stamina, hunger/thirst, temperature, bleeding, and broken legs
 - ✅ **DONE** — Medical/disease state machine structs (`6` diseases, symptoms, stomach digestion, unconsciousness, restraints, blood/IVs)
-- 🟡 **PARTIAL / PLAYTEST** — Pond drinking and filling, liquid transfers and purification, tent deployment and packing, hunting traps, gathering, fishing, gardening, NVGs, skinning and burial now have server handlers. Verify action payloads, timing and visible state on retail clients.
+- 🟡 **PARTIAL / PLAYTEST** — Pond drinking and filling, liquid transfers and purification, tent deployment and packing, hunting traps, gathering, fishing, gardening, NVGs, skinning and burial have server handlers and automated tests. Verify action payloads, timing and visible state on live 2-client retail sessions.
 - 🟡 **PARTIAL / PLAYTEST** — Target treatment and feeding recheck reach before applying effects. Blood collection records donor type through IV crafting and transfusion. Disease exposure, garment wetness, insulation, wear, fracture speed limits and shock recovery have server rules. Retail rates and symptom presentation need comparison.
 - 🟡 **PARTIAL / PLAYTEST** — Swimming, breath loss and recovery, thrown item arcs, ladder bounds and obstacle vault costs use terrain and classified WRP placements. Coverage depends on map records and approximate model bounds. See the [two-client verification checklist](docs/PLAYER_PLAYTEST.md).
 
 ### 7. Combat, Firearms, Weapon FSM & Explosives
 - ✅ **DONE** — Melee combat (`INPUT_UDT_MELEE_TARGET`, `Combat.agf` hits, stagger, reach & front-hemisphere checks)
-- ✅ **DONE** — Armor profile integration, ballistic solver, `CreateWeapon(43)` FSM, `FireWeapon(29)`, `ShotEventBatch(111)`, and `ImpactEffects(26..28)` wire parity
-- ✅ **DONE** — Server-side shot matching, per-shot hit limits, ammunition accounting, and magazine attachment persistence with regression tests
-- 🟡 **PARTIAL / PLAYTEST** — Timed explosive damage and extended damage types. Proximity triggers and non-damaging grenade effects are outside the timed damage handler.
-- 🟡 **PARTIAL / PLAYTEST** — Live retail client end-to-end firearm playtest (shooting, chambering, magazine load/detach/swap, jamming, optics, recoil, bullet drop, penetration, and hit registration)
-- 🟡 **PARTIAL / PLAYTEST** — Live playtest of thrown grenades/explosives, landmines/bear traps, and crouch/prone bone-accurate hitboxes
+- ✅ **DONE** — Armor profile integration, ballistic solver, `CreateWeapon(43)` FSM, `FireWeapon(29)`, `ShotEventBatch(111)`, `ImpactEffects(26..28)` wire parity, and PvP `relative_hit_dir_deg` directional damage sync
+- ✅ **DONE** — Server-side shot matching, per-shot hit limits, ammunition accounting, external-mag bolt/pump cycling (`CR527`, `CZ550`, `SSG82`, `Pioneer`, `SV98`), `ActionLoadMagazine(152)`, `ActionEmptyMagazine(153)` with overflow-to-ground, `ActionUnpackBox(172)`, `FirearmAction(311..=321)`, `Mag_Bizon_64Rnd`/`Mag_Pioneer_5Rnd`, and magazine attachment persistence with regression tests
+- ✅ **TESTED** — Proximity combat traps (`BearTrap`, `LandMineTrap`, `TripwireTrap` with 2.5s arming grace, player+creature eligibility, and `world_store` persistence) plus disarm and remote detonator actions (`41, 42, 58, 60, 61, 235`), cleanly separated from animal snares
+- 🟡 **PARTIAL / PLAYTEST** — Live 2-client retail firearm playtest (shooting, chambering, magazine load/detach/swap, jamming, optics, recoil, bullet drop, penetration, and PvP hit registration)
+- 🟡 **PARTIAL / PLAYTEST** — Live 2-client retail playtest of thrown grenades/explosives, landmines/bear traps/tripwires, and crouch/prone bone-accurate hitboxes
 
 ### 8. Infected AI & Wildlife
 - ✅ **DONE** — Retail `infected.agr` `initialState` + `updateState` byte-for-byte replication (`MovementSpeed`, `MovementDirection`, `VariationsStance`, `IdleState`, `TurnDir`, `CMD_ATTACK/HIT/DEATH/TURN`)
 - ✅ **DONE** — `ZombieBase::scriptSynchronization` (`m_MindState` audio/aggro sync), navmesh A* pathing, door/wall LOS, EMA speed smoothing, per-session LOD cadence, and unreliable routine animation updates
 - ✅ **DONE** — Live playtest verified smooth infected movement (no stutter/jitter) and crash-free death/respawn flow
-- ✅ **TESTED** — Infected melee checks facing and reach at swing start (±55°, 1.45 m) and impact (±65°, 1.65 m), stance-aware LOS height (`1.2 m` erect, `0.8 m` crouch, `0.35 m` prone + `0.5 m` mid-torso check) against walls/low cover, and movement-clamp divergence guards.
+- ✅ **TESTED** — Infected melee checks facing and reach at swing start (±55°, 1.45 m) and impact (±65°, 1.65 m), stance-aware LOS height (`1.2 m` erect, `0.8 m` crouch + `0.5 m` core, `0.35 m` prone + `0.25 m` core) against walls/0.9m low cover, and movement-clamp divergence guards.
 - ✅ **IMPLEMENTED** — Infected vault mapped low obstacles with `CMD_VAULT` and crawl after leg damage with `CMD_CRAWL`. Stance, directional sight and hearing, last known positions, thrown items, vehicle sounds and smoke influence pursuit.
-- ✅ **IMPLEMENTED** — Wolf, bear, deer, boar, hare and hen use species-specific animation updates for movement, turns, alertness, injury and stopping. Wildlife deaths create lootable carcasses. Timed skinning releases remaining cargo and produces species-dependent items.
+- ✅ **IMPLEMENTED** — Wolf, bear, deer, boar, hare and hen use species-specific animation updates for movement, turns, alertness, injury and stopping. Wildlife deaths create lootable carcasses. Timed skinning releases remaining cargo, registers `spawn_product` metadata (`quantity`, `wetness`, `FoodStageType::Raw`, ground registry), and prunes skinned player corpses (`dead_player_corpses`).
 - 🟡 **RETAIL PLAYTEST** — Recheck melee, traversal, stealth, wildlife animation, hunting and inventory behavior with two retail clients. See the [automated checks and LAN scenarios](docs/CREATURE_PLAYTEST.md).
 
 ### 9. Crafting, Fireplaces/Cooking, Base Building & Horticulture
 - ✅ **DONE** — Validate ingredients, quantity, condition and reach. Reject unknown recipe IDs and reserve outputs before consuming inputs.
-- ✅ **DONE** — Track fire energy, weather, heat and drying, roasting and cookware. Save food stages on tracked ground items and in player inventories. Replay fireplace and structure NetSync on entry.
-- ✅ **DONE** — Deploy kits, charge attached materials, check part dependencies, credit salvage and save gate, lock and tent state. Grow nine-slot plots with water, rain, fertilizer and treatment across restarts.
-- 🟡 **PARTIAL** — Resolve installed recipe IDs and execute built-in and supported literal recipes. Custom script effects, remaining recipes, indoor fireplaces, watchtower parts and client food-stage and plant updates remain open.
-- 🟡 **RETAIL PLAYTEST** — Verify recipe coverage, fire and smoke effects, construction costs, lock interactions, tent packing and harvest with two clients. See the [crafting and camp checklist](docs/CRAFTING_PLAYTEST.md).
+- ✅ **DONE** — Track fire energy, weather, heat and drying, roasting and cookware; support indoor fireplaces/ovens (`19..=23`) on static WRP buildings; save food stages on tracked ground items and in player inventories; replay fireplace and structure NetSync on entry.
+- ✅ **DONE** — Deploy kits, charge attached materials, check part dependencies, credit salvage, support base actions (`199, 200, 201, 288, 289, 290`) and Watchtower upper levels (`level_1_*..level_3_*`), and save gate, lock, and deployed `Tent` cargo (`BB01`+`MAT1`+`CT01`/`NC01`) across restarts. Grow nine-slot plots with water, rain, fertilizer and treatment across restarts.
+- 🟡 **PARTIAL** — Resolve installed recipe IDs and execute built-in and supported literal recipes. Custom script effects, remaining recipes, and client food-stage and plant updates remain open.
+- 🟡 **RETAIL PLAYTEST** — Verify recipe coverage, indoor fireplaces, fire and smoke effects, construction costs, lock interactions, tent packing/cargo persistence and harvest with two retail clients. See the [crafting and camp checklist](docs/CRAFTING_PLAYTEST.md).
 
 ### 10. Vehicles (Cars, Trucks, Motorbikes & Boats)
 - ✅ **DONE** — Simulate wheel contact, damped suspension, traction, braking, automatic and manual gears, motorbike lean, boat flotation, grounding and deep-water engine stalls.
-- ✅ **DONE** — Check vehicle movement against terrain, mapped obstacles and other vehicle footprints. Apply impact damage and shock, eject crew on severe impacts and synchronize seats and player positions.
-- ✅ **DONE** — Equip mission-configured parts, transfer measured fuel, coolant and oil, and restore vehicle state, installed parts and nested trunk cargo across restarts.
-- 🟡 **RETAIL PLAYTEST** — Verify controls, seat animations, installed parts, refueling, cargo, handling and collision behavior with two retail clients. Collision geometry and handling are approximations. See [vehicle tests and playtest](docs/VEHICLES.md).
+- ✅ **DONE** — Check vehicle movement against terrain, mapped obstacles and other vehicle footprints. Apply impact damage and shock, eject crew on severe impacts, sync crash/ejection unconsciousness & engine shutoff, and synchronize seats and player positions.
+- ✅ **DONE** — Equip mission-configured parts, broadcast `VehicleRepair` NetSync & targeted wheel/part repair, transfer measured fuel, coolant and oil, and restore vehicle state, installed parts and nested trunk cargo across restarts.
+- 🟡 **RETAIL PLAYTEST** — Verify controls, seat animations, installed parts, repairs, refueling, cargo, handling and collision behavior with two retail clients. Collision geometry and handling are approximations. See [vehicle tests and playtest](docs/VEHICLES.md).
 
 ### 11. Persistence, Modding & Enforce Scripting
 - ✅ **DONE** — Async atomic binary persistence (`players.bin`, `world_objects.bin`, container cargo, rolling backups, `storageAutoFix`)
@@ -256,7 +256,7 @@ The workspace automated test suite (`cargo test --workspace --offline --locked`)
 
 ### 12. Operations, Multi-Map, Linux Port & QA / Soak Testing
 - ✅ **DONE** — Vanilla-compatible CLI flags (`-config`, `-port`, `-profiles`, `-mod`, `-dologs`, `-adminlog`, `-netlog`), ban/whitelist enforcement, timed shutdown scheduler, and Prometheus `/metrics`
-- ✅ **TESTED** — Full Windows workspace test suite (`cargo test --workspace --offline --locked`) passed (`1,286 passed, 0 failed, 77 ignored` across `77` suites). [CI](.github/workflows/ci.yml) targets Windows and Linux and runs four synthetic missions on Linux.
+- ✅ **TESTED** — Full Windows workspace test suite (`cargo test --workspace --offline --locked`) passed (`1,323 passed, 0 failed, 77 ignored` across `77` suites). [CI](.github/workflows/ci.yml) targets Windows and Linux and runs four synthetic missions on Linux.
 - ✅ **IMPLEMENTED** — Livonia/Enoch, Sakhal/Sakhalin and Workshop map selection, with independent X and Z bounds from WRP data or configured dimensions.
 - ✅ **IMPLEMENTED** — Linux x86_64 UDP, OpenSSL transport, native library loading and graceful SIGINT/SIGTERM shutdown. Live Steam authentication and licensed adapter integration on Linux remain unverified.
 - **SIMULATED QA** — [Results and commands](docs/LINUX_AND_SOAK.md#recorded-simulated-results) · [Performance & Benchmarks](#performance--benchmarks). Both the 12-player and 120-player two-hour soaks passed with **0 missed 30 Hz deadlines** across three runs (`~0.30 ms/tick`), alongside the eight-hour economy test and connected-session loopback transfer check.
@@ -266,10 +266,10 @@ The workspace automated test suite (`cargo test --workspace --offline --locked`)
 
 ## Immediate Next Priorities
 
-1. **Multi-client retail load & mod playtesting** — Validate sustained real-world playtests with full retail map assets, vehicles, bases, and Workshop mod packs on top of the optimized 30 Hz core.
-2. **Quick Infected Melee Cone/Reach Re-Check:** Confirm tightened `1.45m` start / `1.65m` impact reach and forward facing cone (`±55°` / `±65°`) in live combat.
-3. **Firearms & Vehicles End-to-End Playtesting:** Validate shooting, reloading, ballistics, and drivable vehicles with real retail clients.
-4. **Remaining Actions, Doors & World Systems:** Verify pond and ladder coverage on retail maps and finish edge-case building doors (~10%), full crafting/cooking/base-building actions, and verify loot turnover and dynamic events during an extended retail session.
+1. **Multi-client retail load & mod playtesting** — Validate sustained real-world 2-client retail playtests with full map assets, vehicles, bases, ground radios/VoN, and Workshop mod packs on top of the optimized 30 Hz core.
+2. **Infected Melee, Stance LOS & Proximity Trap Retail Check:** Confirm tightened `1.45m`/`1.65m` melee cone, crouch/prone low-cover LOS, and live `BearTrap`/`LandMineTrap`/`TripwireTrap` visual/audio feedback in 2-client combat.
+3. **Firearms, Magazines & Vehicles 2-Client Playtesting:** Validate bolt/pump cycling (`CR527`, `CZ550`, `SSG82`, `Pioneer`, `SV98`), magazine load/empty/box unpack, vehicle repair NetSync, crash unconsciousness, and PvP hit direction indicators with live retail clients.
+4. **Remaining Actions, Doors, Stashes & Camp Systems:** Verify pond/ladder coverage, edge-case building doors, post-restart `UndergroundStash`/`Tent` cargo, indoor fireplaces, and Watchtower upper levels during a live retail session.
 5. **Live Modded Client Smoke-Test:** Run optional live retail `DayZ_x64.exe` modded loopback validation on Windows via `scripts/run-stage12-modded-loopback.ps1` (automated matched-PBO `@CF`/`@VPPAdminTools`, Enforce VM, and vanilla storage parity are complete).
 6. **Retail Linux verification** — Validate authorized Steam joins, DLC assets and Workshop terrain collisions with matching clients.
 

@@ -189,6 +189,30 @@ impl<'a> VonClientVoiceData<'a> {
     }
 }
 
+/// Outcome of attempting primary raw-UDP VoN retransmit before falling back to the game channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VonDeliveryPath {
+    /// Raw UDP `send_to` succeeded; skip `send_unreliable_game_message` to avoid duplicate delivery.
+    RawUdpOnly,
+    /// Destination address was missing or `send_to` failed; fall back to `send_unreliable_game_message`.
+    GameChannelFallback,
+}
+
+/// Select single-delivery VoN retransmit path when `tx_socket` is present.
+#[inline]
+pub fn select_von_delivery_path<A, E>(
+    dest_addr: Option<A>,
+    mut try_udp_send: impl FnMut(A) -> Result<usize, E>,
+) -> VonDeliveryPath {
+    if let Some(addr) = dest_addr
+        && try_udp_send(addr).is_ok()
+    {
+        VonDeliveryPath::RawUdpOnly
+    } else {
+        VonDeliveryPath::GameChannelFallback
+    }
+}
+
 /// Maps `VoN` quality `0..=10` to retail Opus bitrate (`bps`) per `0x140B52F80` (`-1000` = auto).
 #[inline]
 pub const fn retail_opus_bitrate_bps(quality: u32) -> i32 {
@@ -1720,6 +1744,35 @@ mod tests {
                 assert_eq!(c_fast, out_fast, "route_with_candidates vs route_frame mismatch at n={n}");
             }
         }
+    }
+
+    #[test]
+    fn select_von_delivery_path_avoids_duplicate_send_when_udp_succeeds_and_falls_back_on_missing_or_err() {
+        let mut udp_attempts = 0usize;
+        let path_ok = select_von_delivery_path(Some("127.0.0.1:2302"), |_addr| -> Result<usize, ()> {
+            udp_attempts += 1;
+            Ok(48)
+        });
+        assert_eq!(path_ok, VonDeliveryPath::RawUdpOnly);
+        assert_eq!(udp_attempts, 1);
+
+        let mut missing_attempts = 0usize;
+        let path_missing =
+            select_von_delivery_path(None::<&str>, |_addr| -> Result<usize, ()> {
+                missing_attempts += 1;
+                Ok(48)
+            });
+        assert_eq!(path_missing, VonDeliveryPath::GameChannelFallback);
+        assert_eq!(missing_attempts, 0);
+
+        let mut err_attempts = 0usize;
+        let path_err =
+            select_von_delivery_path(Some("127.0.0.1:2302"), |_addr| -> Result<usize, &'static str> {
+                err_attempts += 1;
+                Err("wouldblock")
+            });
+        assert_eq!(path_err, VonDeliveryPath::GameChannelFallback);
+        assert_eq!(err_attempts, 1);
     }
 }
 

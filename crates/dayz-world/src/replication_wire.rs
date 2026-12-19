@@ -2332,7 +2332,9 @@ fn is_firearm_weapon_class_lower(lower: &str) -> bool {
         "aug",
         "augshort",
         "b95",
+        "bizon",
         "colt1911",
+        "cr527",
         "crossbow",
         "cz527",
         "cz550",
@@ -2366,6 +2368,7 @@ fn is_firearm_weapon_class_lower(lower: &str) -> bool {
         "mp18",
         "mp5k",
         "p1",
+        "pioneer",
         "pm73rak",
         "pp19",
         "r12",
@@ -2373,6 +2376,7 @@ fn is_firearm_weapon_class_lower(lower: &str) -> bool {
         "rpg7",
         "ruger1022",
         "saiga",
+        "savannah",
         "scarh",
         "scarl",
         "scout",
@@ -5927,5 +5931,15 @@ mod tests {
         assert_eq!(lock.rpc_type, ERPC_CODE_LOCK_RESPONSE);
         let mut lr = QStreamReader::new(&lock.rpc_params);
         assert!(lr.read_bool().unwrap());
+    }
+
+    #[test]
+    fn firearm_class_check_covers_cr527_pioneer_bizon_and_savannah() {
+        for cls in ["CR527", "CR527_Black", "Pioneer", "Bizon", "PP19_Bizon", "Savannah"] {
+            assert!(
+                is_firearm_weapon_class(cls),
+                "expected {cls} to be classified as a firearm weapon class"
+            );
+        }
     }
 }

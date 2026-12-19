@@ -881,6 +881,58 @@ pub(super) fn fill(v: &mut VehicleRuntimeState, action: i32, item: &str, ml: f32
     };
     (used > 0.).then_some((ml - used * 1000.).max(0.))
 }
+
+/// Apply action-specific or targeted part/wheel repair to `v` and sync the updated health
+/// of any repaired attached child items into `hp` and `world`. Returns the vehicle's
+/// overall normalized health (`chassis_health01.min(engine_health01)`).
+pub(super) fn repair_vehicle_and_sync_parts(
+    world: &mut WorldReplicationRuntime,
+    hp: &mut HashMap<NetId, f32>,
+    v: &mut VehicleRuntimeState,
+    action_id: i32,
+    target_part_oid: Option<u64>,
+    component_idx: Option<i32>,
+    part_name: Option<&str>,
+    delta: f32,
+    now_ms: u64,
+) -> f32 {
+    let repaired_part_oids: Vec<u64> = match action_id {
+        226 | 228 | 229 => {
+            v.repair_engine(delta);
+            Vec::new()
+        }
+        222..=225 | 227 => {
+            v.repair_chassis(delta);
+            v.parts
+                .attached_items
+                .iter()
+                .filter(|(_, cls, _)| cls.to_ascii_lowercase().contains("radiator"))
+                .map(|(oid, _, _)| *oid)
+                .collect()
+        }
+        _ => v.repair_targeted_part(delta, target_part_oid, component_idx, part_name),
+    };
+
+    for part_oid in repaired_part_oids {
+        let Some(new_hp01) = v
+            .parts
+            .attached_items
+            .iter()
+            .find(|(oid, _, _)| *oid == part_oid)
+            .map(|(_, _, h)| (*h).clamp(0.0, 1.0))
+        else {
+            continue;
+        };
+        if let Some(part_net_id) = world.registry().get_by_object_id(part_oid).map(|o| o.net_id) {
+            let hp100 = (new_hp01 * 100.0).clamp(0.0, 100.0);
+            hp.insert(part_net_id, hp100);
+            let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(hp100, 100.0);
+            let _ = world.set_entity_health(part_net_id, level, ruined, now_ms);
+        }
+    }
+
+    v.chassis_health01.min(v.engine_health01)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,6 +1466,39 @@ mod tests {
         )
         .expect("magazine ammo change must trigger save");
         assert_ne!(d3, d2);
+    }
+
+    #[test]
+    fn repair_vehicle_and_sync_parts_updates_targeted_wheel_world_health() {
+        let mut world = WorldReplicationRuntime::new(20, 500.).unwrap();
+        let root = spawn(&mut world, "OffroadHatchback", None);
+        let root_oid = world.registry().get(root).unwrap().object_id;
+        let mut v =
+            VehicleRuntimeState::new_with_defaults(root_oid, "OffroadHatchback", [20., 10., 20.], 0.);
+        v.parts = VehiclePartsState::empty(&v.spec);
+        let w0 = spawn(&mut world, "HatchbackWheel", Some(root));
+        let w1 = spawn(&mut world, "HatchbackWheel", Some(root));
+        let w0_oid = world.registry().get(w0).unwrap().object_id;
+        let w1_oid = world.registry().get(w1).unwrap().object_id;
+        let mut hp = HashMap::from([(w0, 20.0), (w1, 25.0)]);
+        v.parts.attach_part(&v.spec, w0_oid, "HatchbackWheel", 0.20);
+        v.parts.attach_part(&v.spec, w1_oid, "HatchbackWheel", 0.25);
+
+        let overall = repair_vehicle_and_sync_parts(
+            &mut world,
+            &mut hp,
+            &mut v,
+            218,
+            Some(w1_oid),
+            None,
+            None,
+            0.35,
+            100,
+        );
+        assert!((overall - 1.0).abs() < 1e-5);
+        assert!((hp[&w0] - 20.0).abs() < 1e-4);
+        assert!((hp[&w1] - 60.0).abs() < 1e-4);
+        assert_eq!(world.registry().get(w1).unwrap().global_health_level, 1);
     }
 }
 

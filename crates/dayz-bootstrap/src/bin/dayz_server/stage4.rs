@@ -1,6 +1,8 @@
 mod camp;
+mod combat_traps;
 mod field;
 mod mobility;
+mod mp_sync;
 mod protection;
 use super::{
     vehicle_world::{self, FxHashMap, VehiclePersistDigest, VehicleSaveScratch},
@@ -101,8 +103,9 @@ use dayz_enforce::{
         VehicleBody, VehicleDriverInput, VehicleKind, VehicleRuntimeState, decode_vehicle_payload,
     },
     world_storage::{
-        AsyncWorldObjectStore, PersistedChildItem, PersistedWorldObject, WorldObjectKind,
-        decode_world_container_payload, encode_world_container_payload,
+        AsyncWorldObjectStore, PersistedChildItem, PersistedContainerChild, PersistedWorldObject,
+        WorldObjectKind, decode_world_container_payload, decode_world_container_tree_payload,
+        encode_world_container_payload, encode_world_container_tree_payload,
     },
 };
 use dayz_pbo::{
@@ -808,6 +811,7 @@ pub(super) struct Stage4Coordinator {
     pub(super) throws: HashMap<NetId, (Toss, f32)>,
     pub(super) recently_thrown_items: HashMap<NetId, ThrownItemEnvelope>,
     field: field::FieldState,
+    combat_traps: combat_traps::CombatTrapsState,
     pub item_health: HashMap<NetId, f32>,
     pub item_rotation_flags: HashMap<String, u32>,
     pub active_energy_items: HashMap<NetId, ActiveEnergyItemState>,
@@ -1170,6 +1174,7 @@ impl Stage4Coordinator {
             throws: HashMap::new(),
             recently_thrown_items: HashMap::new(),
             field: Default::default(),
+            combat_traps: Default::default(),
             item_health: HashMap::new(),
             item_rotation_flags: HashMap::new(),
             active_energy_items: HashMap::new(),
@@ -4127,6 +4132,7 @@ impl Stage4Coordinator {
         let despawned_oid = self.world_runtime.registry().get(net_id).map(|o| o.object_id);
         if let Some(oid) = despawned_oid {
             self.armed_explosives.remove(&oid);
+            self.combat_traps.remove_entity(oid);
             self.magazine_ammo.remove(&net_id);
             self.weapon_states.remove(&net_id);
             self.field.remove(oid);
@@ -4137,6 +4143,7 @@ impl Stage4Coordinator {
             self.session_hands_item
                 .retain(|_, &mut held_oid| held_oid != oid);
         }
+        self.prune_dead_player_corpse(net_id);
         let mut targets: Vec<SessionId> = self
             .sessions
             .values()
@@ -5128,6 +5135,7 @@ impl Stage4Coordinator {
         main_item_oid: Option<u64>,
         target_oid: Option<u64>,
         component_idx: Option<i32>,
+        part_type: Option<&str>,
         now_ms: u64,
     ) -> &'static str {
         let Some((player_oid, ppos, pyaw, current_veh_oid)) =
@@ -5218,21 +5226,9 @@ impl Stage4Coordinator {
                 if eject_speed > 5.0 {
                     let dmg = ((eject_speed - 5.0) * 4.5).clamp(4.0, 55.0);
                     let shock = (dmg * 1.5).clamp(5.0, 75.0);
-                    let died = if let Some(sess) = self.sessions.get(&session)
-                        && let Some(sim) = self.enforce_mission.player_sim_mut(&sess.uid)
-                    {
-                        sim.vitals.health = (sim.vitals.health - dmg).max(0.0);
-                        sim.vitals.shock = (sim.vitals.shock + shock).min(100.0);
-                        !sim.vitals.is_alive()
-                    } else {
-                        false
-                    };
-                    if died {
-                        self.finalize_player_death(
-                            server, session, player_oid, player_oid, false, now_ms,
-                        );
-                    }
-                    self.sync_session_vitals(server, session);
+                    self.apply_vehicle_trauma_and_sync(
+                        server, session, player_oid, dmg, shock, now_ms,
+                    );
                 }
                 self.broadcast_vehicle_crew_sync(server, veh_net_id, Some(session));
                 "vehicle_get_out"
@@ -5500,47 +5496,18 @@ impl Stage4Coordinator {
                 "vehicle_pushed"
             }
             ResolvedActionKind::VehicleRepair { action_id } => {
-                let Some((veh_net_id, _)) =
-                    self.find_vehicle_near(target_oid.or(current_veh_oid), ppos, 4.5)
-                else {
-                    return "vehicle_repair_missing";
-                };
-                let Some((tool_oid, _)) = main_item_oid
-                    .and_then(|oid| self.accessible(session, oid).map(|(_, name)| (oid, name)))
-                    .filter(|(_, name)| {
-                        matches!(
-                            name.as_str(),
-                            "blowtorch" | "tirerepairkit" | "epoxyputty" | "toolbox" | "wrench"
-                        )
-                    })
-                else {
-                    return "vehicle_repair_tool_missing";
-                };
-                let health_opt = if let Some(v) = self.vehicles.get_mut(&veh_net_id) {
-                    match action_id {
-                        226 | 228 | 229 => {
-                            v.repair_engine(0.35);
-                        }
-                        222..=225 | 227 => {
-                            v.repair_chassis(0.35);
-                        }
-                        _ => {
-                            v.repair_wheels(0.35);
-                        }
-                    }
-                    Some(v.chassis_health01.min(v.engine_health01))
-                } else {
-                    None
-                };
-                if let Some(health) = health_opt {
-                    let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(health, 1.);
-                    let _ = self
-                        .world_runtime
-                        .set_entity_health(veh_net_id, level, ruined, now_ms);
-                }
-                self.apply_item_wear_or_consume(server, session, tool_oid, 0.0, false, 4.0, now_ms);
-                self.persist_vehicle_state(veh_net_id);
-                "vehicle_repaired"
+                self.execute_vehicle_repair(
+                    server,
+                    session,
+                    action_id,
+                    main_item_oid,
+                    target_oid,
+                    component_idx,
+                    part_type,
+                    ppos,
+                    current_veh_oid,
+                    now_ms,
+                )
             }
             _ => "vehicle_ignored",
         }
@@ -5868,19 +5835,7 @@ impl Stage4Coordinator {
         }
         for &(oid, dmg, shock) in &crash_injuries {
             if let Some(sid) = self.session_id_for_player_oid(oid) {
-                let alive_after = if let Some(sess) = self.sessions.get(&sid)
-                    && let Some(sim) = self.enforce_mission.player_sim_mut(&sess.uid)
-                {
-                    sim.vitals.health = (sim.vitals.health - dmg).max(0.0);
-                    sim.vitals.shock = (sim.vitals.shock + shock).min(100.0);
-                    sim.vitals.is_alive()
-                } else {
-                    true
-                };
-                self.sync_session_vitals(server, sid);
-                if !alive_after {
-                    self.finalize_player_death(server, sid, oid, oid, false, now_ms);
-                }
+                self.apply_vehicle_trauma_and_sync(server, sid, oid, dmg, shock, now_ms);
             }
         }
         for &(veh_net_id, crash_sev) in &netsync_events {
@@ -6263,6 +6218,20 @@ impl Stage4Coordinator {
                     }
                     self.ce_persisted_ids.insert(net_id, persisted.object_id);
                     bs.restore_supplies(&persisted.payload);
+                    let has_lock = bs.combo_lock.is_some();
+                    if let Some(cargo_tail) =
+                        BaseStructureState::extract_cargo_tail(&persisted.payload, has_lock)
+                        && let Some((_, _, tree)) =
+                            decode_world_container_tree_payload(cargo_tail)
+                    {
+                        self.restore_persisted_container_children(
+                            net_id,
+                            live_oid,
+                            persisted.position,
+                            &tree,
+                            false,
+                        );
+                    }
                     if bs.kind != BaseStructureKind::Tent || bs.has_base {
                         self.field.deployed.insert(live_oid);
                     }
@@ -6356,6 +6325,13 @@ impl Stage4Coordinator {
                         }
                         self.item_health.insert(net_id, hp);
                     }
+                    self.restore_ground_transmitter_state(
+                        net_id,
+                        live_oid,
+                        &persisted.classname,
+                        &persisted.payload,
+                        self.elapsed_ms(),
+                    );
                 }
                 WorldObjectKind::Vehicle => {
                     let mut v = VehicleRuntimeState::new_with_defaults(
@@ -6398,8 +6374,10 @@ impl Stage4Coordinator {
                 }
                 WorldObjectKind::StashContainer => {
                     if let Some((wetness01, qty_opt, children)) =
-                        decode_world_container_payload(&persisted.payload)
+                        decode_world_container_tree_payload(&persisted.payload)
                     {
+                        let is_buried_stash =
+                            persisted.classname.eq_ignore_ascii_case("UndergroundStash");
                         self.ce_persisted_ids.insert(net_id, persisted.object_id);
                         self.world_runtime.set_item_wetness(net_id, wetness01);
                         if let Some(qty) = qty_opt {
@@ -6407,31 +6385,33 @@ impl Stage4Coordinator {
                         }
                         self.item_health
                             .insert(net_id, (persisted.health01 * 100.0).clamp(0.0, 100.0));
-                        for child in children {
-                            if let Ok(child_nid) = self.world_runtime.spawn_world_object(
-                                NetworkObjectSpec {
-                                    kind: EntityKind::Item,
-                                    shape: child.classname.clone(),
-                                    position: persisted.position,
-                                    orientation: yaw_to_mat3(0.0),
-                                    scale: 1.0,
-                                    parent_net_id: Some(net_id),
-                                    local: false,
-                                    initial_flags: 0,
-                                },
-                                0,
-                            ) {
-                                self.world_runtime
-                                    .set_item_wetness(child_nid, child.wetness01);
-                                if let Some(cq) = child.quantity {
-                                    let _ = self.world_runtime.set_item_quantity(child_nid, cq, 0);
-                                }
-                                self.item_health.insert(
-                                    child_nid,
-                                    (child.health01 * 100.0).clamp(0.0, 100.0),
-                                );
-                            }
+                        if is_buried_stash {
+                            self.gameplay_rpc.unregister_ground_item(net_id.raw());
                         }
+                        self.restore_persisted_container_children(
+                            net_id,
+                            live_oid,
+                            persisted.position,
+                            &children,
+                            is_buried_stash,
+                        );
+                        if is_buried_stash
+                            && let Some(&first_child_nid) =
+                                self.world_runtime.registry().children_of(net_id).first()
+                            && let Some(first_child_obj) =
+                                self.world_runtime.registry().get(first_child_nid)
+                        {
+                            self.field
+                                .buried
+                                .insert(live_oid, first_child_obj.object_id);
+                        }
+                        self.restore_ground_transmitter_state(
+                            net_id,
+                            live_oid,
+                            &persisted.classname,
+                            &persisted.payload,
+                            self.elapsed_ms(),
+                        );
                     }
                 }
                 _ => {}
@@ -6692,42 +6672,174 @@ impl Stage4Coordinator {
         }
     }
 
-    pub(super) fn persist_container_object(&mut self, net_id: NetId) {
-        let Some(obj) = self.world_runtime.registry().get(net_id).cloned() else {
-            return;
-        };
-        let Some(store) = self.world_store.as_mut() else {
-            return;
-        };
+    pub(super) fn collect_persisted_container_children(
+        &self,
+        parent_nid: NetId,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Vec<PersistedContainerChild> {
+        if depth >= 16 || *budget == 0 {
+            return Vec::new();
+        }
         let child_ids: Vec<NetId> = self
             .world_runtime
             .registry()
-            .children_of(net_id)
+            .children_of(parent_nid)
             .to_vec();
-        let mut children = Vec::with_capacity(child_ids.len());
+        let mut out = Vec::with_capacity(child_ids.len());
         for cid in child_ids {
+            if *budget == 0 {
+                break;
+            }
             let Some(cobj) = self.world_runtime.registry().get(cid) else {
                 continue;
             };
             if !cobj.is_active() {
                 continue;
             }
+            *budget -= 1;
             let ch_hp01 = self.item_health.get(&cid).copied().unwrap_or(100.0) / 100.0;
             let ch_qty = self.world_runtime.item_quantity(cid).map(|q| q.quantity);
-            children.push(PersistedChildItem {
-                classname: cobj.shape.clone(),
-                health01: ch_hp01,
-                quantity: ch_qty,
-                wetness01: self.world_runtime.item_wetness(cid),
-                is_attachment: false,
+            let (is_attachment, slot_id) = match self.world_runtime.item_location(cid) {
+                Some(CreateLocation::Attachment { slot_id, .. }) => (true, *slot_id),
+                _ => (false, 0),
+            };
+            let food_stage = self
+                .field
+                .food_stages
+                .get(&cobj.object_id)
+                .map_or(0, |s| *s as u8);
+            let ammo_count = self.magazine_ammo.get(&cid).copied();
+            let children = self.collect_persisted_container_children(cid, depth + 1, budget);
+            out.push(PersistedContainerChild {
+                item: PersistedChildItem {
+                    classname: cobj.shape.clone(),
+                    health01: ch_hp01,
+                    quantity: ch_qty,
+                    wetness01: self.world_runtime.item_wetness(cid),
+                    is_attachment,
+                },
+                food_stage,
+                ammo_count,
+                slot_id,
+                children,
             });
         }
+        out
+    }
+
+    fn restore_persisted_container_children(
+        &mut self,
+        parent_nid: NetId,
+        parent_oid: u64,
+        pos: [f32; 3],
+        children: &[PersistedContainerChild],
+        buried: bool,
+    ) {
+        for node in children {
+            let Ok(child_nid) = self.world_runtime.spawn_world_object(
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    shape: node.item.classname.clone(),
+                    position: pos,
+                    orientation: yaw_to_mat3(0.0),
+                    scale: 1.0,
+                    parent_net_id: Some(parent_nid),
+                    local: false,
+                    initial_flags: 0,
+                },
+                0,
+            ) else {
+                continue;
+            };
+            let Some(child_oid) = self
+                .world_runtime
+                .registry()
+                .get(child_nid)
+                .map(|o| o.object_id)
+            else {
+                continue;
+            };
+            let loc = if node.item.is_attachment {
+                CreateLocation::Attachment {
+                    parent_net_id: parent_oid,
+                    slot_id: node.slot_id,
+                }
+            } else {
+                CreateLocation::Cargo {
+                    parent_net_id: parent_oid,
+                    cargo_idx: 0,
+                    row: 0,
+                    col: 0,
+                    flip: false,
+                }
+            };
+            self.world_runtime.set_item_location(child_nid, loc);
+            self.world_runtime
+                .set_item_wetness(child_nid, node.item.wetness01);
+            if let Some(cq) = node.item.quantity {
+                let _ = self.world_runtime.set_item_quantity(child_nid, cq, 0);
+            }
+            let hp01 = node.item.health01.clamp(0.0, 1.0);
+            self.item_health.insert(child_nid, hp01 * 100.0);
+            let (level, ruined) = dayz_enforce::combat::health_level_0_to_4(hp01, 1.0);
+            let _ = self
+                .world_runtime
+                .set_entity_health(child_nid, level, ruined, 0);
+            if node.food_stage != 0
+                && let Some(stage) =
+                    FoodStageType::from_ground_flags(0x4653_0100 | u32::from(node.food_stage))
+            {
+                self.field.food_stages.insert(child_oid, stage);
+            }
+            if let Some(ammo) = node.ammo_count {
+                self.magazine_ammo.insert(child_nid, ammo);
+            }
+            if buried || parent_oid != 0 {
+                self.gameplay_rpc.unregister_ground_item(child_nid.raw());
+            }
+            self.restore_persisted_container_children(
+                child_nid,
+                child_oid,
+                pos,
+                &node.children,
+                buried,
+            );
+        }
+    }
+
+    pub(super) fn persist_container_object(&mut self, net_id: NetId) {
+        let Some(obj) = self.world_runtime.registry().get(net_id).cloned() else {
+            return;
+        };
+        let mut budget = 512usize;
+        let children = self.collect_persisted_container_children(net_id, 0, &mut budget);
+        let Some(store) = self.world_store.as_mut() else {
+            return;
+        };
         let hp01 = self.item_health.get(&net_id).copied().unwrap_or(100.0) / 100.0;
         let qty = self.world_runtime.item_quantity(net_id).map(|q| q.quantity);
-        let payload =
-            encode_world_container_payload(self.world_runtime.item_wetness(net_id), qty, &children);
+        let mut payload = encode_world_container_tree_payload(
+            self.world_runtime.item_wetness(net_id),
+            qty,
+            &children,
+        );
         let yaw = obj.orientation[6].atan2(obj.orientation[8]);
         let saved_id = *self.ce_persisted_ids.entry(net_id).or_insert(obj.object_id);
+        if mp_sync::is_ground_transmitter_shape(&obj.shape) {
+            if let Some(st) = self.active_energy_items.get(&net_id) {
+                mp_sync::append_ground_radio_tag(
+                    &mut payload,
+                    st.switched_on,
+                    st.radio_channel,
+                    st.energy_remaining,
+                );
+            } else if let Some(existing) = store.get(saved_id)
+                && let Some((on, ch, energy)) = mp_sync::decode_ground_radio_payload(&existing.payload)
+            {
+                mp_sync::append_ground_radio_tag(&mut payload, on, ch, energy);
+            }
+        }
         let _ = store.upsert(PersistedWorldObject {
             object_id: saved_id,
             kind: WorldObjectKind::StashContainer,
@@ -6760,10 +6872,14 @@ impl Stage4Coordinator {
     }
 
     fn persist_root_container_if_needed(&mut self, net_id: NetId) {
-        if let Some((root, _, _)) = self.root_entity_of(net_id)
-            && self.is_persistable_world_container(root)
-        {
-            self.persist_container_object(root);
+        if let Some((root, _, _)) = self.root_entity_of(net_id) {
+            if self.base_structures.contains_key(&root) {
+                self.save_structure(root);
+            } else if self.is_persistable_world_container(root) {
+                self.persist_container_object(root);
+            }
+        } else if self.base_structures.contains_key(&net_id) {
+            self.save_structure(net_id);
         } else if self.is_persistable_world_container(net_id) {
             self.persist_container_object(net_id);
         }
@@ -6984,7 +7100,7 @@ impl Stage4Coordinator {
         self.world_runtime
             .item_quantity(mag_net_id)
             .map(|q| q.quantity.max(0.0).round() as u16)
-            .unwrap_or_else(|| Self::default_magazine_capacity_for_classname(classname))
+            .unwrap_or_else(|| Self::default_ammo_or_mag_capacity(classname))
     }
 
     fn initial_weapon_state(&self, nid: NetId, classname: &str) -> WeaponRuntimeState {
@@ -7126,8 +7242,21 @@ impl Stage4Coordinator {
         let mut source = None;
         if let Some(oid) = source_oid {
             let (nid, class) = self.combat_item(session, oid)?;
+            let class_low = class.to_ascii_lowercase();
+            let compat = if attaching {
+                dayz_enforce::combat::weapon_compatible_with_magazine(&shape, &class)
+            } else if loading {
+                if class_low.starts_with("ammo_") {
+                    dayz_enforce::combat::weapon_compatible_with_ammo(&shape, &class)
+                } else {
+                    dayz_enforce::combat::weapon_compatible_with_magazine(&shape, &class)
+                }
+            } else {
+                true
+            };
             if !Self::is_ammo_source(&class)
-                || (!loading && !class.to_ascii_lowercase().starts_with("mag_"))
+                || (!loading && !class_low.starts_with("mag_"))
+                || !compat
                 || self.is_entity_under_root(weapon_nid, nid)
                 || (attaching
                     && self
@@ -7234,12 +7363,29 @@ impl Stage4Coordinator {
             }
         }
         self.weapon_states.insert(weapon_nid, weapon);
-        if let (Some((nid, _)), Some(new_count)) = (source, count) {
-            self.magazine_ammo.insert(nid, new_count);
-            self.sync_magazine_quantity_if_tracked(server, session, nid, new_count, now_ms);
-            self.persist_weapon_or_mag_state(nid);
+        if let (Some((nid, class)), Some(new_count)) = (source, count) {
+            if loading && new_count == 0 && class.to_ascii_lowercase().starts_with("ammo_") {
+                if let Some(oid) = source_oid {
+                    if self.session_hands_item.get(&session) == Some(&oid) {
+                        self.session_hands_item.remove(&session);
+                    }
+                    if let Ok(sj_del) =
+                        ReplicationMessage::SyncJuncture(SyncJunctureMsg::delete_item(oid))
+                            .encode_framed()
+                    {
+                        let _ = server.send_reliable_game_message(session, &sj_del);
+                    }
+                }
+                self.despawn_and_broadcast_delete(server, nid, Some(session));
+                self.forget_ce_item(nid);
+            } else {
+                self.magazine_ammo.insert(nid, new_count);
+                self.sync_magazine_quantity_if_tracked(server, session, nid, new_count, now_ms);
+                self.persist_weapon_or_mag_state(nid);
+            }
         }
         self.persist_weapon_or_mag_state(weapon_nid);
+        self.mark_inventory_dirty(session);
         Some(outcome.jam_chance)
     }
 
@@ -7484,9 +7630,15 @@ impl Stage4Coordinator {
                         .find(|s| s.world_net_id == Some(target_net_id))
                         .map(|s| s.session)
                 {
+                    let target_yaw = self.sessions.get(&target_sess).map_or(0.0, |s| {
+                        self.enforce_mission
+                            .player_sim(&s.uid)
+                            .map_or(s.spawn_yaw, |sim| sim.yaw)
+                    });
+                    let hit_dir_deg = relative_hit_dir_deg(shot.origin, target_pos, target_yaw);
                     if let Ok(dh) = SyncJunctureMsg::damage_hit(
                         1,
-                        0.0,
+                        hit_dir_deg,
                         outcome.health_damage_applied,
                         false,
                         true,
@@ -8838,15 +8990,20 @@ impl Stage4Coordinator {
             if !hit_dist.is_finite() || hit_dist > 2.35 || dy_abs > 1.8 {
                 continue;
             }
-            let target_h = match sim.stance {
-                PlayerStance::Erect | PlayerStance::ErectRaised => 1.2,
-                PlayerStance::Crouch | PlayerStance::CrouchRaised => 0.8,
-                PlayerStance::Prone | PlayerStance::ProneRaised => 0.35,
+            let (target_h, core_h) = match sim.stance {
+                PlayerStance::Erect | PlayerStance::ErectRaised => (1.2, None),
+                PlayerStance::Crouch | PlayerStance::CrouchRaised => (0.8, Some(0.5)),
+                PlayerStance::Prone | PlayerStance::ProneRaised => (0.35, Some(0.25)),
             };
             let los_occluded = self.static_building_colliders.mesh_occludes(
                 [creature_pos[0], creature_pos[1] + 1.2, creature_pos[2]],
                 [player_pos[0], player_pos[1] + target_h, player_pos[2]],
-            ) || (dy_abs > 0.5
+            ) || core_h.is_some_and(|ch| {
+                self.static_building_colliders.mesh_occludes(
+                    [creature_pos[0], creature_pos[1] + 1.2, creature_pos[2]],
+                    [player_pos[0], player_pos[1] + ch, player_pos[2]],
+                )
+            }) || (dy_abs > 0.5
                 && self.static_building_colliders.mesh_occludes(
                     [creature_pos[0], creature_pos[1] + 0.5, creature_pos[2]],
                     [player_pos[0], player_pos[1] + 0.5, player_pos[2]],
@@ -9367,6 +9524,26 @@ impl Stage4Coordinator {
         }
         for (item_net_id, item_state) in dirty_energy_syncs {
             self.broadcast_energy_item_sync(server, item_net_id, &item_state, item_state.owner_session);
+            if !item_state.switched_on
+                && let Some((shape, item_oid, on_ground)) = self
+                    .world_runtime
+                    .registry()
+                    .get(item_net_id)
+                    .map(|o| (o.shape.clone(), o.object_id, o.parent_net_id.is_none()))
+                && Self::is_radio_or_broadcaster_shape(&shape)
+            {
+                if on_ground && mp_sync::is_ground_transmitter_shape(&shape) {
+                    self.persist_ground_transmitter(item_net_id, &item_state);
+                    self.broadcast_transmitter_state_sync(
+                        server,
+                        item_net_id,
+                        item_oid,
+                        &item_state,
+                        item_state.owner_session,
+                    );
+                }
+                self.sync_all_sessions_radio_freq();
+            }
         }
         for (sess_id, dpnid, _oid) in killed_sessions {
             self.finalize_player_death(server, sess_id, 0, 0, false, now_ms);
@@ -9422,6 +9599,27 @@ impl Stage4Coordinator {
             return;
         };
         let low = cls.to_ascii_lowercase();
+        if let Some(kind) = combat_traps::CombatTrapKind::from_classname(&low) {
+            self.combat_traps.traps.insert(
+                oid,
+                combat_traps::ArmedCombatTrap {
+                    object_id: oid,
+                    net_id,
+                    kind,
+                    owner_oid: actor_oid,
+                    armed: true,
+                    arm_ready_ms: now_ms.saturating_add(combat_traps::COMBAT_TRAP_ARMING_GRACE_MS),
+                    attached_explosive_oid: None,
+                },
+            );
+            return;
+        }
+        if combat_traps::is_deployable_combat_explosive(&low)
+            && self.combat_traps.explosive_to_detonator.contains_key(&oid)
+        {
+            self.combat_traps.deployed_explosives.insert(oid);
+            return;
+        }
         // Smoke shares the item timer but is handled before any damage processing.
         let smoke = is_smoke_item(&low);
         if !smoke
@@ -9432,7 +9630,6 @@ impl Stage4Coordinator {
                     | "plastic_explosive"
                     | "claymoremine"
                     | "improvisedexplosive"
-                    | "landmine"
             )
         {
             return;
@@ -9467,12 +9664,16 @@ impl Stage4Coordinator {
             .or_else(|| self.session_hands_item.get(&session).copied())
             && self.can_act_in_combat(session)
             && let Some((nid, _)) = self.combat_item(session, oid)
-            && self
+        {
+            if self
                 .armed_explosives
                 .get(&oid)
                 .is_some_and(|entry| entry.0 == nid)
-        {
-            self.armed_explosives.remove(&oid);
+            {
+                self.armed_explosives.remove(&oid);
+            }
+            self.combat_traps.traps.remove(&oid);
+            self.combat_traps.unpair_explosive(oid);
         }
     }
 
@@ -9501,202 +9702,16 @@ impl Stage4Coordinator {
             else {
                 continue;
             };
-            // A carried item's cached transform can lag behind its owner. Never
-            // detonate a deleted item or a different item reusing the same ID.
-            let Some(item) = self.world_runtime.registry().get(exp_net_id) else {
-                continue;
-            };
-            if item.object_id != exp_oid || item.is_destroyed {
-                continue;
-            }
-            let Some((root, _, root_pos)) = self.root_entity_of(exp_net_id) else {
-                continue;
-            };
-            let live_pos = self
-                .sessions
-                .values()
-                .find(|s| s.world_net_id == Some(root))
-                .map(|s| s.spawn_pos)
-                .unwrap_or(if root_pos == [0.0; 3] {
-                    blast_pos
-                } else {
-                    root_pos
-                });
-            if !live_pos.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            if is_smoke_item(&item.shape.to_ascii_lowercase()) {
-                self.creature_ai.add_smoke(live_pos);
-                self.despawn_and_broadcast_delete(server, exp_net_id, None);
-                self.forget_ce_item(exp_net_id);
-                self.db_dirty = true;
-                continue;
-            }
-            let blast_eye = [live_pos[0], live_pos[1] + 0.35, live_pos[2]];
-
-            // 1. Damage exposed live players within blast radius.
-            let player_targets: Vec<(SessionId, String, u32, [f32; 3], ArmorProfile)> = self
-                .sessions
-                .values()
-                .filter(|s| s.client_state >= 9 && !s.god_mode)
-                .map(|s| {
-                    (
-                        s.session,
-                        s.uid.clone(),
-                        s.dpnid.max(1) as u32,
-                        s.spawn_pos,
-                        s.armor,
-                    )
-                })
-                .collect();
-            for (sid, uid, dpnid_u32, ppos, mut armor) in player_targets {
-                let dx = ppos[0] - live_pos[0];
-                let dy = ppos[1] - live_pos[1];
-                let dz = ppos[2] - live_pos[2];
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                if !dist.is_finite() || dist > blast_radius_m {
-                    continue;
-                }
-                let p_eye = [ppos[0], ppos[1] + 1.1, ppos[2]];
-                if self
-                    .static_building_colliders
-                    .segment_intersects_static(blast_eye, p_eye)
-                {
-                    continue;
-                }
-                let req = HitDamageRequest::from_explosion(
-                    Some(owner_oid.min(u32::MAX as u64) as u32),
-                    dpnid_u32,
-                    dist,
-                    blast_radius_m,
-                    140.0,
-                    now_ms ^ exp_oid ^ u64::from(dpnid_u32),
-                );
-                let out_opt = self
-                    .enforce_mission
-                    .player_sim_mut(&uid)
-                    .filter(|s| s.vitals.is_alive())
-                    .map(|sim| {
-                        let out = resolve_hit_against_player(&mut sim.vitals, &mut armor, &req);
-                        sim.is_unconscious = out.unconscious;
-                        out
-                    });
-                if let Some(out) = out_opt {
-                    if let Some(s) = self.sessions.get_mut(&sid) {
-                        s.armor = armor;
-                        if let Some(nid) = s.world_net_id {
-                            let _ = self.world_runtime.set_entity_health(
-                                nid,
-                                out.global_health_level,
-                                out.is_destroyed,
-                                now_ms,
-                            );
-                        }
-                    }
-                    self.combat_events += 1;
-                    self.db_dirty = true;
-                    self.sync_session_vitals(server, sid);
-                    if out.killed {
-                        self.finalize_player_death(server, sid, owner_oid, exp_oid, false, now_ms);
-                    }
-                }
-            }
-
-            // 2. Damage exposed creatures within blast radius.
-            let attacker = self
-                .sessions
-                .values()
-                .find(|s| s.world_object_id == Some(owner_oid))
-                .map(|s| s.dpnid.max(1) as u64);
-            let creature_targets: Vec<(u64, NetId, u64, [f32; 3])> = self
-                .creature_bindings
-                .iter()
-                .filter_map(|(&cid, &(nid, coid))| {
-                    let a = self.creature_ai.agent(cid)?;
-                    if !a.alive {
-                        return None;
-                    }
-                    let dist = ((a.position[0] - live_pos[0]).powi(2)
-                        + (a.position[1] - live_pos[1]).powi(2)
-                        + (a.position[2] - live_pos[2]).powi(2))
-                    .sqrt();
-                    (dist <= blast_radius_m).then_some((cid, nid, coid, a.position))
-                })
-                .collect();
-            for (cid, cnid, coid, cpos) in creature_targets {
-                let c_eye = [cpos[0], cpos[1] + 1.0, cpos[2]];
-                if self
-                    .static_building_colliders
-                    .segment_intersects_static(blast_eye, c_eye)
-                {
-                    continue;
-                }
-                let dist = ((cpos[0] - live_pos[0]).powi(2)
-                    + (cpos[1] - live_pos[1]).powi(2)
-                    + (cpos[2] - live_pos[2]).powi(2))
-                .sqrt();
-                let req = HitDamageRequest::from_explosion(
-                    Some(owner_oid.min(u32::MAX as u64) as u32),
-                    coid.min(u32::MAX as u64) as u32,
-                    dist,
-                    blast_radius_m,
-                    140.0,
-                    now_ms ^ exp_oid ^ coid,
-                );
-                let Some(agent) = self.creature_ai.agent(cid) else {
-                    continue;
-                };
-                let mut health = agent.health;
-                let pve = self.gameplay_rpc.resolve_pve_hit(
-                    cid,
-                    &mut health,
-                    agent.max_health,
-                    &ArmorProfile::none(),
-                    &req,
-                );
-                let _ = self.creature_ai.apply_damage_with_attacker(
-                    cid,
-                    pve.damage.health_damage_applied,
-                    attacker,
-                );
-                self.combat_events += 1;
-                if pve.killed {
-                    self.mark_creature_dead(cid, cnid, now_ms);
-                    self.kills_recorded += 1;
-                    self.emit_entity_kill_event(server, coid, owner_oid, exp_oid, false);
-                } else {
-                    let _ = self.world_runtime.set_entity_health(
-                        cnid,
-                        pve.damage.global_health_level,
-                        pve.damage.is_destroyed,
-                        now_ms,
-                    );
-                }
-                self.broadcast_creature_health_update(
-                    server,
-                    cnid,
-                    coid,
-                    pve.damage.is_destroyed,
-                    pve.damage.global_health_level,
-                );
-            }
-
-            self.despawn_and_broadcast_delete(server, exp_net_id, None);
-            self.forget_ce_item(exp_net_id);
-            self.db_dirty = true;
-            record(
-                journal,
-                Event {
-                    stage: "explosive_detonated",
-                    length: 0,
-                    source: None,
-                    sha256: None,
-                    classification: Some("explosion"),
-                    matched_header: Some(serde_json::json!({
-                        "explosive_oid": exp_oid,
-                        "radius_m": blast_radius_m,
-                    })),
-                },
+            self.detonate_explosive_now(
+                server,
+                exp_oid,
+                exp_net_id,
+                blast_pos,
+                owner_oid,
+                blast_radius_m,
+                140.0,
+                now_ms,
+                Some(journal),
             );
         }
     }
@@ -10896,6 +10911,7 @@ impl Stage4Coordinator {
             self.step_survival(server, now_ms, surv_dt_secs, journal);
             self.tick_field(now_ms);
             self.tick_continuous_actions(server, now_ms);
+            self.tick_combat_traps(server, now_ms, journal);
             self.tick_armed_explosives(server, now_ms, journal);
         }
 
@@ -11428,11 +11444,13 @@ impl Stage4Coordinator {
                         let mut guard = bridge.borrow_mut();
                         if let Some(sock) = guard.tx_socket.as_ref() {
                             for &target_dpnid in &self.von_recipients_buf {
-                                if let Some(&dest_addr) = self.dpnid_to_addr.get(&target_dpnid) {
-                                    let _ = sock.send_to(&self.von_udp_scratch, dest_addr);
-                                }
-                                if let Some(&target_sess) =
-                                    self.dpnid_to_session.get(&target_dpnid)
+                                let path = dayz_session::von::select_von_delivery_path(
+                                    self.dpnid_to_addr.get(&target_dpnid).copied(),
+                                    |dest_addr| sock.send_to(&self.von_udp_scratch, dest_addr),
+                                );
+                                if path == dayz_session::von::VonDeliveryPath::GameChannelFallback
+                                    && let Some(&target_sess) =
+                                        self.dpnid_to_session.get(&target_dpnid)
                                 {
                                     let _ = server.send_unreliable_game_message(
                                         target_sess,
@@ -11449,6 +11467,13 @@ impl Stage4Coordinator {
                                         .tx
                                         .push_back((dest_addr, self.von_udp_scratch.clone()));
                                 }
+                            }
+                        }
+                    } else {
+                        for &target_dpnid in &self.von_recipients_buf {
+                            if let Some(&target_sess) = self.dpnid_to_session.get(&target_dpnid) {
+                                let _ = server
+                                    .send_unreliable_game_message(target_sess, &self.von_inner_buf);
                             }
                         }
                     }
@@ -12129,6 +12154,13 @@ impl Stage4Coordinator {
                 main_item_oid,
                 target_oid,
                 active.cursor_hit_pos,
+            ) || !self.validate_m2_action(
+                sid,
+                action_id,
+                kind,
+                main_item_oid,
+                target_oid,
+                active.cursor_hit_pos,
             ) {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.action_state = PlayerActionState::Idle;
@@ -12141,16 +12173,24 @@ impl Stage4Coordinator {
             }
             match kind {
                 ResolvedActionKind::Field if finished_by_time => {
-                    self.finish_field(
-                        server,
-                        sid,
-                        action_id,
-                        main_item_oid,
-                        target_oid,
-                        active.cursor_hit_pos,
-                        active.component_idx,
-                        now_ms,
-                    );
+                    let skinned_corpse_drops =
+                        self.capture_skinning_corpse_drops(action_id, target_oid);
+                    if self
+                        .finish_field(
+                            server,
+                            sid,
+                            action_id,
+                            main_item_oid,
+                            target_oid,
+                            active.cursor_hit_pos,
+                            active.component_idx,
+                            now_ms,
+                        )
+                        .is_some()
+                        && !skinned_corpse_drops.is_empty()
+                    {
+                        self.register_skinned_corpse_drops(&skinned_corpse_drops);
+                    }
                 }
                 ResolvedActionKind::Consumable(eff) => {
                     self.step_consumable_action(
@@ -12220,7 +12260,15 @@ impl Stage4Coordinator {
                     self.set_climbing_ladder(sid, false, None);
                 }
                 ResolvedActionKind::PlaceFireplace if finished_by_time => {
-                    self.execute_place_fireplace(server, sid, main_item_oid, target_oid, now_ms);
+                    self.execute_place_fireplace(
+                        server,
+                        sid,
+                        action_id,
+                        main_item_oid,
+                        target_oid,
+                        active.cursor_hit_pos,
+                        now_ms,
+                    );
                 }
                 ResolvedActionKind::RepairItem if finished_by_time => {
                     self.execute_repair_item(server, sid, main_item_oid, target_oid, now_ms);
@@ -12269,6 +12317,34 @@ impl Stage4Coordinator {
                 ResolvedActionKind::ArmExplosive if finished_by_time => {
                     self.execute_arm_explosive(sid, main_item_oid, target_oid, now_ms);
                 }
+                ResolvedActionKind::LoadMagazine if finished_by_time => {
+                    let _ = self.execute_load_magazine(
+                        server,
+                        sid,
+                        main_item_oid,
+                        target_oid,
+                        now_ms,
+                    );
+                }
+                ResolvedActionKind::EmptyMagazine if finished_by_time => {
+                    let _ = self.execute_empty_magazine(server, sid, main_item_oid, now_ms);
+                }
+                ResolvedActionKind::UnpackBox if finished_by_time => {
+                    let _ = self.execute_unpack_box(server, sid, main_item_oid, now_ms);
+                }
+                ResolvedActionKind::CombatTrapAction if finished_by_time => {
+                    let _ = self.execute_combat_trap_action(
+                        server,
+                        sid,
+                        action_id,
+                        main_item_oid,
+                        target_oid,
+                        active.cursor_hit_pos,
+                        active.component_idx,
+                        now_ms,
+                        None,
+                    );
+                }
                 ResolvedActionKind::Treatment
                 | ResolvedActionKind::Splint
                 | ResolvedActionKind::Restrain
@@ -12298,7 +12374,8 @@ impl Stage4Coordinator {
                         kind,
                         main_item_oid,
                         target_oid,
-                        None,
+                        active.component_idx,
+                        part_type.as_deref(),
                         now_ms,
                     );
                 }
@@ -12867,6 +12944,13 @@ impl Stage4Coordinator {
                     effective_main_oid,
                     payload.target_oid,
                     payload.cursor_hit_pos,
+                ) && self.validate_m2_action(
+                    session,
+                    payload.action_id,
+                    k,
+                    effective_main_oid,
+                    payload.target_oid,
+                    payload.cursor_hit_pos,
                 );
                 if let Some(ack_id) = payload.ack_id
                     && let Ok(ack_pkt) = ReplicationMessage::SyncJuncture(SyncJunctureMsg {
@@ -12905,7 +12989,12 @@ impl Stage4Coordinator {
                                 | ResolvedActionKind::GiveBloodOrSaline
                                 | ResolvedActionKind::Splint
                                 | ResolvedActionKind::RepairItem
+                                | ResolvedActionKind::LoadMagazine
+                                | ResolvedActionKind::EmptyMagazine
+                                | ResolvedActionKind::UnpackBox
+                                | ResolvedActionKind::CombatTrapAction
                                 | ResolvedActionKind::Restrain
+                                | ResolvedActionKind::VehicleRepair { .. }
                         ) {
                             active.main_item_oid = if payload.action_id == 155 { None } else { effective_main_oid };
                         }
@@ -13040,25 +13129,32 @@ impl Stage4Coordinator {
                         resolved_desc = "ladder_exit";
                     }
                     ResolvedActionKind::Field => {
-                        resolved_desc = if is_active_continuous {
-                            "field_started"
-                        } else if self
-                            .finish_field(
-                                server,
-                                session,
-                                payload.action_id,
-                                effective_main_oid,
-                                payload.target_oid,
-                                payload.cursor_hit_pos,
-                                payload.component_idx,
-                                now_ms,
-                            )
-                            .is_some()
-                        {
-                            "field_completed"
+                        if is_active_continuous {
+                            resolved_desc = "field_started";
                         } else {
-                            "field_rejected"
-                        };
+                            let skinned_corpse_drops = self
+                                .capture_skinning_corpse_drops(payload.action_id, payload.target_oid);
+                            if self
+                                .finish_field(
+                                    server,
+                                    session,
+                                    payload.action_id,
+                                    effective_main_oid,
+                                    payload.target_oid,
+                                    payload.cursor_hit_pos,
+                                    payload.component_idx,
+                                    now_ms,
+                                )
+                                .is_some()
+                            {
+                                if !skinned_corpse_drops.is_empty() {
+                                    self.register_skinned_corpse_drops(&skinned_corpse_drops);
+                                }
+                                resolved_desc = "field_completed";
+                            } else {
+                                resolved_desc = "field_rejected";
+                            }
+                        }
                     }
                     ResolvedActionKind::Consumable(eff)
                     | ResolvedActionKind::ForceFeedTarget(eff) => {
@@ -13111,8 +13207,10 @@ impl Stage4Coordinator {
                             self.execute_place_fireplace(
                                 server,
                                 session,
+                                payload.action_id,
                                 effective_main_oid,
                                 payload.target_oid,
+                                payload.cursor_hit_pos,
                                 now_ms,
                             );
                         }
@@ -13280,7 +13378,67 @@ impl Stage4Coordinator {
                         };
                     }
                     ResolvedActionKind::FirearmAction => {
-                        resolved_desc = "firearm_action_started";
+                        resolved_desc = self.execute_firearm_standard_action(
+                            server,
+                            session,
+                            payload.action_id,
+                            payload.target_oid,
+                            now_ms,
+                        );
+                    }
+                    ResolvedActionKind::LoadMagazine => {
+                        resolved_desc = if is_active_continuous {
+                            "load_magazine_started"
+                        } else {
+                            self.execute_load_magazine(
+                                server,
+                                session,
+                                effective_main_oid,
+                                payload.target_oid,
+                                now_ms,
+                            )
+                        };
+                    }
+                    ResolvedActionKind::EmptyMagazine => {
+                        resolved_desc = if is_active_continuous {
+                            "empty_magazine_started"
+                        } else {
+                            self.execute_empty_magazine(
+                                server,
+                                session,
+                                effective_main_oid,
+                                now_ms,
+                            )
+                        };
+                    }
+                    ResolvedActionKind::UnpackBox => {
+                        resolved_desc = if is_active_continuous {
+                            "unpack_box_started"
+                        } else {
+                            self.execute_unpack_box(
+                                server,
+                                session,
+                                effective_main_oid,
+                                now_ms,
+                            )
+                        };
+                    }
+                    ResolvedActionKind::CombatTrapAction => {
+                        resolved_desc = if is_active_continuous {
+                            "combat_trap_started"
+                        } else {
+                            self.execute_combat_trap_action(
+                                server,
+                                session,
+                                payload.action_id,
+                                effective_main_oid,
+                                payload.target_oid,
+                                payload.cursor_hit_pos,
+                                payload.component_idx,
+                                now_ms,
+                                Some(journal),
+                            )
+                        };
                     }
                     ResolvedActionKind::Treatment
                     | ResolvedActionKind::Splint
@@ -13318,9 +13476,14 @@ impl Stage4Coordinator {
                                 server,
                                 session,
                                 kind,
-                                payload.main_item_oid,
+                                if matches!(kind, ResolvedActionKind::VehicleRepair { .. }) {
+                                    effective_main_oid
+                                } else {
+                                    payload.main_item_oid
+                                },
                                 payload.target_oid,
                                 payload.component_idx,
+                                payload.part_type.as_deref(),
                                 now_ms,
                             );
                         } else {
@@ -13354,6 +13517,15 @@ impl Stage4Coordinator {
                             payload.main_item_oid,
                             payload.target_oid,
                             turn_on,
+                            now_ms,
+                        );
+                    }
+                    ResolvedActionKind::GroundTransmitter { action_id } => {
+                        resolved_desc = self.execute_ground_transmitter_action(
+                            server,
+                            session,
+                            action_id,
+                            payload.target_oid,
                             now_ms,
                         );
                     }
@@ -13488,11 +13660,33 @@ impl Stage4Coordinator {
                     || self.sessions.get(&session).and_then(|s| s.world_object_id)
                         == Some(*player_oid))
                     && let Some((_, nid, _)) = self.held_firearm(session)
-                    && let Some(weapon) = self.weapon_states.get_mut(&nid)
                 {
-                    weapon.apply_remote_event(*event_id, None);
-                    self.persist_weapon_or_mag_state(nid);
-                    self.db_dirty = true;
+                    let mag_info = self.attached_magazine(nid);
+                    let mut mag_cnt = mag_info
+                        .as_ref()
+                        .map(|(mag_nid, _, mag_cls)| self.magazine_count(*mag_nid, mag_cls));
+                    if let Some(weapon) = self.weapon_states.get_mut(&nid) {
+                        weapon.attached_mag_oid = mag_info.as_ref().map(|(_, oid, _)| *oid);
+                        let was_live = weapon.has_live_round();
+                        weapon.apply_remote_event_with_mag(
+                            *event_id,
+                            mag_info.as_ref().map(|(_, oid, _)| *oid),
+                            mag_cnt.as_mut(),
+                        );
+                        if !was_live
+                            && weapon.has_live_round()
+                            && let (Some((mag_nid, _, _)), Some(new_cnt)) = (mag_info, mag_cnt)
+                        {
+                            self.magazine_ammo.insert(mag_nid, new_cnt);
+                            self.sync_magazine_quantity_if_tracked(
+                                server, session, mag_nid, new_cnt, now_ms,
+                            );
+                            self.persist_weapon_or_mag_state(mag_nid);
+                        }
+                        self.persist_weapon_or_mag_state(nid);
+                        self.mark_inventory_dirty(session);
+                        self.db_dirty = true;
+                    }
                 }
                 resolved_desc = "weapon_remote_event";
             }
@@ -13601,7 +13795,9 @@ impl Stage4Coordinator {
                         }
                         if !self.anti_cheat_enabled && !self.validate_vehicle_move(player_oid, player_pos, mv) {
                             reject_reason = Some("invalid_vehicle_move");
-                        } else if self.field_item_blocked(mv.item_oid, player_pos) {
+                        } else if self.field_item_blocked(mv.item_oid, player_pos)
+                            || self.combat_traps.is_item_locked(mv.item_oid)
+                        {
                             reject_reason = Some("field_item_blocked");
                         } else if inv_payload.hand_event_id == Some(4) {
                             let held_in_hands = self.session_hands_item.get(&session) == Some(&mv.item_oid)
@@ -13698,7 +13894,7 @@ impl Stage4Coordinator {
                                 Some((ResolvedActionKind::VehicleGetOut, None, None))
                             } else { None };
                             if let Some((kind, target, idx)) = action {
-                                self.execute_vehicle_action(server, session, kind, None, target, idx, now_ms);
+                                self.execute_vehicle_action(server, session, kind, None, target, idx, None, now_ms);
                             }
                             continue;
                         }
@@ -13840,10 +14036,94 @@ impl Stage4Coordinator {
                             let old_mount = mounted(self.world_runtime.item_location(item_net_id));
                             let old_root = self.root_entity_of(item_net_id).map(|(r, _, _)| r);
                             let new_mount = mounted(Some(&loc));
+                            let is_ground_dst = matches!(loc, CreateLocation::Ground { .. });
+                            let ground_pos_opt = match &loc {
+                                CreateLocation::Ground { position, .. } => Some(*position),
+                                _ => None,
+                            };
                             if let Ok(packet) = self.world_runtime.move_inventory_item(item_net_id, loc, now_ms) {
                                 if inv_payload.hand_event_id != Some(4) {
                                     self.throws.remove(&item_net_id);
                                     self.recently_thrown_items.remove(&item_net_id);
+                                }
+                                if is_ground_dst {
+                                    if let Some(pos) = ground_pos_opt
+                                        && !self.base_structures.contains_key(&item_net_id)
+                                        && !self.fireplaces.contains_key(&item_net_id)
+                                    {
+                                        let hp01 = self
+                                            .item_health
+                                            .get(&item_net_id)
+                                            .copied()
+                                            .unwrap_or(100.0)
+                                            / 100.0;
+                                        let cls = item_shape_opt.clone().unwrap_or_default();
+                                        self.gameplay_rpc.register_ground_item(GroundItemEntry {
+                                            object_net_id: item_net_id.raw(),
+                                            classname: cls.clone(),
+                                            position: Vec3::new(pos[0], pos[1], pos[2]),
+                                            health01: hp01,
+                                        });
+                                        if self.weapon_states.contains_key(&item_net_id)
+                                            || self.magazine_ammo.contains_key(&item_net_id)
+                                        {
+                                            self.persist_weapon_or_mag_state(item_net_id);
+                                        } else if mp_sync::is_ground_transmitter_shape(&cls)
+                                            && let Some(tx_state) =
+                                                self.active_energy_items.get(&item_net_id).cloned()
+                                        {
+                                            self.persist_ground_transmitter(item_net_id, &tx_state);
+                                        } else if !self.is_persistable_world_container(item_net_id)
+                                            && let Some(store) = self.world_store.as_mut()
+                                        {
+                                            let saved_id = *self
+                                                .ce_persisted_ids
+                                                .entry(item_net_id)
+                                                .or_insert(mv.item_oid);
+                                            let _ = store.upsert(PersistedWorldObject {
+                                                object_id: saved_id,
+                                                kind: WorldObjectKind::DynamicLoot,
+                                                classname: cls.clone(),
+                                                position: pos,
+                                                yaw: 0.0,
+                                                health01: hp01,
+                                                state_flags: self
+                                                    .field
+                                                    .food_stages
+                                                    .get(&mv.item_oid)
+                                                    .map_or(0, |s| s.ground_flags()),
+                                                payload: encode_world_container_payload(
+                                                    self.world_runtime.item_wetness(item_net_id),
+                                                    self.world_runtime
+                                                        .item_quantity(item_net_id)
+                                                        .map(|q| q.quantity),
+                                                    &[],
+                                                ),
+                                            });
+                                            self.world_store_dirty = true;
+                                        }
+                                        if Self::is_radio_or_broadcaster_shape(&cls) {
+                                            self.sync_all_sessions_radio_freq();
+                                        }
+                                    }
+                                } else {
+                                    self.gameplay_rpc.unregister_ground_item(item_net_id.raw());
+                                    if item_shape_opt
+                                        .as_deref()
+                                        .is_some_and(Self::is_radio_or_broadcaster_shape)
+                                    {
+                                        self.sync_all_sessions_radio_freq();
+                                    }
+                                    if !self.is_persistable_world_container(item_net_id)
+                                        && !self.base_structures.contains_key(&item_net_id)
+                                        && !self.fireplaces.contains_key(&item_net_id)
+                                        && let Some(store) = self.world_store.as_mut()
+                                    {
+                                        if let Some(oid) = self.ce_persisted_ids.remove(&item_net_id) {
+                                            self.world_store_dirty |= store.remove(oid).is_some();
+                                        }
+                                        self.world_store_dirty |= store.remove(mv.item_oid).is_some();
+                                    }
                                 }
                                 if let Some(root) = old_mount && let Some(v) = self.vehicles.get_mut(&root) {
                                     v.parts.detach_part(&v.spec, mv.item_oid);
@@ -16796,6 +17076,27 @@ impl Stage4Coordinator {
                         };
                         let terrain_ref = self.terrain.as_ref();
                         if !handled_vehicle_input
+                            && (latest_move_pos.is_some_and(|p| !p.is_finite())
+                                || chunk_steps
+                                    .iter()
+                                    .any(|(_, f)| f.latest_move_pos.is_some_and(|p| !p.is_finite())))
+                        {
+                            record(
+                                journal,
+                                Event {
+                                    stage: "anticheat_movement_kicked",
+                                    length: 0,
+                                    source: Some(source),
+                                    sha256: None,
+                                    classification: Some("non-finite position or dt"),
+                                    matched_header: None,
+                                },
+                            );
+                            let _ = server.disconnect(session);
+                            self.on_session_disconnected(session);
+                            return;
+                        }
+                        if !handled_vehicle_input
                             && let Ok(move_out) =
                             self.enforce_mission.apply_player_input_chunks_with_terrain(
                                 &uid,
@@ -16818,6 +17119,22 @@ impl Stage4Coordinator {
                                 move_out.final_outcome.position.y,
                                 move_out.final_outcome.position.z,
                             ];
+                            if !proposed.iter().all(|v| v.is_finite()) {
+                                record(
+                                    journal,
+                                    Event {
+                                        stage: "anticheat_movement_kicked",
+                                        length: 0,
+                                        source: Some(source),
+                                        sha256: None,
+                                        classification: Some("non-finite position or dt"),
+                                        matched_header: None,
+                                    },
+                                );
+                                let _ = server.disconnect(session);
+                                self.on_session_disconnected(session);
+                                return;
+                            }
                             let mut pos =
                                 self.constrain_step(session, proposed, move_out.total_dt_secs);
                             let mut clamped = move_out.clamped_or_rejected || proposed != pos;
@@ -17136,6 +17453,22 @@ impl Stage4Coordinator {
                         .map(|s| (s.collider_clamp_streak, s.last_client_pos))
                         .unwrap_or((0, None));
                     let proposed = pos;
+                    if !proposed.iter().all(|v| v.is_finite()) {
+                        record(
+                            journal,
+                            Event {
+                                stage: "anticheat_movement_kicked",
+                                length: 0,
+                                source: Some(source),
+                                sha256: None,
+                                classification: Some("non-finite position or dt"),
+                                matched_header: None,
+                            },
+                        );
+                        let _ = server.disconnect(session);
+                        self.on_session_disconnected(session);
+                        return;
+                    }
                     pos = self.constrain_step(session, proposed, dt_secs);
                     let mut clamped = proposed != pos;
                     if pre_streak >= 3 && !clamped {

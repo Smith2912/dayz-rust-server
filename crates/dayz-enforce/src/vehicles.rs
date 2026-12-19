@@ -949,20 +949,253 @@ impl VehicleRuntimeState {
     }
 
     pub fn repair_chassis(&mut self, delta: f32) -> f32 {
-        self.chassis_health01 = (self.chassis_health01 + delta.max(0.0)).clamp(0.0, 1.0);
+        let d = delta.max(0.0);
+        self.chassis_health01 = (self.chassis_health01 + d).clamp(0.0, 1.0);
         if self.spec.requires_radiator && self.parts.has_radiator {
-            self.parts.radiator_health01 =
-                (self.parts.radiator_health01 + delta.max(0.0)).clamp(0.0, 1.0);
+            self.parts.radiator_health01 = (self.parts.radiator_health01 + d).clamp(0.0, 1.0);
+            for (_, cls, hp) in &mut self.parts.attached_items {
+                if contains_ignore_ascii_case(cls, b"radiator") {
+                    *hp = self.parts.radiator_health01;
+                }
+            }
         }
         self.chassis_health01
     }
 
-    pub fn repair_wheels(&mut self, delta: f32) {
-        for w in &mut self.parts.wheel_healths {
-            if *w > 0.01 {
-                *w = (*w + delta.max(0.0)).clamp(0.0, 1.0);
+    pub fn repair_wheel(&mut self, wheel_idx: usize, delta: f32) -> bool {
+        let d = delta.max(0.0);
+        let Some(w) = self.parts.wheel_healths.get_mut(wheel_idx) else {
+            return false;
+        };
+        if *w <= 0.01 {
+            return false;
+        }
+        *w = (*w + d).clamp(0.0, 1.0);
+        let updated = *w;
+        if let Some(Some(oid)) = self.parts.wheel_oids.get(wheel_idx).copied() {
+            for (item_oid, _, hp) in &mut self.parts.attached_items {
+                if *item_oid == oid {
+                    *hp = updated;
+                }
             }
         }
+        true
+    }
+
+    pub fn repair_wheels(&mut self, delta: f32) {
+        for idx in 0..self.parts.wheel_healths.len() {
+            let _ = self.repair_wheel(idx, delta);
+        }
+    }
+
+    /// Repair a targeted vehicle part or wheel (`ActionRepairCarPart` / `ActionRepairMotorbikePart`),
+    /// falling back to all mounted wheels only when no specific part or wheel slot is specified.
+    /// Returns the object IDs of any attached parts/wheels whose health was updated.
+    pub fn repair_targeted_part(
+        &mut self,
+        delta: f32,
+        target_part_oid: Option<u64>,
+        component_idx: Option<i32>,
+        part_name: Option<&str>,
+    ) -> Vec<u64> {
+        let d = delta.max(0.0);
+        if let Some(part_oid) = target_part_oid.filter(|&o| o != 0 && o != self.object_id) {
+            if let Some(wheel_idx) = self
+                .parts
+                .wheel_oids
+                .iter()
+                .position(|o| *o == Some(part_oid))
+            {
+                return if self.repair_wheel(wheel_idx, d) {
+                    vec![part_oid]
+                } else {
+                    Vec::new()
+                };
+            }
+            let mut matched_cls: Option<String> = None;
+            for (oid, cls, _) in &self.parts.attached_items {
+                if *oid == part_oid {
+                    matched_cls = Some(cls.clone());
+                    break;
+                }
+            }
+            if let Some(cls) = matched_cls {
+                let mut new_hp = None;
+                if contains_ignore_ascii_case(&cls, b"radiator") {
+                    if self.parts.has_radiator {
+                        self.parts.radiator_health01 =
+                            (self.parts.radiator_health01 + d).clamp(0.0, 1.0);
+                        new_hp = Some(self.parts.radiator_health01);
+                    }
+                } else if contains_ignore_ascii_case(&cls, b"battery") {
+                    if self.parts.has_battery {
+                        self.parts.battery_health01 =
+                            (self.parts.battery_health01 + d).clamp(0.0, 1.0);
+                        new_hp = Some(self.parts.battery_health01);
+                    }
+                } else if cls.eq_ignore_ascii_case(self.spec.ignition_plug_kind)
+                    || contains_ignore_ascii_case(&cls, b"plug")
+                {
+                    if self.parts.has_ignition_plug {
+                        self.parts.ignition_plug_health01 =
+                            (self.parts.ignition_plug_health01 + d).clamp(0.0, 1.0);
+                        new_hp = Some(self.parts.ignition_plug_health01);
+                    }
+                } else {
+                    self.chassis_health01 = (self.chassis_health01 + d).clamp(0.0, 1.0);
+                    for (oid, _, hp) in &mut self.parts.attached_items {
+                        if *oid == part_oid {
+                            *hp = (*hp + d).clamp(0.0, 1.0);
+                            new_hp = Some(*hp);
+                        }
+                    }
+                }
+                if let Some(hp_val) = new_hp {
+                    for (oid, _, hp) in &mut self.parts.attached_items {
+                        if *oid == part_oid {
+                            *hp = hp_val;
+                        }
+                    }
+                    return vec![part_oid];
+                }
+                return Vec::new();
+            }
+        }
+
+        if let Some(name) = part_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let low = name.to_ascii_lowercase();
+            if low.contains("engine") {
+                self.repair_engine(d);
+                return Vec::new();
+            }
+            if low.contains("radiator") {
+                let mut oids = Vec::new();
+                if self.parts.has_radiator {
+                    self.parts.radiator_health01 =
+                        (self.parts.radiator_health01 + d).clamp(0.0, 1.0);
+                    for (oid, cls, hp) in &mut self.parts.attached_items {
+                        if contains_ignore_ascii_case(cls, b"radiator") {
+                            *hp = self.parts.radiator_health01;
+                            oids.push(*oid);
+                        }
+                    }
+                }
+                return oids;
+            }
+            if low.contains("battery") {
+                let mut oids = Vec::new();
+                if self.parts.has_battery {
+                    self.parts.battery_health01 = (self.parts.battery_health01 + d).clamp(0.0, 1.0);
+                    for (oid, cls, hp) in &mut self.parts.attached_items {
+                        if contains_ignore_ascii_case(cls, b"battery") {
+                            *hp = self.parts.battery_health01;
+                            oids.push(*oid);
+                        }
+                    }
+                }
+                return oids;
+            }
+            if low.contains("plug") {
+                let mut oids = Vec::new();
+                if self.parts.has_ignition_plug {
+                    self.parts.ignition_plug_health01 =
+                        (self.parts.ignition_plug_health01 + d).clamp(0.0, 1.0);
+                    for (oid, cls, hp) in &mut self.parts.attached_items {
+                        if cls.eq_ignore_ascii_case(self.spec.ignition_plug_kind)
+                            || contains_ignore_ascii_case(cls, b"plug")
+                        {
+                            *hp = self.parts.ignition_plug_health01;
+                            oids.push(*oid);
+                        }
+                    }
+                }
+                return oids;
+            }
+            if low.contains("chassis")
+                || low.contains("body")
+                || low.contains("door")
+                || low.contains("hood")
+                || low.contains("trunk")
+            {
+                self.repair_chassis(d);
+                return Vec::new();
+            }
+            if low.contains("wheel") || low.contains("tire") {
+                let explicit_wheel_idx = if low.contains("1_1")
+                    || low.contains("front_left")
+                    || low.contains("frontleft")
+                    || low == "wheel_0"
+                    || low == "wheel0"
+                    || (self.kind == VehicleKind::Motorbike && low.ends_with("_1"))
+                {
+                    Some(0)
+                } else if low.contains("2_1")
+                    || low.contains("front_right")
+                    || low.contains("frontright")
+                    || low == "wheel_1"
+                    || low == "wheel1"
+                    || (self.kind == VehicleKind::Motorbike && low.ends_with("_2"))
+                {
+                    Some(1)
+                } else if low.contains("1_2")
+                    || low.contains("rear_left")
+                    || low.contains("rearleft")
+                    || low.contains("back_left")
+                    || low == "wheel_2"
+                    || low == "wheel2"
+                {
+                    Some(2)
+                } else if low.contains("2_2")
+                    || low.contains("rear_right")
+                    || low.contains("rearright")
+                    || low.contains("back_right")
+                    || low == "wheel_3"
+                    || low == "wheel3"
+                {
+                    Some(3)
+                } else {
+                    component_idx
+                        .and_then(|c| usize::try_from(c).ok())
+                        .filter(|&i| i < self.parts.wheel_healths.len())
+                };
+                if let Some(idx) = explicit_wheel_idx {
+                    if self.repair_wheel(idx, d) {
+                        return self
+                            .parts
+                            .wheel_oids
+                            .get(idx)
+                            .and_then(|o| *o)
+                            .into_iter()
+                            .collect();
+                    }
+                    return Vec::new();
+                }
+            }
+        }
+
+        if let Some(idx) = component_idx
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|&i| i < self.parts.wheel_healths.len())
+        {
+            if self.repair_wheel(idx, d) {
+                return self
+                    .parts
+                    .wheel_oids
+                    .get(idx)
+                    .and_then(|o| *o)
+                    .into_iter()
+                    .collect();
+            }
+            return Vec::new();
+        }
+
+        self.repair_wheels(d);
+        self.parts
+            .wheel_oids
+            .iter()
+            .zip(self.parts.wheel_healths.iter())
+            .filter_map(|(oid, &hp)| (hp > 0.01).then_some(*oid).flatten())
+            .collect()
     }
 
     #[inline]
@@ -1344,5 +1577,56 @@ mod tests {
         assert_eq!(restored.parts.doors_open_mask, 1);
         assert!((restored.fluids.fuel_l - 22.5).abs() < 1e-4);
         assert!((restored.chassis_health01 - 0.72).abs() < 1e-4);
+    }
+
+    #[test]
+    fn targeted_vehicle_part_and_wheel_repair_updates_only_target() {
+        let mut car = VehicleRuntimeState::new_with_defaults(
+            0x2000_0004,
+            "OffroadHatchback",
+            [6100.0, 10.0, 2100.0],
+            0.0,
+        );
+        car.parts = VehiclePartsState::empty(&car.spec);
+        car.parts.attach_part(&car.spec, 501, "HatchbackWheel", 0.30);
+        car.parts.attach_part(&car.spec, 502, "HatchbackWheel", 0.40);
+        car.parts.attach_part(&car.spec, 503, "CarRadiator", 0.25);
+        car.parts.attach_part(&car.spec, 504, "CarBattery", 0.20);
+        car.engine_health01 = 0.45;
+        car.chassis_health01 = 0.50;
+
+        // Target wheel by attached wheel object ID -> only wheel 1 changes.
+        let repaired = car.repair_targeted_part(0.35, Some(502), None, None);
+        assert_eq!(repaired, vec![502]);
+        assert!((car.parts.wheel_healths[0] - 0.30).abs() < 1e-5);
+        assert!((car.parts.wheel_healths[1] - 0.75).abs() < 1e-5);
+
+        // Target wheel by component_idx -> only wheel 0 changes.
+        let repaired = car.repair_targeted_part(0.25, None, Some(0), None);
+        assert_eq!(repaired, vec![501]);
+        assert!((car.parts.wheel_healths[0] - 0.55).abs() < 1e-5);
+        assert!((car.parts.wheel_healths[1] - 0.75).abs() < 1e-5);
+
+        // Target wheel by selection name (`wheel_2_1` -> index 1).
+        let repaired = car.repair_targeted_part(0.15, None, None, Some("wheel_2_1"));
+        assert_eq!(repaired, vec![502]);
+        assert!((car.parts.wheel_healths[1] - 0.90).abs() < 1e-5);
+        assert!((car.parts.wheel_healths[0] - 0.55).abs() < 1e-5);
+
+        // Target radiator and engine explicitly by part name.
+        let repaired_rad = car.repair_targeted_part(0.40, None, None, Some("CarRadiator"));
+        assert_eq!(repaired_rad, vec![503]);
+        assert!((car.parts.radiator_health01 - 0.65).abs() < 1e-5);
+        assert!((car.parts.battery_health01 - 0.20).abs() < 1e-5);
+
+        let repaired_eng = car.repair_targeted_part(0.30, None, None, Some("engine"));
+        assert!(repaired_eng.is_empty());
+        assert!((car.engine_health01 - 0.75).abs() < 1e-5);
+
+        // Fallback when neither part nor valid wheel index is specified -> repairs mounted wheels.
+        let fallback = car.repair_targeted_part(0.10, None, None, None);
+        assert_eq!(fallback, vec![501, 502]);
+        assert!((car.parts.wheel_healths[0] - 0.65).abs() < 1e-5);
+        assert!((car.parts.wheel_healths[1] - 1.00).abs() < 1e-5);
     }
 }
