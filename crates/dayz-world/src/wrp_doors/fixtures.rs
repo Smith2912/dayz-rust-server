@@ -257,6 +257,7 @@ fn inheritance_shared_vertices_and_independent_wing_names() {
         parent_lower: "base".into(),
         doors: vec![("other".into(), "gate_right".into())],
         anim_sources: vec!["other".into()],
+        ..Default::default()
     };
     let cfg = inherited_config(
         "shed",

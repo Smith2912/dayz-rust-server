@@ -894,7 +894,7 @@ impl PlayerEntityState {
                     match mv.validate_player_step(
                         player_id,
                         [target_pos.x, target_pos.y, target_pos.z],
-                        ac_stance,
+                        MovementStance::ErectSprint,
                         window_dt,
                     ) {
                         MovementCheckOutcome::Accepted => {
@@ -955,6 +955,40 @@ impl PlayerEntityState {
                             }
                         }
                         MovementCheckOutcome::RejectedDisconnect { reason } => {
+                            if target_pos.x.is_finite()
+                                && target_pos.y.is_finite()
+                                && target_pos.z.is_finite()
+                                && floor_y_valid
+                                && !slope_blocked
+                            {
+                                let (step_x, step_z) = if horiz_dist > max_horiz_step && horiz_dist > 1e-6 {
+                                    let scale = max_horiz_step / horiz_dist;
+                                    (pre_window_pos.x + dx * scale, pre_window_pos.z + dz * scale)
+                                } else {
+                                    (target_pos.x, target_pos.z)
+                                };
+                                let raw_y = pre_window_pos.y + dy.clamp(-18.0, upward_limit);
+                                let safe_y = match sample_terrain(step_x, step_z) {
+                                    Some(s)
+                                        if s.height.is_finite()
+                                            && (raw_y < s.height - 0.5
+                                                || raw_y
+                                                    > s.height
+                                                        + MAX_BUILDING_FLOOR_ABOVE_TERRAIN_M) =>
+                                    {
+                                        s.height
+                                    }
+                                    _ => raw_y,
+                                };
+                                let stepped = [step_x, safe_y, step_z];
+                                self.position = Vec3::new(stepped[0], stepped[1], stepped[2]);
+                                mv.register_player(player_id, stepped);
+                            } else {
+                                mv.register_player(
+                                    player_id,
+                                    [self.position.x, self.position.y, self.position.z],
+                                );
+                            }
                             clamped_or_rejected = true;
                             clamp_reason = Some(reason);
                         }
@@ -2759,5 +2793,56 @@ mod tests {
         let decoded_legacy = PlayerEntityState::from_blob_v2(1, 1, &sim.uid, 101, &med2_only)
             .expect("decode legacy MED2 without INV3");
         assert!(decoded_legacy.persisted_inventory.is_empty());
+    }
+
+    #[test]
+    fn sprint_without_turbo_flag_and_validator_recovery_never_lock_player() {
+        let mut sim = make_test_player();
+        sim.position = Vec3::new(8000.0, 10.0, 3000.0);
+        let mut mv = MovementValidator::new(AntiCheatPolicy::default());
+        mv.register_player(1, [8000.0, 10.0, 3000.0]);
+
+        // Simulate 40 ticks of sprinting (~6.3 m/s) where UA_TURBO is not present in bit_004.
+        for tick in 1..=40u32 {
+            let target = Vec3::new(8000.0 - 0.315 * (tick as f32), 10.0, 3000.0);
+            let out = sim.apply_input_chunks_with_terrain(
+                &[(0.05, PlayerInputFrame::idle(tick))],
+                Some(target),
+                Some(&mut mv),
+                1,
+                |_, _| None,
+            ).unwrap();
+            assert!(
+                !out.clamped_or_rejected,
+                "tick {tick} sprinting at 6.3 m/s without UA_TURBO must not trigger clamp/lock"
+            );
+        }
+
+        // Now force a large >25m lag jump so validate_player_step returns RejectedDisconnect:
+        // player_sim must step toward target and re-anchor mv instead of locking forever!
+        let lag_target = Vec3::new(7930.0, 10.0, 3000.0);
+        let lag_out = sim.apply_input_chunks_with_terrain(
+            &[(0.05, PlayerInputFrame::idle(41))],
+            Some(lag_target),
+            Some(&mut mv),
+            1,
+            |_, _| None,
+        ).unwrap();
+        assert!(lag_out.clamped_or_rejected);
+        assert!(sim.position.x < 8000.0 - 0.315 * 40.0);
+
+        // Next normal small step from the new re-anchored position must be Accepted!
+        let next_pos = Vec3::new(sim.position.x - 0.3, 10.0, 3000.0);
+        let recovered = sim.apply_input_chunks_with_terrain(
+            &[(0.05, PlayerInputFrame::idle(42))],
+            Some(next_pos),
+            Some(&mut mv),
+            1,
+            |_, _| None,
+        ).unwrap();
+        assert!(
+            !recovered.clamped_or_rejected,
+            "validator must recover immediately after catch-up step"
+        );
     }
 }

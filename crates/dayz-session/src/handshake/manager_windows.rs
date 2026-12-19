@@ -242,6 +242,7 @@ pub enum JoinRequestError {
     InvalidExtendedAck,
     UnsupportedOrderedPayload,
     InvalidSegmentedData,
+    WrongPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,8 +363,8 @@ const FAST_RETRANSMIT_GAP: u32 = 3;
 const MAX_RELIABLE_RETRIES: u8 = 16;
 const MAX_BUFFERED_RAW_SEGMENTED_FRAMES: usize = 64;
 pub const MAX_CHANNEL_TIMER_FRAMES_PER_TICK: usize = 512;
-const INITIAL_RTO_US: u64 = 1_000_000;
-const MAX_RTO_US: u64 = 0x6a_cfc0;
+const INITIAL_RTO_US: u64 = 250_000;
+const MAX_RTO_US: u64 = 2_000_000;
 const KEEPALIVE_INTERVAL_US: u64 = 400_000;
 const DISCONNECT_CONTROL_ID: u32 = 0x7778_14a1;
 
@@ -1316,6 +1317,7 @@ pub struct WindowsInputManager<N> {
     telemetry: TransportTelemetrySnapshot,
     rate_limit_policy: RateLimitPolicy,
     player_login_meta: PlayerLoginServerMeta,
+    server_password: String,
     epoch: Instant,
 }
 
@@ -1355,6 +1357,7 @@ impl<N> WindowsInputManager<N> {
             telemetry: TransportTelemetrySnapshot::default(),
             rate_limit_policy: RateLimitPolicy::default(),
             player_login_meta: PlayerLoginServerMeta::default(),
+            server_password: String::new(),
             epoch: Instant::now(),
         }
     }
@@ -1398,6 +1401,20 @@ impl<N> WindowsInputManager<N> {
     }
     pub fn set_player_login_meta(&mut self, meta: PlayerLoginServerMeta) {
         self.player_login_meta = meta;
+    }
+    pub fn server_password(&self) -> &str {
+        &self.server_password
+    }
+    pub fn set_server_password(&mut self, password: impl Into<String>) {
+        self.server_password = password.into();
+    }
+    pub fn session_rtt_ms(&self, session: SessionId) -> Option<u32> {
+        self.owner
+            .sessions
+            .get(session)
+            .and_then(|entry| entry.pending_player.as_ref())
+            .and_then(|player| player.channel.last_rtt_sample_us)
+            .map(|us| (us / 1000).min(u64::from(u32::MAX)) as u32)
     }
     pub fn rate_limit_policy(&self) -> RateLimitPolicy {
         self.rate_limit_policy
@@ -3533,6 +3550,23 @@ impl<N> WindowsInputManager<N> {
         {
             return Err(JoinRequestError::IncompatibleBuild);
         }
+        if !self.server_password.is_empty() {
+            let expected = self.server_password.as_bytes();
+            if expected.len() > 40 {
+                return Err(JoinRequestError::WrongPassword);
+            }
+            let raw_pw = fields.password_bytes();
+            let nul_pos = raw_pw.iter().position(|&b| b == 0).unwrap_or(raw_pw.len());
+            let supplied = &raw_pw[..nul_pos];
+            let mut diff = supplied.len() ^ expected.len();
+            for i in 0..expected.len() {
+                let b = supplied.get(i).copied().unwrap_or(0);
+                diff |= usize::from(b ^ expected[i]);
+            }
+            if diff != 0 {
+                return Err(JoinRequestError::WrongPassword);
+            }
+        }
         Ok(Some((session, fields.word_at_fb())))
     }
 
@@ -4555,15 +4589,35 @@ impl<N: ControlNotifier> WindowsInputManager<N> {
                         let rejected = |error| {
                             fail(ManagerPhase::EnvelopeChecked, ManagerCause::JoinRequest(error))
                         };
-                        pending_reply = self
-                            .check_join_request_opt(
-                                source,
-                                request_bytes,
-                                context,
-                                compatibility,
-                                None,
-                            )
-                            .map_err(rejected)?;
+                        pending_reply = match self.check_join_request_opt(
+                            source,
+                            request_bytes,
+                            context,
+                            compatibility,
+                            None,
+                        ) {
+                            Ok(reply) => reply,
+                            Err(JoinRequestError::WrongPassword) => {
+                                if let Some((_, session)) = context.input.receive.selected {
+                                    let mut payload = [0u8; 12];
+                                    payload[..4].copy_from_slice(&0xaaa5_1a7e_u32.to_le_bytes());
+                                    payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+                                    payload[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+                                    let _ = self.submit_protected_channel_frame(
+                                        session,
+                                        source,
+                                        0xc001,
+                                        0,
+                                        0,
+                                        0,
+                                        &payload,
+                                        consumers.reply,
+                                    );
+                                }
+                                return Err(rejected(JoinRequestError::WrongPassword));
+                            }
+                            Err(err) => return Err(rejected(err)),
+                        };
                         if let Some((header, control_disp, reply)) = self
                             .handle_pending_channel_frame(
                                 source,

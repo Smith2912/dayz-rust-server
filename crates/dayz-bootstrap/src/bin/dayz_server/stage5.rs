@@ -68,6 +68,8 @@ pub(super) struct ActivePlayerSession {
     pub world_object_id: Option<u64>,
     pub spawn_pos: [f32; 3],
     pub spawn_yaw: f32,
+    pub has_authoritative_yaw: bool,
+    pub retail_reconciliation_client: bool,
     pub new_character: bool,
     pub client_state: u32,
     pub last_server_time_ms: u64,
@@ -121,6 +123,10 @@ pub(super) struct ActivePlayerSession {
     pub god_mode: bool,
     pub joined_at_ms: u64,
     pub inventory_dirty: bool,
+    pub last_client_pos: Option<[f32; 3]>,
+    pub collider_clamp_streak: u8,
+    pub ping_ms: u32,
+    pub high_ping_since_ms: Option<u64>,
 }
 
 /// Converts a heading angle (yaw radians) into a normalized 3x3 world rotation matrix.
@@ -295,7 +301,7 @@ pub(super) fn build_server_time_msg(elapsed_ms: u64, initial: bool) -> ServerTim
     }
 }
 
-pub(super) const MAX_LIVE_MAPGROUP_LOOT: usize = 25_000;
+pub(super) const MAX_LIVE_MAPGROUP_LOOT: usize = 26_000;
 
 #[inline]
 pub(super) fn is_valid_world_pos(pos: [f32; 3], bounds: WorldBounds) -> bool {
@@ -578,6 +584,7 @@ pub(super) fn spawn_ce_world_objects(
         terrain
             .map(TerrainHeightfield::world_bounds)
             .unwrap_or_else(test_bounds),
+        None,
         now_ms,
     );
     (res.spawned_count, res.ce_spawner)
@@ -597,6 +604,7 @@ pub(super) fn spawn_ce_world_objects_with_restore(
     has_static_wrp_doors: bool,
     world_name: &str,
     bounds: WorldBounds,
+    item_rotation_flags: Option<&HashMap<String, u32>>,
     now_ms: u64,
 ) -> WorldRestoreResult {
     let mut count = 0usize;
@@ -744,6 +752,9 @@ pub(super) fn spawn_ce_world_objects_with_restore(
             0x4345_3133_305F_0001,
         );
         spawner.register_restored_items(&restored_loot_items);
+        if let Some(rot_flags) = item_rotation_flags {
+            spawner.set_rotation_flags(rot_flags);
+        }
         if spawner.point_count() > 0 && spawner.type_count() > 0 {
             if missing_quota > 0 {
                 count += spawner.spawn_initial(world, now_ms);
@@ -1030,7 +1041,7 @@ pub(super) fn infected_classname_for_zone(zone_name: &str, seq: usize) -> &'stat
         const IND: [&str; 4] = [
             "ZmbM_MechanicSkinny_Blue",
             "ZmbM_MechanicSkinny_Grey",
-            "ZmbM_ConstrWorkerNormal_Blue",
+            "ZmbM_ConstrWorkerNormal_Grey",
             "ZmbM_HeavyIndustryWorker",
         ];
         IND[seq % IND.len()]
@@ -1047,7 +1058,7 @@ pub(super) fn infected_classname_for_zone(zone_name: &str, seq: usize) -> &'stat
         const VILLAGE: [&str; 6] = [
             "ZmbM_HermitSkinny_Beige",
             "ZmbM_FarmerFat_Brown",
-            "ZmbM_FishermanFat_Blue",
+            "ZmbM_FishermanOld_Blue",
             "ZmbF_MilkMaidOld_Beige",
             "ZmbF_VillagerOld_Blue",
             "ZmbM_MotobikerFat_Black",
@@ -1430,6 +1441,43 @@ pub(super) fn slot_name_for_spawnable_attachment(
             if parent.contains("civiliansedan") { return "CivSedanTrunk"; }
             if parent.contains("sedan_02") { return "Sedan_02_Trunk"; }
             if parent.contains("offroad_02") { return "Offroad_02_Trunk"; }
+        }
+    }
+    if parent.starts_with("zmb") {
+        if child.contains("helmet")
+            || child.contains("hat")
+            || child.contains("cap")
+            || child.contains("beanie")
+            || child.contains("ushanka")
+            || child.contains("beret")
+            || child.contains("boonie")
+            || child.contains("hood")
+        {
+            return "Headgear";
+        }
+        if child.contains("glasses") || child.contains("goggles") {
+            return "Eyewear";
+        }
+        if child.contains("mask") || child.contains("balaclava") || child.contains("bandana") {
+            return "Mask";
+        }
+        if child.contains("vest") || child.contains("platecarrier") {
+            return "Vest";
+        }
+        if child.contains("bag")
+            || child.contains("backpack")
+            || child.contains("alice")
+            || child.contains("drybag")
+            || child.contains("taloon")
+            || child.contains("mountain")
+            || child.contains("tortilla")
+            || child.contains("assaultbag")
+            || child.contains("smersh")
+        {
+            return "Back";
+        }
+        if child.contains("gloves") {
+            return "Gloves";
         }
     }
     "Cargo"
@@ -2502,5 +2550,59 @@ mod tests {
         assert!(legs_sev && bleed_sev);
 
         assert_eq!(compute_fall_damage(15.0), (100.0, 100.0, true, true));
+    }
+
+    #[test]
+    fn infected_classname_for_zone_returns_only_retail_130_classes() {
+        const VALID_RETAIL_CLASSES: &[&str] = &[
+            "ZmbM_SoldierNormal",
+            "ZmbM_PatrolNormal_Autumn",
+            "ZmbM_PatrolNormal_Flat",
+            "ZmbM_usSoldier_normal_Woodland",
+            "ZmbM_PatrolNormal_Summer",
+            "ZmbM_PolicemanFat",
+            "ZmbM_PolicemanSpecForce",
+            "ZmbF_PoliceWomanNormal",
+            "ZmbM_ParamedicNormal_Blue",
+            "ZmbM_ParamedicNormal_Red",
+            "ZmbF_ParamedicNormal_Blue",
+            "ZmbM_DoctorFat",
+            "ZmbM_FirefighterNormal",
+            "ZmbM_MechanicSkinny_Blue",
+            "ZmbM_MechanicSkinny_Grey",
+            "ZmbM_ConstrWorkerNormal_Grey",
+            "ZmbM_HeavyIndustryWorker",
+            "ZmbM_CitizenASkinny_Brown",
+            "ZmbM_CitizenBFat_Blue",
+            "ZmbM_Jacket_black",
+            "ZmbF_CitizenANormal_Brown",
+            "ZmbM_ClerkFat_Grey",
+            "ZmbM_HermitSkinny_Beige",
+            "ZmbM_FarmerFat_Brown",
+            "ZmbM_FishermanOld_Blue",
+            "ZmbF_MilkMaidOld_Beige",
+            "ZmbF_VillagerOld_Blue",
+            "ZmbM_MotobikerFat_Black",
+        ];
+        for zone in [
+            "army",
+            "military",
+            "police",
+            "medic",
+            "firefighter",
+            "industrial",
+            "city",
+            "village",
+        ] {
+            for seq in 0..8 {
+                let cls = infected_classname_for_zone(zone, seq);
+                assert_ne!(cls, "ZmbM_ConstrWorkerNormal_Blue");
+                assert_ne!(cls, "ZmbM_FishermanFat_Blue");
+                assert!(
+                    VALID_RETAIL_CLASSES.contains(&cls),
+                    "unexpected zombie classname {cls} for zone {zone}"
+                );
+            }
+        }
     }
 }

@@ -45,7 +45,7 @@ impl Feature {
             Self::Ladder
         } else if has(&["fence", "wall_", "barrier", "railings"]) {
             Self::Barrier
-        } else if has(&["bush", "shrubs"]) {
+        } else if has(&["bush", "shrubs", "\\b_", "/b_"]) {
             Self::Bush
         } else if has(&["tree_", "trees\\"]) {
             Self::Tree
@@ -255,6 +255,11 @@ pub fn step_breath(seconds: &mut f32, submerged: bool, dt: f32) -> f32 {
     }
 }
 
+/// Minimum dynamic rigid-body mass enforced by retail `InventoryItem::ThrowPhysically`
+/// (`DayZ_x64.exe!0x14065E490` / `0x141156CCC = 5.0f`) when converting `HandEventThrow`
+/// impulse (`N*s`) into initial linear velocity (`m/s`).
+pub const THROW_MIN_MASS_KG: f32 = 5.0;
+
 /// Ballistic integration in short, swept steps. Stop at last clear position on
 /// a wall hit, then drop vertically so items cannot pass through a building.
 #[derive(Debug, Clone, Copy)]
@@ -272,6 +277,43 @@ impl Toss {
             velocity: [10.0 * s, 5.0, 10.0 * c],
             last_ms: now,
         }
+    }
+
+    pub fn from_throw(position: [f32; 3], force: [f32; 3], now: u64) -> Self {
+        let pos = if position.iter().all(|v| v.is_finite()) {
+            position
+        } else {
+            [0.0; 3]
+        };
+        let vel = [
+            force[0] / THROW_MIN_MASS_KG,
+            force[1] / THROW_MIN_MASS_KG,
+            force[2] / THROW_MIN_MASS_KG,
+        ];
+        let speed_sq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+        let velocity = if vel.iter().all(|v| v.is_finite()) && speed_sq > 1e-4 {
+            let speed = speed_sq.sqrt();
+            if speed > 25.0 {
+                let s = 25.0 / speed;
+                [vel[0] * s, vel[1] * s, vel[2] * s]
+            } else {
+                vel
+            }
+        } else {
+            [0.0, 2.0, 0.0]
+        };
+        Self {
+            position: pos,
+            velocity,
+            last_ms: now,
+        }
+    }
+
+    pub fn initial_speed(&self) -> f32 {
+        (self.velocity[0] * self.velocity[0]
+            + self.velocity[1] * self.velocity[1]
+            + self.velocity[2] * self.velocity[2])
+            .sqrt()
     }
     pub fn advance(
         &mut self,
@@ -297,7 +339,18 @@ impl Toss {
                 return true;
             };
             if next[1] <= y {
+                let impact_vy = self.velocity[1].abs();
+                if impact_vy >= 1.8 {
+                    self.position = [next[0], y, next[2]];
+                    self.velocity = [
+                        self.velocity[0] * 0.55,
+                        impact_vy * 0.35,
+                        self.velocity[2] * 0.55,
+                    ];
+                    continue;
+                }
                 self.position = [next[0], y, next[2]];
+                self.velocity = [0.0; 3];
                 return true;
             }
             self.position = next;
@@ -360,5 +413,30 @@ mod tests {
         assert!(item.position[2] > 12. && item.position[1] == 0.);
         assert!(wall.advance(3000, |_, _| Some(0.), |_, p| p[2] >= 5.));
         assert!(wall.position[2] < 5. && wall.position[1] == 0.);
+    }
+
+    #[test]
+    fn toss_from_throw_scales_dayz_impulse_by_min_mass_and_bounces() {
+        let mut apple = Toss::from_throw(
+            [11499.767, 3.2026, 3307.864],
+            [-79.085, 42.960, 0.1135],
+            0,
+        );
+        let mut t = 0u64;
+        let mut landed = false;
+        while t < 5000 {
+            t += 20;
+            if apple.advance(t, |_, _| Some(2.24), |_, _| false) {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "apple throw must settle within 5000 ms");
+        assert!((apple.position[1] - 2.24).abs() < 1e-4);
+        assert!(
+            (11457.0..=11466.0).contains(&apple.position[0]),
+            "apple settled at x={}, expected within 4.5 m of 11461.5",
+            apple.position[0]
+        );
     }
 }

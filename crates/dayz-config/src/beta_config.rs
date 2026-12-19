@@ -14,7 +14,9 @@ use crate::server_cfg::{
     CfgValue, ServerCfgError, ServerCfgValidationError, ServerDzConfig,
 };
 use crate::spawn_points::{PlayerSpawnPointsConfig, SpawnConfigError};
-use crate::spawnable_types::{SpawnableTypesConfig, SpawnableTypesXmlError};
+use crate::spawnable_types::{
+    RandomPresetsConfig, SpawnableTypesConfig, SpawnableTypesXmlError,
+};
 use crate::territories_xml::{TerritoriesConfig, TerritoryXmlError};
 use crate::types_xml::{
     TypesDatabase, TypesValidationError, TypesValidationOrParseError, TypesXmlError,
@@ -930,6 +932,12 @@ impl DedicatedServerConfig {
             let overlay_text = read_bounded_utf8(&overlay_path, MAX_TYPES_XML_BYTES)?;
             spawnable_types.merge_partial_xml(&overlay_text)?;
         }
+        let random_presets_path = mission_dir.join("cfgrandompresets.xml");
+        if random_presets_path.is_file() {
+            let presets_text = read_bounded_utf8(&random_presets_path, MAX_TYPES_XML_BYTES)?;
+            let random_presets = RandomPresetsConfig::parse_str(&presets_text)?;
+            spawnable_types.resolve_random_presets(&random_presets);
+        }
 
         let mut types_db = TypesDatabase::parse_and_validate(&types_xml_text)?;
         for rel_overlay in economy_core.files_of_type(CeFileType::Types) {
@@ -1000,6 +1008,10 @@ impl DedicatedServerConfig {
 
     pub fn passworded(&self) -> bool {
         !self.server_cfg.password.is_empty()
+    }
+
+    pub fn password(&self) -> &str {
+        &self.server_cfg.password
     }
 
     pub fn game_port(&self) -> u16 {

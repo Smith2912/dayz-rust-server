@@ -658,6 +658,7 @@ impl ClientBubble {
             || dist_sq_3d(new_center, self.last_refresh_center) >= REFRESH_DIST_SQ_THRESHOLD
             || (now_secs - self.last_refresh_time_secs) >= REFRESH_INTERVAL_SECS;
 
+        let mut owned_priority_count = 0usize;
         if do_refresh {
             self.initialized = true;
             self.last_refresh_center = new_center;
@@ -685,11 +686,15 @@ impl ClientBubble {
                     if self.known_objects.insert(id) {
                         self.known_list.push(id);
                     }
+                    let is_owned = is_owned_by_controlled(id, self.controlled_object, registry);
                     let is_actor = Some(id) != self.controlled_object
                         && registry.get(id).is_some_and(|obj| {
                             matches!(obj.kind, EntityKind::DayZCreature | EntityKind::DayZPlayer)
                         });
-                    if is_actor {
+                    if is_owned {
+                        owned_priority_count += 1;
+                    }
+                    if is_actor || is_owned {
                         scratch.high_priority_buf.push(id);
                     } else if self.deferred_queued.insert(id) {
                         self.deferred_sync_queue.push_back(DeferredSyncItem {
@@ -740,10 +745,13 @@ impl ClientBubble {
             debug_assert_eq!(self.known_list.len(), self.known_objects.len());
         }
 
-        // Deferred sync flush (`0x140832BF0..0x140833640`): 1/5 of pending budget per tick.
+        // Deferred sync flush (`0x140832BF0..0x140833640`): 1/5 of pending budget per tick,
+        // expanded when needed so newly spawned local player clothing/cargo flush on tick 1.
         let pending = self.deferred_sync_queue.len();
         if pending > 0 {
-            let cap = deferred_flush_cap(pending);
+            let cap = deferred_flush_cap(pending)
+                .max(owned_priority_count)
+                .min(pending);
             deferred_flushed_out.reserve(cap);
             for _ in 0..cap {
                 if let Some(item) = self.deferred_sync_queue.pop_front() {
@@ -1139,6 +1147,31 @@ pub fn deferred_flush_cap(pending: usize) -> usize {
 }
 
 #[inline]
+fn is_owned_by_controlled(
+    id: NetId,
+    controlled: Option<NetId>,
+    registry: &EntityRegistry,
+) -> bool {
+    let Some(ctrl) = controlled else {
+        return false;
+    };
+    if id == ctrl {
+        return false;
+    }
+    let mut cur = registry.get(id).and_then(|o| o.parent_net_id);
+    for _ in 0..MAX_HIERARCHY_DEPTH {
+        let Some(nid) = cur else {
+            return false;
+        };
+        if nid == ctrl {
+            return true;
+        }
+        cur = registry.get(nid).and_then(|o| o.parent_net_id);
+    }
+    false
+}
+
+#[inline]
 pub fn dist_sq_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -1207,6 +1240,82 @@ mod tests {
             .expect("at least one item remains queued");
         assert!(bubble.tracks_object(uncreated_item));
         assert!(!bubble.is_entity_created(uncreated_item));
+    }
+
+    #[test]
+    fn bubble_flushes_controlled_player_inventory_before_world_loot_in_parent_order() {
+        let mut reg = EntityRegistry::new();
+        let mut grid = SpatialGrid::default();
+        for i in 0..100u32 {
+            let id = reg
+                .create_object(
+                    7,
+                    NetworkObjectSpec {
+                        kind: EntityKind::Item,
+                        position: [500.0 + (i as f32) * 0.05, 0.0, 500.0],
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap()
+                .net_id;
+            grid.upsert(id, [500.0, 0.0, 500.0]).unwrap();
+        }
+        let player_id = reg
+            .create_object(
+                7,
+                NetworkObjectSpec {
+                    kind: EntityKind::DayZPlayer,
+                    position: [500.0, 0.0, 500.0],
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap()
+            .net_id;
+        let jacket_id = reg
+            .create_object(
+                7,
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    position: [500.0, 0.0, 500.0],
+                    parent_net_id: Some(player_id),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap()
+            .net_id;
+        let mut child_ids = Vec::new();
+        for _ in 0..11 {
+            let item_id = reg
+                .create_object(
+                    7,
+                    NetworkObjectSpec {
+                        kind: EntityKind::Item,
+                        position: [500.0, 0.0, 500.0],
+                        parent_net_id: Some(jacket_id),
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap()
+                .net_id;
+            child_ids.push(item_id);
+        }
+
+        let mut bubble = ClientBubble::with_default_radius(1);
+        bubble.set_controlled_object(Some(player_id));
+        let t1 = bubble
+            .tick_sync([500.0, 0.0, 500.0], 0.0, &reg, Some(&grid), false)
+            .unwrap();
+        let flushed: Vec<NetId> = t1.deferred_flushed.iter().map(|i| i.net_id).collect();
+        let pos_jacket = flushed.iter().position(|&id| id == jacket_id).expect("jacket flushed");
+        for cid in child_ids {
+            let pos_child = flushed.iter().position(|&id| id == cid).expect("cargo item flushed on tick 1");
+            assert!(pos_jacket < pos_child, "jacket must flush before child item");
+        }
+        assert!(bubble.is_entity_created(jacket_id));
     }
 
     #[test]

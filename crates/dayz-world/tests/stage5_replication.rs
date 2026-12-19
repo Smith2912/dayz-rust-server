@@ -783,7 +783,7 @@ fn ground_create_location_msb_bitstream_and_quat_roundtrip() {
         assert!(c.is_finite() && (c - 0.5).abs() < 0.005, "dec_q_rot[{i}]={c}");
     }
 
-    // 4. Verify Human::initialState 169B MSB bitstream layout (144 zero header + 958-bit player_main.agr + 6 zeros + pos@1108 + unit quat + 20 zeros)
+    // 4. Verify Human::initialState 169B MSB bitstream layout (144 zero header + 958-bit player_main.agr + 6 zeros + pos@1108 + unit quat + 19 zeros + bit 1351=1)
     let init = encode_dayz_player_initial_state(pos1, q1);
     assert_eq!(init.len(), 169);
     assert_eq!(&init[..58], &[0u8; 58]);
@@ -793,7 +793,7 @@ fn ground_create_location_msb_bitstream_and_quat_roundtrip() {
     assert_eq!(&init[119..=121], &[0x40, 0x1F, 0x80]);
     assert_eq!(init[138] & 0xF0, 0);
     assert_eq!(init[166] & 0x0F, 0);
-    assert_eq!(&init[167..], &[0u8; 2]);
+    assert_eq!(&init[167..], &[0x00, 0x01]);
     let (dec_init_pos, dec_init_q) = decode_dayz_player_initial_state(&init).unwrap();
     assert_eq!(dec_init_pos, pos1);
     for (i, (&got, &want)) in dec_init_q.iter().zip(q1.iter()).enumerate() {
@@ -888,7 +888,8 @@ fn ground_create_location_msb_bitstream_and_quat_roundtrip() {
     for comp in chk_q {
         r.push_f32_le_msb(comp);
     }
-    r.push_bits(0, 20);
+    r.push_bits(0, 19);
+    r.push_bits(1, 1); // bit 1351: EnableAutoAnimInstUpdateOnHandsChange = true
     assert_eq!(r.1, 1352);
     assert_eq!(r.0.len(), 169);
     assert_eq!(encode_dayz_player_initial_state(chk_pos, chk_q), r.0);

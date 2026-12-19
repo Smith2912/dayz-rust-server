@@ -455,7 +455,7 @@ fn protocol_engine_approves_valid_client_manifest_over_segmented_frames() {
             .allowed_bikeys
             .get_by_name("dayz")
             .unwrap()
-            .raw_bytes()
+            .key_blob()
     );
 
     // 2. Client responds on Channel 1 with matching hashes (including 40-char hex variant) & bisigns.
@@ -2059,12 +2059,14 @@ fn rsa1_pkcs1_sha1_verification_and_lzo1x_lz4_zlib_decompression_and_answer_fram
     retail_hash_40_plus.extend_from_slice(&hash3);
     retail_hash_40_plus.extend_from_slice(&[0xEE; 20]);
     retail_hash_40_plus.extend_from_slice(br"scripts\init.c");
+    let (_, sig_for_retail_40_plus) =
+        rsa_test_sign_1024(&Sha1::digest(&retail_hash_40_plus).into());
     let ok_88 = StructuredPboMessage::FileSignatureAnswer(FileSignatureAnswerMessage {
         index: 0,
         file_name: "Test_Real.pbo".to_owned(),
         key_name: "realtest".to_owned(),
         key_content: bikey_bytes.clone(),
-        signature: sig3_raw.clone(),
+        signature: sig_for_retail_40_plus,
         data_to_hash: retail_hash_40_plus,
         version: 2,
         level: 2,

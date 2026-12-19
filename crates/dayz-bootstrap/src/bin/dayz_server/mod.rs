@@ -38,7 +38,7 @@ impl Drop for MissionGuard {
 }
 
 pub(super) fn current_base_build(version: &str) -> bool {
-    version.split('.').take(3).eq(["1", "30", "164446"])
+    version.split('.').take(3).eq(["1", "30", "164484"])
 }
 
 pub(super) fn mission(root: &Path) -> Result<OwnedMissionLifecycle, Box<dyn Error>> {

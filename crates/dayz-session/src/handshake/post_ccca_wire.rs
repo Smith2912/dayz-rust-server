@@ -2575,10 +2575,39 @@ fn decode_single_client_stage4_ref<'a>(
     pos: &mut usize,
 ) -> Result<(Stage4ClientMessageRef<'a>, bool), GameMessageDecodeError> {
     let start = *pos;
+    if bytes[start..].starts_with(&crate::von::VON_MESSAGE_MAGIC.to_le_bytes()) {
+        if bytes.len() - start < crate::von::VON_HEADER_LEN {
+            return Err(GameMessageDecodeError::Truncated);
+        }
+        let inner_len = u16::from_le_bytes([bytes[start + 9], bytes[start + 10]]) as usize;
+        let end = start + crate::von::VON_HEADER_LEN + inner_len;
+        if end > bytes.len() {
+            return Err(GameMessageDecodeError::Truncated);
+        }
+        *pos = end;
+        return Ok((
+            Stage4ClientMessageRef::RawGame {
+                eid: 39,
+                payload: &bytes[start..end],
+            },
+            true,
+        ));
+    }
     let eid = decode_uleb128(bytes, pos)?;
     match eid {
         74..=79 | 87 | 88 => {
             skip_structured_pbo_fields(eid, bytes, pos)?;
+            return Ok((
+                Stage4ClientMessageRef::RawGame {
+                    eid,
+                    payload: &bytes[start..*pos],
+                },
+                true,
+            ));
+        }
+        82 => {
+            // MSG_BATTL_EYE(82): length-prefixed payload byte array.
+            skip_len_prefixed_bytes(bytes, pos)?;
             return Ok((
                 Stage4ClientMessageRef::RawGame {
                     eid,
@@ -5070,6 +5099,31 @@ mod tests {
                     payload: &msg_61,
                 },
                 Stage4ClientMessageRef::RequestRespawn(RequestRespawnMessage),
+            ]
+        );
+    }
+
+    #[test]
+    fn batched_battleye_82_messages_are_delimited_individually() {
+        let be1 = [82, 3, 0xAA, 0xBB, 0xCC];
+        let be2 = [82, 2, 0xDD, 0xEE];
+        let mut batch = vec![3, 2]; // MSG_MESSAGES_BATCH(3), count = 2
+        batch.extend_from_slice(&be1);
+        batch.extend_from_slice(&be2);
+
+        let mut seen = Vec::new();
+        for_each_client_stage4_message(&batch, |m| seen.push(m)).unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                Stage4ClientMessageRef::RawGame {
+                    eid: 82,
+                    payload: &be1,
+                },
+                Stage4ClientMessageRef::RawGame {
+                    eid: 82,
+                    payload: &be2,
+                },
             ]
         );
     }

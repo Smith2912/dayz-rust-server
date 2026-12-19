@@ -15,10 +15,12 @@ use crate::replication_wire::{
     BuildingDoorState, CreateBuildingMsg, DOOR_STATE_CLOSED, DOOR_STATE_OPEN, MSG_CREATE_BOAT,
     MSG_CREATE_CAR, MSG_CREATE_DAYZ_CREATURE, MSG_CREATE_DAYZ_PLAYER, MSG_CREATE_ENTITY_AI,
     MSG_CREATE_VEHICLE, MSG_CREATE_WEAPON, MSG_DELETE_OBJECT, MSG_SELECT_PLAYER,
-    MSG_UPDATE_DAYZ_CREATURE, MSG_UPDATE_DAYZ_PLAYER, MSG_UPDATE_ENTITY_AI,
-    MSG_UPDATE_INVENTORY_ITEM, MSG_UPDATE_POSITION_VEHICLE, MSG_UPDATE_VEHICLE, ReplicationMessage,
-    UpdateBuildingMsg, UpdateEntityAiIncrementalMsg, UpdateInventoryItemMsg, UpdatePersonMsg,
-    UpdateVehicleMsg, is_firearm_weapon_class,
+    MSG_UPDATE_CAR, MSG_UPDATE_DAYZ_CREATURE, MSG_UPDATE_DAYZ_PLAYER, MSG_UPDATE_ENTITY_AI,
+    MSG_UPDATE_ITEM_RADIO, MSG_UPDATE_ITEM_TRANSMITTER, MSG_UPDATE_MAGAZINE,
+    MSG_UPDATE_POSITION_VEHICLE, MSG_UPDATE_POSITION_WEAPON, MSG_UPDATE_TRANSPORT,
+    MSG_UPDATE_VEHICLE, MSG_UPDATE_WEAPON, ReplicationMessage, UpdateBuildingMsg,
+    UpdateEntityAiIncrementalMsg, UpdateInventoryItemMsg, UpdatePersonMsg, UpdateVehicleMsg,
+    UpdateWeaponMsg, is_firearm_weapon_class, item_update_msg_id,
 };
 use crate::terrain::{TerrainError, TerrainHeightfield};
 use crate::wire_codec::{
@@ -27,7 +29,8 @@ use crate::wire_codec::{
     encode_creature_initial_state_stack, encode_dayz_player_initial_state_array,
     encode_dayz_player_update_state_from_matrix3, encode_ground_create_location_array,
     encode_var_quantity_script_sync_for_layout, encode_var_quantity_script_sync_for_layout_stack,
-    pack_matrix3_fmt12, quat_from_matrix3, write_byte_array, write_float, write_int, write_matrix3,
+    matrix3_from_quat, pack_matrix3_fmt12, quat_from_matrix3, write_byte_array, write_float,
+    write_int, write_matrix3,
     write_presence_mask_u64, write_rstring, write_uleb128_u32, write_uleb128_u64,
     write_uleb128_u64_slice, write_vec3,
 };
@@ -1967,6 +1970,28 @@ impl WorldReplicationRuntime {
         })
     }
 
+    /// Detach a dead player entity from its controlling client so it remains
+    /// in the world as a lootable corpse with all attached/cargo items intact.
+    pub fn detach_dead_player_as_corpse(
+        &mut self,
+        dpnid: u32,
+    ) -> Result<Option<NetId>, WorldRuntimeError> {
+        let client = self
+            .client_mut(dpnid)
+            .ok_or(WorldRuntimeError::ClientNotFound(dpnid))?;
+        let Some(net_id) = client.player_net_id.take() else {
+            return Ok(None);
+        };
+        let _ = client.player_object_id.take();
+        client.player_slot_hint = u32::MAX;
+        client.bubble.set_controlled_object(None);
+        if let Some(obj) = self.registry.get(net_id) {
+            let oid = obj.object_id;
+            let _ = self.registry.bind_owner(oid, 0);
+        }
+        Ok(Some(net_id))
+    }
+
     /// Despawn a client's controlled player entity and emit a `DeleteObject(32)` wire packet.
     pub fn despawn_player(
         &mut self,
@@ -2349,21 +2374,26 @@ impl WorldReplicationRuntime {
     }
 
     /// Move an item between inventory locations (`Ground`, `Hands`, `Cargo`, `Attachment`, `ProxyCargo`),
-    /// updating `EntityRegistry` parentage, `SpatialGrid`, and returning an `UpdateVehicle(36)` hierarchy packet.
+    /// updating `EntityRegistry` parentage, `SpatialGrid`, and returning an `op = 0` hierarchy packet
+    /// matching the entity's DayZ `.423` subclass (`Weapon(91)`, `Magazine(96)`, etc.).
     pub fn move_inventory_item(
         &mut self,
         item_net_id: NetId,
         new_location: CreateLocation,
         now_ms: u64,
     ) -> Result<Vec<u8>, WorldRuntimeError> {
-        let object_id = self
-            .registry
-            .get(item_net_id)
-            .ok_or(WorldRuntimeError::Entity(EntityError::NotFound))?
-            .object_id;
+        let (object_id, item_update_id) = {
+            let obj = self
+                .registry
+                .get(item_net_id)
+                .ok_or(WorldRuntimeError::Entity(EntityError::NotFound))?;
+            (obj.object_id, item_update_msg_id(&obj.shape))
+        };
 
-        let (parent_wire_id, hier_pivot, target_pos) = match new_location {
-            CreateLocation::Ground { position, .. } => (0u64, -1i32, position),
+        let (parent_wire_id, hier_pivot, target_pos, target_orient) = match new_location {
+            CreateLocation::Ground { position, quat } => {
+                (0u64, -1i32, position, Some(matrix3_from_quat(quat)))
+            }
             CreateLocation::Attachment {
                 parent_net_id,
                 slot_id,
@@ -2372,14 +2402,14 @@ impl WorldReplicationRuntime {
                     .registry
                     .get_by_object_id(parent_net_id)
                     .ok_or(WorldRuntimeError::Entity(EntityError::NotFound))?;
-                (p.object_id, slot_id, p.position)
+                (p.object_id, slot_id, p.position, None)
             }
             CreateLocation::Hands { parent_net_id } => {
                 let p = self
                     .registry
                     .get_by_object_id(parent_net_id)
                     .ok_or(WorldRuntimeError::Entity(EntityError::NotFound))?;
-                (p.object_id, -1, p.position)
+                (p.object_id, -1, p.position, None)
             }
             CreateLocation::Cargo {
                 parent_net_id,
@@ -2395,7 +2425,7 @@ impl WorldReplicationRuntime {
                     .registry
                     .get_by_object_id(parent_net_id)
                     .ok_or(WorldRuntimeError::Entity(EntityError::NotFound))?;
-                (p.object_id, i32::from(cargo_idx), p.position)
+                (p.object_id, i32::from(cargo_idx), p.position, None)
             }
         };
 
@@ -2409,7 +2439,7 @@ impl WorldReplicationRuntime {
         self.registry.set_parent(item_net_id, new_parent, now_ms)?;
         self.sheltered_loot.remove(&item_net_id);
         self.registry
-            .update_transform(item_net_id, target_pos, None, now_ms)?;
+            .update_transform(item_net_id, target_pos, target_orient, now_ms)?;
         self.grid.upsert(item_net_id, target_pos)?;
         if new_parent.is_none() {
             // Player-created inventory items may have no prior ground weather state.
@@ -2418,7 +2448,7 @@ impl WorldReplicationRuntime {
         self.item_locations.insert(item_net_id, new_location);
         self.mark_dirty_with_flag(item_net_id, 0);
 
-        let pkt = ReplicationMessage::UpdateInventoryItem(UpdateInventoryItemMsg {
+        let item = UpdateInventoryItemMsg {
             vehicle: UpdateVehicleMsg {
                 object_id,
                 entity_hier_parent: Some(parent_wire_id),
@@ -2427,7 +2457,17 @@ impl WorldReplicationRuntime {
                 ..Default::default()
             },
             ..Default::default()
-        })
+        };
+        let pkt = match item_update_id {
+            MSG_UPDATE_WEAPON => ReplicationMessage::UpdateWeapon(UpdateWeaponMsg {
+                item,
+                ..Default::default()
+            }),
+            MSG_UPDATE_MAGAZINE => ReplicationMessage::UpdateMagazine(item),
+            MSG_UPDATE_ITEM_TRANSMITTER => ReplicationMessage::UpdateItemTransmitter(item),
+            MSG_UPDATE_ITEM_RADIO => ReplicationMessage::UpdateItemRadio(item),
+            _ => ReplicationMessage::UpdateInventoryItem(item),
+        }
         .encode_framed()?;
         Ok(pkt)
     }
@@ -3722,6 +3762,53 @@ fn write_create_vehicle_common_fields(
     Ok(())
 }
 
+#[inline]
+fn is_building_class(shape: &str) -> bool {
+    let lower = shape.to_ascii_lowercase();
+    lower.starts_with("land_")
+        || lower.starts_with("wreck_")
+        || lower.starts_with("staticobj_")
+        || lower.starts_with("contaminatedarea")
+        || lower.starts_with("bonfire")
+        || lower.starts_with("christmastree")
+}
+
+#[inline]
+fn encode_building_create_into(
+    obj: &NetworkObject,
+    building_doors: Option<&[BuildingDoorState]>,
+    buf: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    let doors = building_doors.unwrap_or(&[]);
+    let mut msg = CreateBuildingMsg::with_door_states(
+        obj.object_id,
+        obj.position,
+        obj.orientation,
+        obj.shape.clone(),
+        doors,
+    );
+    if doors.is_empty() {
+        msg.door_states = Some(vec![0u8; 8]);
+    }
+    ReplicationMessage::CreateBuilding(msg).encode_framed_into(buf)
+}
+
+#[inline]
+fn encode_building_health_update_into(obj: &NetworkObject, buf: &mut Vec<u8>) -> Result<(), WireError> {
+    let health = UpdateVehicleMsg::health_update(
+        obj.object_id,
+        obj.is_destroyed,
+        obj.global_health_level,
+        None,
+    );
+    ReplicationMessage::UpdateBuilding(UpdateBuildingMsg {
+        vehicle: health,
+        door_states: Some(vec![0u8; 8]),
+        ..Default::default()
+    })
+    .encode_framed_into(buf)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_create_for_object_into(
     obj: &NetworkObject,
@@ -3787,21 +3874,11 @@ fn encode_create_for_object_into(
             write_byte_array(buf, &init_arr[..init_len]);
             Ok(())
         }
-        EntityKind::Building => {
-            let doors = building_doors.unwrap_or(&[]);
-            let mut msg = CreateBuildingMsg::with_door_states(
-                obj.object_id,
-                obj.position,
-                obj.orientation,
-                obj.shape.clone(),
-                doors,
-            );
-            if doors.is_empty() {
-                msg.door_states = Some(vec![0u8; 8]);
-            }
-            ReplicationMessage::CreateBuilding(msg).encode_framed_into(buf)
-        }
+        EntityKind::Building => encode_building_create_into(obj, building_doors, buf),
         EntityKind::Item | EntityKind::StaticObject => {
+            if obj.kind == EntityKind::StaticObject && is_building_class(&obj.shape) {
+                return encode_building_create_into(obj, building_doors, buf);
+            }
             let (loc_arr, loc_len) = if let Some(loc) = item_location {
                 encode_create_location_stack(loc)
             } else if let Some(parent_oid) = parent_object_id {
@@ -3919,11 +3996,16 @@ fn encode_update_for_object_into(
         // `SJ_INVENTORY(5)` / `UpdateInventoryItem` and must not emit stray world-space updates.
         EntityKind::Item if obj.parent_net_id.is_some() => Ok(()),
         _ => {
-            // UpdatePositionVehicle(37): ULEB128(37) + 1B mask (0b1111) + ULEB128(object_id) + deltaT/pos/mat3/flags.
+            // UpdatePositionVehicle(37) / UpdatePositionWeapon(92): ULEB128(msg_id) + 1B mask (0b1111) + ULEB128(object_id) + deltaT/pos/mat3/flags.
             // Max length: 1B id + 1B mask + 10B oid + 1B dt + 12B pos + 10B mat3 + 1B flags = 36B.
+            let msg_id = if obj.kind == EntityKind::Item && is_firearm_weapon_class(&obj.shape) {
+                MSG_UPDATE_POSITION_WEAPON as u8
+            } else {
+                MSG_UPDATE_POSITION_VEHICLE as u8
+            };
             let mat = pack_matrix3_fmt12(&obj.orientation)?;
             let mut pkt = [0u8; 40];
-            pkt[0] = MSG_UPDATE_POSITION_VEHICLE as u8;
+            pkt[0] = msg_id;
             pkt[1] = 0x0F;
             let oid_len = write_uleb128_u64_slice(&mut pkt[2..], obj.object_id);
             let p = 2 + oid_len;
@@ -4024,6 +4106,29 @@ fn encode_simple_health_update_into(
     buf.extend_from_slice(&pkt[..p + 5]);
 }
 
+#[inline]
+fn encode_transport_health_update_into(
+    msg_id: u8,
+    object_id: u64,
+    is_destroyed: bool,
+    global_health_level: i32,
+    buf: &mut Vec<u8>,
+) {
+    // Framed: 1B msg_id + 3B mask (bits 0,1,17 = [0x83, 0x80, 0x08])
+    // + 1..10B oid + 1B bool + 4B i32_le + 1B crew len (8) + 8B zero crew ids = 19..28B.
+    let mut pkt = [0u8; 28];
+    pkt[0] = msg_id;
+    pkt[1] = 0x83;
+    pkt[2] = 0x80;
+    pkt[3] = 0x08;
+    let oid_len = write_uleb128_u64_slice(&mut pkt[4..], object_id);
+    let p = 4 + oid_len;
+    pkt[p] = u8::from(is_destroyed);
+    pkt[p + 1..p + 5].copy_from_slice(&global_health_level.to_le_bytes());
+    pkt[p + 5] = 8; // 8 empty seat NetworkId(0) bytes already zeroed in `pkt`
+    buf.extend_from_slice(&pkt[..p + 14]);
+}
+
 fn encode_health_update_into(
     obj: &NetworkObject,
     player_profile: Option<&PlayerProfile>,
@@ -4037,18 +4142,38 @@ fn encode_health_update_into(
             buf,
         ),
         EntityKind::Vehicle => {
-            encode_simple_health_update_into(
-                MSG_UPDATE_VEHICLE as u8,
-                obj.object_id,
-                obj.is_destroyed,
-                obj.global_health_level,
-                buf,
-            );
+            if is_boat_vehicle_class(&obj.shape) {
+                // `Transport::TransferMsg(op = 0)` reads `msg->crew.data[0..m_Crew.count]` without
+                // checking `msg->crew.count`; stack-encode an 8-seat empty-crew header with zero allocs.
+                encode_transport_health_update_into(
+                    MSG_UPDATE_TRANSPORT as u8,
+                    obj.object_id,
+                    obj.is_destroyed,
+                    obj.global_health_level,
+                    buf,
+                );
+            } else if is_car_vehicle_class(&obj.shape) {
+                encode_transport_health_update_into(
+                    MSG_UPDATE_CAR as u8,
+                    obj.object_id,
+                    obj.is_destroyed,
+                    obj.global_health_level,
+                    buf,
+                );
+            } else {
+                encode_simple_health_update_into(
+                    MSG_UPDATE_VEHICLE as u8,
+                    obj.object_id,
+                    obj.is_destroyed,
+                    obj.global_health_level,
+                    buf,
+                );
+            }
             Ok(())
         }
         EntityKind::Item => {
             encode_simple_health_update_into(
-                MSG_UPDATE_INVENTORY_ITEM as u8,
+                item_update_msg_id(&obj.shape) as u8,
                 obj.object_id,
                 obj.is_destroyed,
                 obj.global_health_level,
@@ -4057,6 +4182,9 @@ fn encode_health_update_into(
             Ok(())
         }
         EntityKind::StaticObject => {
+            if is_building_class(&obj.shape) {
+                return encode_building_health_update_into(obj, buf);
+            }
             encode_simple_health_update_into(
                 MSG_UPDATE_ENTITY_AI as u8,
                 obj.object_id,
@@ -4080,27 +4208,16 @@ fn encode_health_update_into(
             })
             .encode_framed_into(buf)
         }
-        EntityKind::Building => {
-            let health = UpdateVehicleMsg::health_update(
-                obj.object_id,
-                obj.is_destroyed,
-                obj.global_health_level,
-                None,
-            );
-            ReplicationMessage::UpdateBuilding(UpdateBuildingMsg {
-                vehicle: health,
-                door_states: Some(vec![0u8; 8]),
-                ..Default::default()
-            })
-            .encode_framed_into(buf)
-        }
+        EntityKind::Building => encode_building_health_update_into(obj, buf),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replication_wire::decode_message_packet;
+    use crate::replication_wire::{
+        MSG_UPDATE_INVENTORY_ITEM, UpdatePositionWeaponMsg, decode_message_packet,
+    };
 
     fn decode_framed(pkt: &[u8]) -> Result<ReplicationMessage, WireError> {
         let mut msgs = decode_message_packet(pkt)?;
@@ -4973,6 +5090,10 @@ mod tests {
             ("Boat_01_Orange", EntityKind::Vehicle, 0x2000_0002u64),
             ("GenericVehicle", EntityKind::Vehicle, 0x2000_0003u64),
             ("Apple", EntityKind::Item, 0x3000_0001u64),
+            ("AKM", EntityKind::Item, 0x3000_0002u64),
+            ("Mag_IJ70_8Rnd", EntityKind::Item, 0x3000_0003u64),
+            ("PersonalRadio", EntityKind::Item, 0x3000_0004u64),
+            ("Radio", EntityKind::Item, 0x3000_0005u64),
             ("StaticBarrel", EntityKind::StaticObject, 0x4000_0001u64),
         ] {
             let obj = NetworkObject {
@@ -5034,30 +5155,66 @@ mod tests {
                 assert_eq!(fast_create, ref_create, "create parity failed for {shape}");
             }
 
-            // UpdatePositionVehicle(37) byte-for-byte parity
+            // UpdatePositionVehicle(37) / UpdatePositionWeapon(92) byte-for-byte parity
             let mut fast_upd = Vec::new();
             encode_update_for_object_into(&obj, &mut fast_upd).unwrap();
-            let ref_upd = ReplicationMessage::UpdatePositionVehicle(UpdatePositionVehicleMsg {
+            let pos_veh = UpdatePositionVehicleMsg {
                 object_id: oid,
                 delta_t: Some(0.05),
                 position: Some(pos),
                 orientation: Some(orient),
                 pos_flags: Some(1),
-            })
+            };
+            let ref_upd = if kind == EntityKind::Item && is_firearm_weapon_class(shape) {
+                ReplicationMessage::UpdatePositionWeapon(UpdatePositionWeaponMsg {
+                    vehicle: pos_veh,
+                    muzzles: None,
+                })
+            } else {
+                ReplicationMessage::UpdatePositionVehicle(pos_veh)
+            }
             .encode_framed()
             .unwrap();
             assert_eq!(fast_upd, ref_upd, "position update parity failed for {shape}");
 
-            // Health update byte-for-byte parity (Vehicle=36, Item=97, StaticObject=45)
+            // Health update byte-for-byte parity (Car=63, Boat=60, Vehicle=36, Item subclasses, StaticObject=45)
             let mut fast_hl = Vec::new();
             encode_health_update_into(&obj, None, &mut fast_hl).unwrap();
             let hv = UpdateVehicleMsg::health_update(oid, false, 2, None);
             let ref_hl = match kind {
+                EntityKind::Vehicle if is_boat_vehicle_class(shape) => {
+                    ReplicationMessage::UpdateTransport(UpdateTransportMsg {
+                        vehicle: hv,
+                        crew: Some(vec![0u64; 8]),
+                        ..Default::default()
+                    })
+                }
+                EntityKind::Vehicle if is_car_vehicle_class(shape) => {
+                    ReplicationMessage::UpdateCar(UpdateTransportMsg {
+                        vehicle: hv,
+                        crew: Some(vec![0u64; 8]),
+                        ..Default::default()
+                    })
+                }
                 EntityKind::Vehicle => ReplicationMessage::UpdateVehicle(hv),
-                EntityKind::Item => ReplicationMessage::UpdateInventoryItem(UpdateInventoryItemMsg {
-                    vehicle: hv,
-                    ..Default::default()
-                }),
+                EntityKind::Item => {
+                    let item = UpdateInventoryItemMsg {
+                        vehicle: hv,
+                        ..Default::default()
+                    };
+                    match item_update_msg_id(shape) {
+                        MSG_UPDATE_WEAPON => ReplicationMessage::UpdateWeapon(UpdateWeaponMsg {
+                            item,
+                            ..Default::default()
+                        }),
+                        MSG_UPDATE_MAGAZINE => ReplicationMessage::UpdateMagazine(item),
+                        MSG_UPDATE_ITEM_TRANSMITTER => {
+                            ReplicationMessage::UpdateItemTransmitter(item)
+                        }
+                        MSG_UPDATE_ITEM_RADIO => ReplicationMessage::UpdateItemRadio(item),
+                        _ => ReplicationMessage::UpdateInventoryItem(item),
+                    }
+                }
                 EntityKind::StaticObject => {
                     ReplicationMessage::UpdateEntityAi(UpdateEntityAiMsg {
                         vehicle: hv,
@@ -5260,5 +5417,165 @@ mod tests {
             1,
             "only parent vehicle must emit UpdatePositionVehicle(37), never parented children"
         );
+    }
+
+    #[test]
+    fn item_and_vehicle_updates_match_client_cpp_subclass_message_ids() {
+        let mut rt = setup_runtime();
+        let pos = [1001.0, 10.0, 1001.0];
+        let new_loc = CreateLocation::Ground {
+            position: [1002.0, 10.0, 1002.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        for (shape, expected_op0_id, expected_op1_id) in [
+            ("AKM", MSG_UPDATE_WEAPON, MSG_UPDATE_POSITION_WEAPON),
+            ("MakarovIJ70", MSG_UPDATE_WEAPON, MSG_UPDATE_POSITION_WEAPON),
+            ("Mag_IJ70_8Rnd", MSG_UPDATE_MAGAZINE, MSG_UPDATE_POSITION_VEHICLE),
+            ("Ammo_9x19", MSG_UPDATE_MAGAZINE, MSG_UPDATE_POSITION_VEHICLE),
+            ("PersonalRadio", MSG_UPDATE_ITEM_TRANSMITTER, MSG_UPDATE_POSITION_VEHICLE),
+            ("BaseRadio", MSG_UPDATE_ITEM_TRANSMITTER, MSG_UPDATE_POSITION_VEHICLE),
+            ("Megaphone", MSG_UPDATE_ITEM_TRANSMITTER, MSG_UPDATE_POSITION_VEHICLE),
+            ("Radio", MSG_UPDATE_ITEM_RADIO, MSG_UPDATE_POSITION_VEHICLE),
+            ("Apple", MSG_UPDATE_INVENTORY_ITEM, MSG_UPDATE_POSITION_VEHICLE),
+            ("AmmoBox_9x19_25rnd", MSG_UPDATE_INVENTORY_ITEM, MSG_UPDATE_POSITION_VEHICLE),
+            ("M67Grenade", MSG_UPDATE_INVENTORY_ITEM, MSG_UPDATE_POSITION_VEHICLE),
+            ("BandageDressing", MSG_UPDATE_INVENTORY_ITEM, MSG_UPDATE_POSITION_VEHICLE),
+        ] {
+            let nid = rt
+                .spawn_world_object(
+                    NetworkObjectSpec {
+                        kind: EntityKind::Item,
+                        shape: shape.to_owned(),
+                        position: pos,
+                        ..Default::default()
+                    },
+                    10,
+                )
+                .unwrap();
+            let obj = rt.registry().get(nid).unwrap().clone();
+            let mut hl = Vec::new();
+            encode_health_update_into(&obj, None, &mut hl).unwrap();
+            let decoded_hl = decode_framed(&hl).unwrap();
+            assert_eq!(
+                decoded_hl.msg_type(),
+                expected_op0_id,
+                "health update msg id mismatch for {shape}"
+            );
+
+            let mut up = Vec::new();
+            encode_update_for_object_into(&obj, &mut up).unwrap();
+            let decoded_up = decode_framed(&up).unwrap();
+            assert_eq!(
+                decoded_up.msg_type(),
+                expected_op1_id,
+                "position update msg id mismatch for {shape}"
+            );
+
+            let mv = rt.move_inventory_item(nid, new_loc.clone(), 20).unwrap();
+            let decoded_mv = decode_framed(&mv).unwrap();
+            assert_eq!(
+                decoded_mv.msg_type(),
+                expected_op0_id,
+                "move_inventory_item msg id mismatch for {shape}"
+            );
+        }
+
+        for (veh_shape, expected_msg_id) in [
+            ("OffroadHatchback", crate::replication_wire::MSG_UPDATE_CAR),
+            ("Boat_01_Color1", crate::replication_wire::MSG_UPDATE_TRANSPORT),
+        ] {
+            let nid = rt
+                .spawn_world_object(
+                    NetworkObjectSpec {
+                        kind: EntityKind::Vehicle,
+                        shape: veh_shape.to_owned(),
+                        position: pos,
+                        ..Default::default()
+                    },
+                    30,
+                )
+                .unwrap();
+            let obj = rt.registry().get(nid).unwrap().clone();
+            let mut hl = Vec::new();
+            encode_health_update_into(&obj, None, &mut hl).unwrap();
+            let decoded = decode_framed(&hl).unwrap();
+            assert_eq!(decoded.msg_type(), expected_msg_id);
+            match decoded {
+                ReplicationMessage::UpdateCar(m) | ReplicationMessage::UpdateTransport(m) => {
+                    let crew = m.crew.expect("Transport::TransferMsg requires crew");
+                    assert!(crew.len() >= 4, "crew buffer must cover all vehicle seats");
+                }
+                other => panic!("unexpected vehicle health message: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_event_building_structures_encode_as_create_building_never_entity_ai() {
+        let mut rt = setup_runtime();
+        let pos = [1005.0, 10.0, 1005.0];
+        for (idx, (kind, shape)) in [
+            (EntityKind::Building, "Land_Container_1Bo_DE"),
+            (EntityKind::StaticObject, "Land_Container_1Bo_DE"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let nid = rt
+                .spawn_world_object(
+                    NetworkObjectSpec {
+                        kind,
+                        shape: shape.to_owned(),
+                        position: [pos[0] + idx as f32 * 2.0, pos[1], pos[2]],
+                        ..Default::default()
+                    },
+                    10 + idx as u64,
+                )
+                .unwrap();
+            let obj = rt.registry().get(nid).unwrap().clone();
+            let mut pkt = Vec::new();
+            encode_create_for_object_into(&obj, None, None, None, None, None, 0, &mut pkt)
+                .unwrap();
+            match decode_framed(&pkt).unwrap() {
+                ReplicationMessage::CreateBuilding(msg) => {
+                    assert_eq!(msg.vehicle.entity_type.as_deref(), Some(shape));
+                    assert!(
+                        msg.door_states.as_ref().is_some_and(|d| d.len() >= 8),
+                        "CreateBuilding must include doorStates >= 8 bytes for {shape}"
+                    );
+                }
+                other => panic!("expected CreateBuilding for {kind:?} {shape}, got {other:?}"),
+            }
+        }
+
+        let planks = rt
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    shape: "PileOfWoodenPlanks".to_owned(),
+                    position: [pos[0] + 6.0, pos[1], pos[2]],
+                    ..Default::default()
+                },
+                20,
+            )
+            .unwrap();
+        let planks_obj = rt.registry().get(planks).unwrap().clone();
+        let mut planks_pkt = Vec::new();
+        encode_create_for_object_into(
+            &planks_obj,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            &mut planks_pkt,
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_framed(&planks_pkt).unwrap(),
+            ReplicationMessage::CreateEntityAi(_)
+        ));
     }
 }

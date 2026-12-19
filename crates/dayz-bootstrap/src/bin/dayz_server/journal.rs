@@ -201,6 +201,7 @@ pub(super) fn manager_failure_event<N, R>(error: &ManagerError<N, R, &'static st
                 InvalidExtendedAck => "invalid_extended_ack",
                 UnsupportedOrderedPayload => "unsupported_ordered_payload",
                 InvalidSegmentedData => "invalid_segmented_data",
+                WrongPassword => "wrong_password",
             };
             (stage, classification)
         }

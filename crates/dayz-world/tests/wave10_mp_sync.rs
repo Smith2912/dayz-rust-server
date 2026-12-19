@@ -312,11 +312,11 @@ fn building_doors_and_live_inventory_sync_wire_and_runtime_roundtrips() {
     for loc in moves {
         let hier_pkt = rt.move_inventory_item(item_id, loc, 60).unwrap();
         match ReplicationMessage::decode_framed(&hier_pkt).unwrap() {
-            ReplicationMessage::UpdateInventoryItem(ui) => {
-                assert_eq!(ui.vehicle.entity_hier_parent, Some(p1.object_id));
-                assert_eq!(ui.vehicle.entity_hier_position_only, Some(false));
+            ReplicationMessage::UpdateWeapon(uw) => {
+                assert_eq!(uw.item.vehicle.entity_hier_parent, Some(p1.object_id));
+                assert_eq!(uw.item.vehicle.entity_hier_position_only, Some(false));
             }
-            other => panic!("expected UpdateInventoryItem hierarchy update, got {other:?}"),
+            other => panic!("expected UpdateWeapon hierarchy update for AKM, got {other:?}"),
         }
         assert!(rt.registry().children_of(p1.net_id).contains(&item_id));
     }
@@ -376,9 +376,9 @@ fn building_doors_and_live_inventory_sync_wire_and_runtime_roundtrips() {
     };
     let drop_pkt = rt.move_inventory_item(item_id, drop_loc, 80).unwrap();
     match ReplicationMessage::decode_framed(&drop_pkt).unwrap() {
-        ReplicationMessage::UpdateInventoryItem(ui) => {
-            assert_eq!(ui.vehicle.entity_hier_parent, Some(0));
-            assert_eq!(ui.vehicle.entity_hier_pivot, Some(-1));
+        ReplicationMessage::UpdateWeapon(uw) => {
+            assert_eq!(uw.item.vehicle.entity_hier_parent, Some(0));
+            assert_eq!(uw.item.vehicle.entity_hier_pivot, Some(-1));
         }
         other => panic!("unexpected drop pkt: {other:?}"),
     }

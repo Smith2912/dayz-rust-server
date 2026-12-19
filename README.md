@@ -2,9 +2,9 @@
   <img src="assets/icon.png" alt="DayZ Rust Dedicated Server Icon" width="128" />
 </p>
 
-# DayZ Rust Dedicated Server (`1.30.164446`)
+# DayZ Rust Dedicated Server (`1.30.164484`)
 
-Clean-room Rust server for **DayZ 1.30.164446**. The current alpha is for private playtests on Windows and Linux x86_64. It supports ChernarusPlus, Livonia (Enoch), Sakhal and custom Workshop terrains.
+Clean-room Rust server for **DayZ 1.30.164484**. The current alpha is for private playtests on Windows and Linux x86_64. It supports ChernarusPlus, Livonia (Enoch), Sakhal and custom Workshop terrains.
 
 ## Test v0.1.0-alpha.4
 
@@ -34,7 +34,7 @@ Expect four JSON lines for Enoch, Sakhal, a Workshop fixture and a custom map wi
 
 ## Quick Start (Windows LAN / Direct Connect)
 
-Install **DayZ Server 1.30.164446** through Steam. In PowerShell, compare the ZIP hash with the Windows entry in the release checksums. Extract the archive and start a local test using the bundled launcher. Adjust `-ServerRoot` if Steam uses a different library.
+Install **DayZ Server 1.30.164484** through Steam. In PowerShell, compare the ZIP hash with the Windows entry in the release checksums. Extract the archive and start a local test using the bundled launcher. Adjust `-ServerRoot` if Steam uses a different library.
 
 ```powershell
 $zip = '.\dayz-rust-server-v0.1.0-alpha.4-windows-x86_64.zip'
@@ -111,7 +111,7 @@ cargo test --workspace --offline --locked
 cargo build --release --offline --locked -p dayz-bootstrap --bin dayz-server -p dayz-query --bin dayz-query-probe
 ```
 
-The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. [CI](.github/workflows/ci.yml) also checks Windows and the optional native Bullet collision backend. For the Windows source checkout, see [LAN playtest scripts](scripts/README.md).
+The workspace automated test suite (`cargo test --workspace --offline --locked`) passed **1,286** tests across **77** test suites with **77** ignored (asset/live-root tests). [CI](.github/workflows/ci.yml) also checks Windows and the optional native Bullet collision backend. For the Windows source checkout, see [LAN playtest scripts](scripts/README.md).
 
 ---
 
@@ -146,12 +146,12 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 |---:|---|---|---|
 | 1 | Transport, Framing, Crypto & Session Handshake | 🟡 Retail checks pending | IPv4 and IPv6, Extended-ACK, and login queue updates tested over UDP. [Verification guide](docs/TRANSPORT.md) |
 | 2 | Auth, PBO Signatures, Query & Anti-Cheat | 🟡 External verification pending | LAN and direct connect supported. [Steam public listing and BattlEye adapter setup](docs/AUTH_AND_DISCOVERY.md) |
-| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Retail checks pending | Complete ID tables, movement batches and UDP voice tests. [Wire coverage and remaining checks](docs/WIRE_PROTOCOL.md) |
-| 4 | World, Terrain, Static Doors & NavMesh | 🟡 Retail verification pending | WRP32, multi-wing gates, restart tests, Detour and static triangle collision with optional Bullet. [Coverage and checks](docs/WORLD_COLLISION.md) |
+| 3 | Wire Protocol, Replication & Spatial Bubble | 🟡 Retail checks pending | Complete `1.30.164484` ID tables, NetSync/animations (`EnableAutoAnimInstUpdateOnHandsChange`, dead player corpses), movement batches and UDP voice tests. [Wire coverage and remaining checks](docs/WIRE_PROTOCOL.md) |
+| 4 | World, Terrain, Static Doors & NavMesh | 🟡 Retail verification pending | WRP32, multi-wing gates, dynamic `_DE` building doors, unmapped static multi-door fallback & failure logging, restart tests, Detour and static triangle collision with optional Bullet. [Coverage and checks](docs/WORLD_COLLISION.md) |
 | 5 | Central Economy (CE), Dynamic Events & Weather | 🟡 Retail verification pending | Startup loot and weather sync live. Mission-driven events and eight hours of simulated CE turnover tested |
-| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, medical effects, water movement and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
+| 6 | Player Movement, Inventory, Actions & Survival | 🟡 Retail checks pending | Server actions, smooth `UpdateNetworkInputActions`/`UpdateDayZPlayer` clamp recovery, medical effects, water movement, drop orientation and thrown items implemented. [Playtest checklist](docs/PLAYER_PLAYTEST.md) |
 | 7 | Combat, Firearms, Weapon FSM & Explosives | 🟡 Needs Live Playtest | Combat validation and inventory fixes need live client playtesting. Trap triggers remain unverified. |
-| 8 | Infected AI & Wildlife | 🟡 Server implemented, retail checks pending | Directional detection, distractions, vaulting, crawling, six wildlife species, hunting and carcass loot. [Verification guide](docs/CREATURE_PLAYTEST.md) |
+| 8 | Infected AI & Wildlife | 🟡 Server implemented, retail checks pending | Directional detection, stance-aware melee LOS (wall/low-cover & clamp guards), distractions, vaulting, crawling, six wildlife species, hunting and carcass loot. [Verification guide](docs/CREATURE_PLAYTEST.md) |
 | 9 | Crafting, Fireplaces, Base Building & Horticulture | 🟡 Server rules and partial retail coverage | Installed recipe lookup, material costs, fire and plot persistence. [Verification checklist](docs/CRAFTING_PLAYTEST.md) |
 | 10 | Vehicles (Cars, Trucks, Motorbikes & Boats) | 🟡 Retail checks pending | Server driving, suspension, collision damage, ejection and persistent cargo implemented. [Vehicle tests and playtest](docs/VEHICLES.md) |
 | 11 | Persistence, Modding & Enforce Scripting | ✅ Done (Automated E2E) | Full sandboxed Enforce VM (preprocessor/OOP/generics/`init.c`), PBO script loader, `@CF`/`@VPPAdminTools` RPCs & `sigVer=2` E2E, plus vanilla SQLite `players.db` / CE `types.bin` & `vehicles.bin` parity + `import-vanilla`/`export-vanilla` CLI; optional live retail `DayZ_x64.exe` loopback smoke-test runs on Windows via `scripts/run-stage12-modded-loopback.ps1` |
@@ -172,7 +172,7 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 ### 2. Authentication, PBO Signatures, Query & Anti-Cheat
 - ✅ **DONE** — Steam GameServer ticket verification, Family Sharing owner ban checks and revocation of previously approved tickets
 - ✅ **DONE** — PBO/EBO archive parsing, LZSS decompression, and `.bikey`/`.bisign` v2/v3 RSA signature verification (`verifySignatures=2`). Required catalog and key failures stop startup.
-- ✅ **DONE** — UDP `27016` `A2S_INFO`, `A2S_RULES`, and `A2S_PLAYER` matching DayZ Launcher `1.30.164446` (`shard<id>` prefix, shared Steam query-port handling, BattlEye tag omitted when disabled)
+- ✅ **DONE** — UDP `27016` `A2S_INFO`, `A2S_RULES`, and `A2S_PLAYER` matching DayZ Launcher `1.30.164484` (`shard<id>` prefix, shared Steam query-port handling, BattlEye tag omitted when disabled)
 - ✅ **DONE** — BattlEye RCON (`UDP 2306`) BERCon v2 protocol with IP-based lockout and UTF-8 safe response chunking
 - ✅ **DONE** — Server-side anti-cheat sanity checks (inventory validator wired to `INPUT_UDT_INVENTORY`, ladder proximity, speed/reach bounds)
 - 🟡 **VENDOR INTEGRATION** — The optional `--battleye-adapter` host handles registration, game messages, approval deadlines, kicks and shutdown. A licensed adapter, vendor framing validation and protected retail playtest are still required.
@@ -180,7 +180,7 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 
 ### 3. Wire Protocol, Replication & Spatial Bubble
 - ✅ **DONE** — `.423` wire primitives (ULEB128, zigzag `i32`, 7-bit presence masks, quantized vectors/matrices/quats, `RString`, `ParamsWriter`/`QStreamWriter`)
-- ✅ **DONE** — `1.30.164446` registration metadata for all 155 client and 153 server IDs, including stream routing and field counts. Typed attachment and helicopter codecs handle the shifted IDs in single messages and batches.
+- ✅ **DONE** — `1.30.164484` registration metadata for all 155 client and 153 server IDs, including stream routing, field counts, `EnableAutoAnimInstUpdateOnHandsChange` (bit 1351), `Barrel_ColorBase` NetSync, and subclass-matched `UpdateWeapon`/`UpdateMagazine`/`UpdateItemRadio` encoders. Typed attachment and helicopter codecs handle the shifted IDs in single messages and batches.
 - ✅ **DONE** — Catalogs for `ERPCs` (−4 through 112), `SJ_*` (0 through 26) and `INPUT_UDT_*` (1 through 17), plus the 338-action table
 - ✅ **DONE** — Retail NetSync `[Bools | Ints | Floats]` alignment across `ZombieBase` and item, vehicle and building encoders
 - ✅ **DONE** — Spatial bubble actor priority, controlled-object exclusion, immediate refresh on radius or control changes and cancellation of deferred creates
@@ -191,7 +191,7 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 ### 4. World, Terrain, Static Buildings/Doors & NavMesh
 - ✅ **DONE** — Retail WRP32 terrain heightfield bilinear interpolation (`dayz-world`)
 - ✅ **DONE** — Demand-paged Recast/Detour `.navmesh` loading, A* and funnel pathfinding, surface movement, terrain grounding and dynamic door blocking
-- ✅ **TESTED** — Static component resolution, multiple gate leaves and independent animation sources. The server handles direct `InteractBuilding(100)` requests and sends `UpdateBuilding(99)` on entry to the replication radius.
+- ✅ **TESTED** — Static component resolution, multiple gate leaves, dynamic `_DE` building doors (`Land_Container_1Bo_DE` / `Land_Train_Wagon_Box_DE`), static multi-door fallback without ViewGeo/anchors, and independent animation sources. The server routes `InteractBuilding(100)` across static and model-backed dynamic buildings, sends `UpdateBuilding(99)` on entry to the replication radius, and logs door failures independently of toggle count.
 - ✅ **TESTED** — Door flags and positions for both open and closed portals survive two storage restarts. Older `DR01` and `DR02` records remain readable.
 - ✅ **TESTED** — Rust and optional Bullet raycasts and movement sweeps against synthetic ODOL geometry, including doorless structures, trees, rocks, ladders and transformed proxies
 - 🟡 **RETAIL PLAYTEST** — Verify model coverage, gate animations, movement and navigation across restarts on retail ChernarusPlus. See [collision setup, limits and verification](docs/WORLD_COLLISION.md).
@@ -208,8 +208,8 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 - 🟡 **RETAIL PLAYTEST** — Verify multi-hour turnover with connected players, item quantity and condition display, wetness, event placement and audiovisual effects. Wetness currently runs server-side. Retail effect and timing parity remain unverified.
 
 ### 6. Player Movement, Inventory, Actions & Survival/Medical
-- ✅ **DONE** — Authoritative on-foot movement validation, 1 ms tick loop, terrain height tracking, and single-batch fall damage
-- ✅ **DONE** — Default vanilla starting loadout, `CreateLocation` (`Ground`, `Attachment`, `Cargo`, `Hands`, `ProxyCargo`), ground-to-hands/inventory manipulation, and stack split/combine
+- ✅ **DONE** — Authoritative on-foot movement validation (`UpdateNetworkInputActions` & `UpdateDayZPlayer` smooth clamp recovery without permanent freeze or lag-spike kicks), 1 ms tick loop, terrain height tracking, and single-batch fall damage
+- ✅ **DONE** — Default vanilla starting loadout, `CreateLocation` (`Ground`, `Attachment`, `Cargo`, `Hands`, `ProxyCargo`), ground-to-hands/inventory manipulation, drop orientation (`loot_orientation_matrix` / `tick_throws`), thrown-item pickup, and stack split/combine
 - ✅ **DONE** — Core interactions working live: doors, water pumps, eat/drink, bandaging, opening canned food, and roadflare toggle
 - ✅ **DONE** — Core vitals and HUD sync (`ERPC_SYNC_DISPLAY_STATUS`): health, blood, shock, stamina, hunger/thirst, temperature, bleeding, and broken legs
 - ✅ **DONE** — Medical/disease state machine structs (`6` diseases, symptoms, stomach digestion, unconsciousness, restraints, blood/IVs)
@@ -229,7 +229,7 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 - ✅ **DONE** — Retail `infected.agr` `initialState` + `updateState` byte-for-byte replication (`MovementSpeed`, `MovementDirection`, `VariationsStance`, `IdleState`, `TurnDir`, `CMD_ATTACK/HIT/DEATH/TURN`)
 - ✅ **DONE** — `ZombieBase::scriptSynchronization` (`m_MindState` audio/aggro sync), navmesh A* pathing, door/wall LOS, EMA speed smoothing, per-session LOD cadence, and unreliable routine animation updates
 - ✅ **DONE** — Live playtest verified smooth infected movement (no stutter/jitter) and crash-free death/respawn flow
-- ✅ **TESTED** — Infected melee checks facing and reach at swing start (±55°, 1.45 m) and impact (±65°, 1.65 m).
+- ✅ **TESTED** — Infected melee checks facing and reach at swing start (±55°, 1.45 m) and impact (±65°, 1.65 m), stance-aware LOS height (`1.2 m` erect, `0.8 m` crouch, `0.35 m` prone + `0.5 m` mid-torso check) against walls/low cover, and movement-clamp divergence guards.
 - ✅ **IMPLEMENTED** — Infected vault mapped low obstacles with `CMD_VAULT` and crawl after leg damage with `CMD_CRAWL`. Stance, directional sight and hearing, last known positions, thrown items, vehicle sounds and smoke influence pursuit.
 - ✅ **IMPLEMENTED** — Wolf, bear, deer, boar, hare and hen use species-specific animation updates for movement, turns, alertness, injury and stopping. Wildlife deaths create lootable carcasses. Timed skinning releases remaining cargo and produces species-dependent items.
 - 🟡 **RETAIL PLAYTEST** — Recheck melee, traversal, stealth, wildlife animation, hunting and inventory behavior with two retail clients. See the [automated checks and LAN scenarios](docs/CREATURE_PLAYTEST.md).
@@ -256,7 +256,7 @@ The local Linux suite passed 1,217 tests across 77 test suites with 73 ignored. 
 
 ### 12. Operations, Multi-Map, Linux Port & QA / Soak Testing
 - ✅ **DONE** — Vanilla-compatible CLI flags (`-config`, `-port`, `-profiles`, `-mod`, `-dologs`, `-adminlog`, `-netlog`), ban/whitelist enforcement, timed shutdown scheduler, and Prometheus `/metrics`
-- ✅ **TESTED** — The Linux workspace suite passed locally. [CI](.github/workflows/ci.yml) targets Windows and Linux and runs four synthetic missions on Linux.
+- ✅ **TESTED** — Full Windows workspace test suite (`cargo test --workspace --offline --locked`) passed (`1,286 passed, 0 failed, 77 ignored` across `77` suites). [CI](.github/workflows/ci.yml) targets Windows and Linux and runs four synthetic missions on Linux.
 - ✅ **IMPLEMENTED** — Livonia/Enoch, Sakhal/Sakhalin and Workshop map selection, with independent X and Z bounds from WRP data or configured dimensions.
 - ✅ **IMPLEMENTED** — Linux x86_64 UDP, OpenSSL transport, native library loading and graceful SIGINT/SIGTERM shutdown. Live Steam authentication and licensed adapter integration on Linux remain unverified.
 - **SIMULATED QA** — [Results and commands](docs/LINUX_AND_SOAK.md#recorded-simulated-results) · [Performance & Benchmarks](#performance--benchmarks). Both the 12-player and 120-player two-hour soaks passed with **0 missed 30 Hz deadlines** across three runs (`~0.30 ms/tick`), alongside the eight-hour economy test and connected-session loopback transfer check.

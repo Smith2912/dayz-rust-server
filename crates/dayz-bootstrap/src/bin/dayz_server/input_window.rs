@@ -1,7 +1,7 @@
 //! Reconstruct a sliding HumanInputController window once for simulation,
 //! user-data dispatch and juncture acknowledgements.
 use dayz_world::replication_wire::{NetworkInputChunk, UpdateNetworkInputActionsMsg};
-use dayz_world::{MoveBatch, MoveRecords, TransportMove};
+use dayz_world::{MoveBatch, TransportMove};
 
 pub(super) struct InputWindow<'a> {
     pub chunks: Vec<(u32, &'a NetworkInputChunk)>,
@@ -35,30 +35,30 @@ impl<'a> InputWindow<'a> {
             return window;
         };
         let bytes = &msg.latest_move;
-        let transport = if matches!(bytes.len(), 5 | 22 | 26) {
+        if matches!(bytes.len(), 5 | 22 | 26) {
             let Ok(record) = TransportMove::decode(bytes) else {
                 return window;
             };
             if let Some(p) = record.position() {
                 window.poses.push((record.timestamp, p, record.yaw()));
             }
-            true
         } else {
             let Ok(batch) = MoveBatch::decode(bytes) else {
                 return window;
             };
             if controlled_object_id.is_some_and(|expected| expected != batch.network_id) {
+                window.chunks.clear();
                 return window;
             }
             window.poses = batch.poses();
-            matches!(batch.records, MoveRecords::Transport { .. })
-        };
-        // A single snapshot can use the packet clock instead of a chunk
-        // timestamp. Only legacy transport snapshots omit the clock (zero).
+        }
         if let [single] = &mut window.poses[..]
-            && (single.0 == base
-                || (transport && single.0 == 0 && !window.chunks.iter().any(|c| c.0 == 0)))
+            && !window.chunks.iter().any(|(ts, _)| *ts == single.0)
         {
+            // Retail DayZ 1.30 `latest_move` carries a single `NetworkMove` snapshot whose
+            // movement timestamp is on the client's `NetworkMovement` clock rather than
+            // `input_data.frame_or_timestamp`. Preserve exact chunk matches when present;
+            // otherwise bind the single latest snapshot to the newest chunk in this window.
             single.0 = latest;
         }
         window
@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_player_tick_is_not_a_fallback_and_transport_keeps_its_clock() {
+    fn independent_move_clock_binds_single_snapshot_to_latest_and_exact_tick_is_preserved() {
         let pos = [6500., 10., 2000.];
         let mut msg = UpdateNetworkInputActionsMsg {
             input_data: NetworkInputData {
@@ -180,14 +180,32 @@ mod tests {
             latest_move: MoveBatch {
                 network_id: 42,
                 records: MoveRecords::Player(vec![PlayerMove {
-                    timestamp: 0,
+                    timestamp: 5000,
                     position: pos,
                 }]),
             }
             .encode()
             .unwrap(),
         };
-        assert_eq!(InputWindow::new(&msg, Some(99), Some(42)).pose(101), None);
+        // Unmatched NetworkMovement clock binds single snapshot to newest chunk (`101`), not `100`.
+        let window = InputWindow::new(&msg, Some(99), Some(42));
+        assert_eq!(window.pose(101), Some((pos, None)));
+        assert_eq!(window.pose(100), None);
+
+        // Exact chunk timestamp match (`100` in `[100, 101]`) is preserved for PlayerMove and TransportMove.
+        msg.latest_move = MoveBatch {
+            network_id: 42,
+            records: MoveRecords::Player(vec![PlayerMove {
+                timestamp: 100,
+                position: pos,
+            }]),
+        }
+        .encode()
+        .unwrap();
+        let window = InputWindow::new(&msg, Some(99), Some(42));
+        assert_eq!(window.pose(100), Some((pos, None)));
+        assert_eq!(window.pose(101), None);
+
         msg.latest_move = TransportMove::from_pose(100, pos, pos, None)
             .unwrap()
             .encode()
@@ -195,5 +213,34 @@ mod tests {
         let window = InputWindow::new(&msg, Some(99), Some(42));
         assert_eq!(window.pose(100), Some((pos, None)));
         assert_eq!(window.pose(101), None);
+    }
+
+    #[test]
+    fn stale_dead_body_object_id_clears_chunks_after_respawn() {
+        let old_oid = 0x54a5u64;
+        let new_oid = 0x54ecu64;
+        let old_pos = [8705.192, 6.919, 2410.737];
+        let msg = UpdateNetworkInputActionsMsg {
+            input_data: NetworkInputData {
+                frame_or_timestamp: 6151,
+                chunks: vec![NetworkInputChunk {
+                    chunk_id: 0,
+                    bit_010: Some(vec![vec![8, 1]]),
+                    ..Default::default()
+                }],
+            },
+            latest_move: MoveBatch {
+                network_id: old_oid,
+                records: MoveRecords::Player(vec![PlayerMove {
+                    timestamp: 6151,
+                    position: old_pos,
+                }]),
+            }
+            .encode()
+            .unwrap(),
+        };
+        let window = InputWindow::new(&msg, None, Some(new_oid));
+        assert!(window.chunks.is_empty());
+        assert_eq!(window.pose(6151), None);
     }
 }

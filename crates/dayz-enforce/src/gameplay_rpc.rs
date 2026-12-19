@@ -350,7 +350,10 @@ impl ScriptRpcAllowlist {
         list.allow(0, "ERPC_SYNC_ITEM_VAR", 512);
         list.allow(1, "ERPC_SYNC_STAT", 1024);
         list.allow(2, "ERPC_WRITE_NOTE", 1024);
+        list.allow(3, "ERPC_WRITE_NOTE_CLIENT", 1024);
         list.allow(10, "ERPC_ITEM_REPAIR", 1024);
+        list.allow(108, "ERPC_CODE_LOCK_REQUEST", 256);
+        list.allow(110, "ERPC_CODE_LOCK_UI_ACTION", 128);
         // 101 is the ScriptRPC envelope ID. ERPC 101 is a developer command.
         list
     }
@@ -1684,5 +1687,13 @@ mod tests {
         assert_eq!(sim.vitals.health, 100.0);
         assert_eq!(sim.vitals.blood, 5000.0);
         assert_eq!(sim.vitals.shock, 0.0);
+    }
+
+    #[test]
+    fn vanilla_defaults_allow_note_and_codelock_rpcs() {
+        let allow = ScriptRpcAllowlist::vanilla_defaults();
+        assert!(allow.get(3).is_some());
+        assert!(allow.get(108).is_some());
+        assert!(allow.get(110).is_some());
     }
 }

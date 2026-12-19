@@ -365,3 +365,53 @@ fn eight_hours_at_map_scale() {
         ce.active_item_count()
     );
 }
+
+#[test]
+fn item_planks_event_spawns_pile_of_wooden_planks_as_item_at_configured_site() {
+    let events_xml = r#"<events><event name="ItemPlanks">
+        <nominal>1</nominal><min>1</min><max>1</max><lifetime>7200</lifetime><restock>0</restock>
+        <saferadius>250</saferadius><distanceradius>20</distanceradius><cleanupradius>100</cleanupradius>
+        <flags deletable="0" init_random="0" remove_damaged="0"/><position>fixed</position><limit>mixed</limit><active>1</active>
+        <children><child lootmax="0" lootmin="0" max="1" min="1" type="PileOfWoodenPlanks"/></children>
+    </event></events>"#;
+    let events_cfg = EventsConfig::parse_and_validate(events_xml).unwrap();
+    let types = TypesDatabase::parse_and_validate("<types/>").unwrap();
+    let mut events = EventScheduler::new(&events_cfg, &types);
+    let mut mission = MissionEconomy::default();
+    mission.sites.insert(
+        "ItemPlanks".into(),
+        vec![EventSite {
+            x: 12957.666,
+            z: 8183.511,
+            y: None,
+            angle_deg: 90.,
+            group: None,
+        }],
+    );
+    let mut world = WorldReplicationRuntime::default();
+    let _ = events.tick_in_bounds(
+        &mission,
+        &mut world,
+        None,
+        dayz_world::WorldBounds {
+            min_x: 0.,
+            min_z: 0.,
+            max_x: 15360.,
+            max_z: 15360.,
+            cell_size: 0.,
+            columns: 0,
+            rows: 0,
+        },
+        &[],
+        0,
+    );
+    assert_eq!(events.len(), 1);
+    let ev = events.iter().next().unwrap();
+    assert_eq!(ev.kind, DynamicEventKind::Planks);
+    assert_eq!(ev.entity_net_ids.len(), 1);
+    let obj = world.registry().get(ev.entity_net_ids[0]).unwrap();
+    assert_eq!(obj.shape, "PileOfWoodenPlanks");
+    assert_eq!(obj.kind, EntityKind::Item);
+    assert!((obj.position[0] - 12957.666).abs() < 1e-3);
+    assert!((obj.position[2] - 8183.511).abs() < 1e-3);
+}

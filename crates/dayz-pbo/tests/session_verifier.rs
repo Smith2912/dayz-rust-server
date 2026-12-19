@@ -898,3 +898,111 @@ fn local_installed_mods_cf_vpp_badlands_mohawk_verify() {
     });
     assert!(outcome.approved, "modded Phase B rejected: {}", outcome.detail);
 }
+
+#[test]
+fn session_verifier_handles_virtual_path_file_ask_level0_retail_suffix_and_mismatch() {
+    let root = TempRoot::new("virtual_path_level0");
+    fs::create_dir_all(root.path.join("dta")).unwrap();
+    fs::create_dir_all(root.path.join("addons")).unwrap();
+    fs::create_dir_all(root.path.join("keys")).unwrap();
+
+    let mut scripts_bytes = Vec::new();
+    scripts_bytes.push(0);
+    scripts_bytes.extend_from_slice(&0x5665_7273u32.to_le_bytes());
+    scripts_bytes.extend_from_slice(&[0u8; 16]);
+    scripts_bytes.extend_from_slice(b"prefix\0scripts\0\0");
+    scripts_bytes.extend_from_slice(b"config.cpp\0");
+    for field in [0u32, 0, 0, 0, 7] {
+        scripts_bytes.extend_from_slice(&field.to_le_bytes());
+    }
+    scripts_bytes.extend_from_slice(&[0u8; 21]);
+    scripts_bytes.extend_from_slice(b"class A");
+    let trailer_sha: [u8; 20] = Sha1::digest(&scripts_bytes).into();
+    scripts_bytes.push(0);
+    scripts_bytes.extend_from_slice(&trailer_sha);
+
+    let bikey = make_bikey_bytes("dayz", 0x33);
+    let bisign = make_bisign_bytes("dayz", 0x33, 3, 0x77);
+    fs::write(root.path.join("dta").join("scripts.pbo"), &scripts_bytes).unwrap();
+    fs::write(root.path.join("dta").join("scripts.pbo.dayz.bisign"), &bisign).unwrap();
+    fs::write(root.path.join("keys").join("dayz.bikey"), &bikey).unwrap();
+
+    let cfg = PboSessionVerifierConfig {
+        require_client_gproj_hash: false,
+        verify_rsa_signatures: false,
+        ..PboSessionVerifierConfig::default()
+    };
+    let mut verifier = PboSessionVerifier::from_server_root(&root.path, cfg.clone()).unwrap();
+    let ch0 = verifier.engine().build_challenge().unwrap();
+    assert_eq!(ch0.entries.len(), 1);
+    assert_eq!(ch0.entries[0].name, b"dayz");
+    assert_eq!(
+        ch0.entries[0].hash,
+        BikeyMetadata::parse(&bikey).unwrap().key_blob(),
+        "Channel 0 must carry the 148B Win32 PUBLICKEYBLOB, not the .bikey container"
+    );
+    assert_eq!(ch0.entries[0].hash.len(), 148);
+    assert_eq!(&ch0.entries[0].hash[8..12], b"RSA1");
+    verifier.start(1, 1_000).unwrap();
+
+    // Asking by virtual path `"scripts\\config.cpp"` with level=0 succeeds.
+    let ask_step = verifier
+        .issue_file_signature_ask("scripts\\config.cpp", 0, 1_100)
+        .unwrap();
+    assert_eq!(
+        StructuredPboMessage::decode(&ask_step.outbound_frames[0]).unwrap(),
+        StructuredPboMessage::FileSignatureAsk(FileSignatureAskMessage {
+            file: "scripts\\config.cpp".to_owned(),
+            level: 0,
+        })
+    );
+
+    let mut retail_data_to_hash = Vec::with_capacity(48);
+    retail_data_to_hash.extend_from_slice(&trailer_sha);
+    retail_data_to_hash.extend_from_slice(&[0x5Au8; 20]); // file_list_hash
+    retail_data_to_hash.extend_from_slice(b"scripts\\");
+
+    let answer_88 = FileSignatureAnswerMessage {
+        file_name: "scripts\\config.cpp".to_owned(),
+        key_name: "dayz".to_owned(),
+        key_content: bikey.clone(),
+        signature: bisign[bisign.len() - 260..bisign.len() - 132].to_vec(), // raw sig2
+        data_to_hash: retail_data_to_hash.clone(),
+        version: 3,
+        level: 0,
+        index: 0,
+    }
+    .encode()
+    .unwrap();
+    let ok_step = verifier.on_inbound_frame(&answer_88, 1_200);
+    assert!(verifier.is_approved(), "level=0 scripts\\config.cpp rejected: {:?}", ok_step.verdict);
+
+    // 1-bit flip in footer hash1 must fail closed even when suffix_opt is present at level=0.
+    let mut bad_verifier = PboSessionVerifier::from_server_root(&root.path, cfg).unwrap();
+    bad_verifier.start(2, 2_000).unwrap();
+    bad_verifier
+        .issue_file_signature_ask("scripts\\config.cpp", 0, 2_100)
+        .unwrap();
+    let mut tampered_hash = retail_data_to_hash;
+    tampered_hash[0] ^= 0x01;
+    let bad_88 = FileSignatureAnswerMessage {
+        file_name: "scripts\\config.cpp".to_owned(),
+        key_name: "dayz".to_owned(),
+        key_content: bikey,
+        signature: bisign[bisign.len() - 260..bisign.len() - 132].to_vec(),
+        data_to_hash: tampered_hash,
+        version: 3,
+        level: 0,
+        index: 0,
+    }
+    .encode()
+    .unwrap();
+    let bad_step = bad_verifier.on_inbound_frame(&bad_88, 2_200);
+    assert!(matches!(
+        bad_step.verdict,
+        Some(PboSessionVerdict::Rejected {
+            code: PBO_REJECT_HASH_MISMATCH,
+            ..
+        })
+    ));
+}

@@ -10,7 +10,7 @@ pub(super) struct FieldState {
     pub(super) food_stages: HashMap<u64, FoodStageType>,
     pub(super) blood: HashMap<u64, BloodType>,
     pub(super) contaminated: HashSet<u64>,
-    buried: HashMap<u64, u64>,
+    pub(super) buried: HashMap<u64, u64>,
     traps: HashMap<u64, u64>,
     pub(super) deployed: HashSet<u64>,
     pub(super) plots: HashMap<u64, Plot>,
@@ -198,7 +198,14 @@ impl Stage4Coordinator {
                     && (self
                         .static_building_colliders
                         .features
-                        .at(Feature::Pump, h, target, 1.0)
+                        .at(Feature::Pump, h, target, 2.0)
+                        .or_else(|| {
+                            target.and_then(|_| {
+                                self.static_building_colliders
+                                    .features
+                                    .at(Feature::Pump, h, None, 2.0)
+                            })
+                        })
                         .is_some()
                         || target
                             .and_then(|o| self.world_runtime.registry().get_by_object_id(o))
@@ -597,10 +604,18 @@ impl Stage4Coordinator {
                     212 => (Feature::Bush, "WoodenStick"),
                     _ => return None,
                 };
+                let pt = point?;
                 let source = self
                     .static_building_colliders
                     .features
-                    .at(feature, point?, target, 0.6)?
+                    .at(feature, pt, target, 2.0)
+                    .or_else(|| {
+                        target.and_then(|_| {
+                            self.static_building_colliders
+                                .features
+                                .at(feature, pt, None, 2.0)
+                        })
+                    })?
                     .building_oid;
                 if self
                     .field
@@ -941,6 +956,14 @@ impl Stage4Coordinator {
                     now,
                 )?;
                 self.field.buried.insert(marker, toid);
+                if let Some(marker_nid) = self
+                    .world_runtime
+                    .registry()
+                    .get_by_object_id(marker)
+                    .map(|o| o.net_id)
+                {
+                    self.persist_container_object(marker_nid);
+                }
                 wear = 3.;
             }
             211 if dig => {
@@ -965,6 +988,14 @@ impl Stage4Coordinator {
                     },
                     now,
                 )?;
+                self.persist_container_object(nid);
+                if let Some(store) = self.world_store.as_mut() {
+                    if let Some(saved) = self.ce_persisted_ids.remove(&mn) {
+                        self.world_store_dirty |= store.remove(saved).is_some();
+                    }
+                    self.world_store_dirty |= store.remove(toid).is_some();
+                }
+                self.field.buried.remove(&toid);
                 self.despawn_and_broadcast_delete(server, mn, Some(sid));
                 wear = 3.;
             }

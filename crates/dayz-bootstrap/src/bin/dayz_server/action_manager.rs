@@ -11,7 +11,7 @@ use dayz_world::replication_wire::{
     INPUT_UDT_UNDERGROUND_SYNC, INPUT_UDT_USER_MUTE_XBOX, INPUT_UDT_WEAPON_ACTION,
     INPUT_UDT_WEAPON_LIFT_EVENT, INPUT_UDT_WEAPON_REMOTE_EVENT,
 };
-use dayz_world::wire_codec::{ParamsReader, ParamsWriter};
+use dayz_world::wire_codec::{ParamsReader, ParamsWriter, WireError};
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const CMD_ACTIONINT_INTERRUPT: i32 = -2;
@@ -605,6 +605,8 @@ pub(super) struct InventoryUdtMove {
 pub(super) struct InventoryUdtPayload {
     pub command_type: i32,
     pub hand_event_id: Option<i32>,
+    pub anim_id: i32,
+    pub throw_force: Option<[f32; 3]>,
     pub primary: Option<InventoryUdtMove>,
     pub secondary: Option<InventoryUdtMove>,
 }
@@ -628,6 +630,16 @@ pub(super) enum DecodedUdt {
         raw_len: usize,
     },
     ItemManipulation { kind: i32, item_oid: u64 },
+    RetailItemManipulation {
+        kind: i32,
+        item_oid: u64,
+        dst_oid: u64,
+        use_stack_max: bool,
+        slot_id: i32,
+        cargo: Option<(i32, i32, i32)>,
+        dst_loc: Option<WireInventoryLocation>,
+        raw: Vec<u8>,
+    },
     LegacyStack { src_oid: u64, dst_oid: u64, raw: Vec<u8> },
     WeaponAction {
         action_id: i32,
@@ -982,12 +994,7 @@ fn read_wire_inventory_location(rd: &mut ParamsReader<'_>) -> Option<WireInvento
         1 => {
             let item_oid = rd.read_network_id().ok()?;
             let position = rd.read_vec3().ok()?;
-            let dir = [
-                rd.read_float().ok()?,
-                rd.read_float().ok()?,
-                rd.read_float().ok()?,
-                rd.read_float().ok()?,
-            ];
+            let dir = rd.read_script_float4().ok()?;
             Some(WireInventoryLocation::Ground {
                 item_oid,
                 position,
@@ -1069,6 +1076,124 @@ fn read_optional_wire_inventory_location(
     read_wire_inventory_location(rd).map(Some)
 }
 
+fn write_wire_inventory_location(
+    pw: &mut ParamsWriter,
+    loc: &WireInventoryLocation,
+) -> Result<(), WireError> {
+    match *loc {
+        WireInventoryLocation::Unknown => {
+            pw.write_int(0);
+        }
+        WireInventoryLocation::Ground {
+            item_oid,
+            position,
+            dir,
+        } => {
+            pw.write_int(1);
+            pw.write_network_id(item_oid);
+            pw.write_script_vec3(position)?;
+            pw.write_script_float4(dir)?;
+        }
+        WireInventoryLocation::Attachment {
+            parent_oid,
+            item_oid,
+            slot,
+        } => {
+            pw.write_int(2);
+            pw.write_network_id(parent_oid);
+            pw.write_network_id(item_oid);
+            pw.write_int(slot);
+        }
+        WireInventoryLocation::Cargo {
+            parent_oid,
+            item_oid,
+            idx,
+            row,
+            col,
+            flip,
+        } => {
+            pw.write_int(3);
+            pw.write_network_id(parent_oid);
+            pw.write_network_id(item_oid);
+            pw.write_int(idx);
+            pw.write_int(row);
+            pw.write_int(col);
+            pw.write_bool(flip);
+        }
+        WireInventoryLocation::Hands {
+            parent_oid,
+            item_oid,
+        } => {
+            pw.write_int(4);
+            pw.write_network_id(parent_oid);
+            pw.write_network_id(item_oid);
+        }
+        WireInventoryLocation::ProxyCargo {
+            parent_oid,
+            item_oid,
+            idx,
+            row,
+            col,
+            flip,
+        } => {
+            pw.write_int(5);
+            pw.write_network_id(parent_oid);
+            pw.write_network_id(item_oid);
+            pw.write_int(idx);
+            pw.write_int(row);
+            pw.write_int(col);
+            pw.write_bool(flip);
+        }
+        WireInventoryLocation::Vehicle {
+            parent_oid,
+            item_oid,
+            idx,
+        } => {
+            pw.write_int(6);
+            pw.write_network_id(parent_oid);
+            pw.write_network_id(item_oid);
+            pw.write_int(idx);
+        }
+    }
+    Ok(())
+}
+
+/// Encode retail `INPUT_UDT_INVENTORY(8)` -> `HAND_EVENT(2)` -> `HandEventDrop(3)` with
+/// `m_CanPerformDrop = true`, `m_IsSet = true`, and resolved `Ground` destination for `SJ_INVENTORY(5)`.
+pub(super) fn encode_hand_event_drop_udt(
+    player_oid: u64,
+    src: Option<&WireInventoryLocation>,
+    item_oid: u64,
+    anim_id: i32,
+    drop_pos: [f32; 3],
+    drop_quat: [f32; 4],
+) -> Result<Vec<u8>, WireError> {
+    let mut pw = ParamsWriter::with_capacity(96);
+    pw.write_int(INPUT_UDT_INVENTORY);
+    pw.write_int(2); // InventoryCommandType.HAND_EVENT
+    pw.write_int(3); // HandEventID.DROP
+    pw.write_network_id(player_oid);
+    pw.write_bool(true);
+    let fallback_src = WireInventoryLocation::Hands {
+        parent_oid: player_oid,
+        item_oid,
+    };
+    write_wire_inventory_location(&mut pw, src.unwrap_or(&fallback_src))?;
+    pw.write_int(anim_id);
+    pw.write_bool(true); // m_CanPerformDrop
+    pw.write_bool(true); // m_IsSet
+    pw.write_bool(true); // OptionalLocation present
+    write_wire_inventory_location(
+        &mut pw,
+        &WireInventoryLocation::Ground {
+            item_oid,
+            position: drop_pos,
+            dir: drop_quat,
+        },
+    )?;
+    Ok(pw.into_bytes())
+}
+
 /// Parse retail `INPUT_UDT_INVENTORY(8)` (`DayZPlayerInventory.c` / `HandEvent.c`) into
 /// structured source/destination location transitions for server `world_runtime` hands/cargo/ground sync.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1087,6 +1212,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
             Some(InventoryUdtPayload {
                 command_type,
                 hand_event_id: None,
+                anim_id: -1,
+                throw_force: None,
                 primary: Some(InventoryUdtMove {
                     item_oid,
                     src: Some(src),
@@ -1100,7 +1227,7 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
             let event_id = rd.read_int().ok()?;
             let player_oid = rd.read_network_id().ok()?;
             let src = read_optional_wire_inventory_location(&mut rd)?;
-            let _anim_id = rd.read_int().ok()?;
+            let anim_id = rd.read_int().ok()?;
             let src_item = src.as_ref().and_then(WireInventoryLocation::item_oid).unwrap_or(0);
             match event_id {
                 // HandEventID.TAKE (1)
@@ -1112,6 +1239,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
                     Some(InventoryUdtPayload {
                         command_type,
                         hand_event_id: Some(event_id),
+                        anim_id,
+                        throw_force: None,
                         primary: Some(InventoryUdtMove {
                             item_oid: src_item,
                             src,
@@ -1127,6 +1256,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
                     Some(InventoryUdtPayload {
                         command_type,
                         hand_event_id: Some(event_id),
+                        anim_id,
+                        throw_force: None,
                         primary: Some(InventoryUdtMove {
                             item_oid,
                             src,
@@ -1135,11 +1266,13 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
                         secondary: None,
                     })
                 }
-                // HandEventID.DROP (3) | THROW (4)
-                3 | 4 => {
+                // HandEventID.DROP (3)
+                3 => {
                     let _can_drop = rd.read_bool().ok();
                     let _is_set = rd.read_bool().ok();
-                    let dst_opt = read_optional_wire_inventory_location(&mut rd).flatten();
+                    let dst_opt = read_optional_wire_inventory_location(&mut rd)
+                        .flatten()
+                        .filter(|loc| !matches!(loc, WireInventoryLocation::Unknown));
                     let dst = dst_opt.unwrap_or(WireInventoryLocation::Ground {
                         item_oid: src_item,
                         position: [0.0; 3],
@@ -1149,6 +1282,33 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
                     Some(InventoryUdtPayload {
                         command_type,
                         hand_event_id: Some(event_id),
+                        anim_id,
+                        throw_force: None,
+                        primary: Some(InventoryUdtMove {
+                            item_oid,
+                            src,
+                            dst,
+                        }),
+                        secondary: None,
+                    })
+                }
+                // HandEventID.THROW (4)
+                4 => {
+                    let dst = read_wire_inventory_location(&mut rd)?;
+                    let throw_force = match (rd.read_float(), rd.read_float(), rd.read_float()) {
+                        (Ok(fx), Ok(fy), Ok(fz))
+                            if fx.is_finite() && fy.is_finite() && fz.is_finite() =>
+                        {
+                            Some([fx, fy, fz])
+                        }
+                        _ => None,
+                    };
+                    let item_oid = dst.item_oid().unwrap_or(src_item);
+                    Some(InventoryUdtPayload {
+                        command_type,
+                        hand_event_id: Some(event_id),
+                        anim_id,
+                        throw_force,
                         primary: Some(InventoryUdtMove {
                             item_oid,
                             src,
@@ -1170,6 +1330,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
                     Some(InventoryUdtPayload {
                         command_type,
                         hand_event_id: Some(event_id),
+                        anim_id,
+                        throw_force: None,
                         primary: Some(InventoryUdtMove {
                             item_oid: item1,
                             src,
@@ -1185,6 +1347,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
                 _ => Some(InventoryUdtPayload {
                     command_type,
                     hand_event_id: Some(event_id),
+                    anim_id,
+                    throw_force: None,
                     primary: None,
                     secondary: None,
                 }),
@@ -1201,6 +1365,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
             Some(InventoryUdtPayload {
                 command_type,
                 hand_event_id: None,
+                anim_id: -1,
+                throw_force: None,
                 primary: Some(InventoryUdtMove {
                     item_oid: item1,
                     src: Some(src1),
@@ -1216,6 +1382,8 @@ pub(super) fn parse_inventory_udt(entry: &[u8]) -> Option<InventoryUdtPayload> {
         _ => Some(InventoryUdtPayload {
             command_type,
             hand_event_id: None,
+            anim_id: -1,
+            throw_force: None,
             primary: None,
             secondary: None,
         }),
@@ -1355,7 +1523,100 @@ pub(super) fn decode_udt(entry: &[u8]) -> DecodedUdt {
                 let (Ok(kind), Ok(item_oid)) = (rd.read_int(), rd.read_network_id()) else {
                     return invalid();
                 };
-                DecodedUdt::ItemManipulation { kind, item_oid }
+                if rd.is_empty() {
+                    DecodedUdt::ItemManipulation { kind, item_oid }
+                } else {
+                    match kind {
+                        -1 => match (rd.read_network_id(), rd.read_bool()) {
+                            (Ok(dst_oid), Ok(use_stack_max)) => {
+                                let slot_id = rd.read_int().unwrap_or(-1);
+                                DecodedUdt::RetailItemManipulation {
+                                    kind,
+                                    item_oid,
+                                    dst_oid,
+                                    use_stack_max,
+                                    slot_id,
+                                    cargo: None,
+                                    dst_loc: None,
+                                    raw: entry.to_vec(),
+                                }
+                            }
+                            _ => invalid(),
+                        },
+                        1 => match (rd.read_network_id(), rd.read_bool(), rd.read_int()) {
+                            (Ok(dst_oid), Ok(use_stack_max), Ok(slot_id)) => {
+                                DecodedUdt::RetailItemManipulation {
+                                    kind,
+                                    item_oid,
+                                    dst_oid,
+                                    use_stack_max,
+                                    slot_id,
+                                    cargo: None,
+                                    dst_loc: Some(WireInventoryLocation::Attachment {
+                                        parent_oid: dst_oid,
+                                        item_oid,
+                                        slot: slot_id,
+                                    }),
+                                    raw: entry.to_vec(),
+                                }
+                            }
+                            _ => invalid(),
+                        },
+                        2 => match (
+                            rd.read_network_id(),
+                            rd.read_bool(),
+                            rd.read_int(),
+                            rd.read_int(),
+                            rd.read_int(),
+                        ) {
+                            (Ok(dst_oid), Ok(use_stack_max), Ok(idx), Ok(row), Ok(col)) => {
+                                DecodedUdt::RetailItemManipulation {
+                                    kind,
+                                    item_oid,
+                                    dst_oid,
+                                    use_stack_max,
+                                    slot_id: -1,
+                                    cargo: Some((idx, row, col)),
+                                    dst_loc: Some(WireInventoryLocation::Cargo {
+                                        parent_oid: dst_oid,
+                                        item_oid,
+                                        idx,
+                                        row,
+                                        col,
+                                        flip: false,
+                                    }),
+                                    raw: entry.to_vec(),
+                                }
+                            }
+                            _ => invalid(),
+                        },
+                        4 => match read_wire_inventory_location(&mut rd) {
+                            Some(dst_loc) => {
+                                let use_stack_max = rd.read_bool().unwrap_or(false);
+                                let dst_oid = match &dst_loc {
+                                    WireInventoryLocation::Attachment { parent_oid, .. }
+                                    | WireInventoryLocation::Cargo { parent_oid, .. }
+                                    | WireInventoryLocation::ProxyCargo { parent_oid, .. }
+                                    | WireInventoryLocation::Hands { parent_oid, .. }
+                                    | WireInventoryLocation::Vehicle { parent_oid, .. } => *parent_oid,
+                                    _ => 0,
+                                };
+                                DecodedUdt::RetailItemManipulation {
+                                    kind,
+                                    item_oid,
+                                    dst_oid,
+                                    use_stack_max,
+                                    slot_id: -1,
+                                    cargo: None,
+                                    dst_loc: Some(dst_loc),
+                                    raw: entry.to_vec(),
+                                }
+                            }
+                            None => invalid(),
+                        },
+                        _ => DecodedUdt::ItemManipulation { kind, item_oid },
+                    }
+                }
             }
         }
         INPUT_UDT_INVENTORY if rd.read_int().is_ok() => DecodedUdt::Inventory {
@@ -1639,6 +1900,7 @@ pub(super) enum ResolvedActionKind {
     VehiclePush { is_boat: bool },
     VehicleRepair { action_id: i32 },
     OpenItem,
+    ToggleBarrel { want_open: bool, is_holes: bool },
     ToggleEnergyItem { turn_on: bool },
     ArmExplosive,
     DisarmExplosive,
@@ -1789,6 +2051,14 @@ impl PlayerActionState {
                 action_id: payload.action_id,
             },
             Some(ActionCategory::OpenItem) => ResolvedActionKind::OpenItem,
+            Some(ActionCategory::GenericInteract)
+                if matches!(payload.action_id, 259 | 260 | 261 | 262) =>
+            {
+                ResolvedActionKind::ToggleBarrel {
+                    want_open: matches!(payload.action_id, 259 | 261),
+                    is_holes: matches!(payload.action_id, 261 | 262),
+                }
+            }
             Some(ActionCategory::TurnOnInHands) => {
                 ResolvedActionKind::ToggleEnergyItem { turn_on: true }
             }
@@ -2542,5 +2812,138 @@ mod tests {
             state.resolve_start(&p, Some("Epinephrine"), None, 0),
             ResolvedActionKind::Treatment
         );
+    }
+
+    #[test]
+    fn parses_hand_event_drop_unknown_dst_and_throw_non_optional_dst_with_force() {
+        let mut pw_drop = ParamsWriter::new();
+        pw_drop.write_int(INPUT_UDT_INVENTORY);
+        pw_drop.write_int(2); // HAND_EVENT
+        pw_drop.write_int(3); // DROP
+        pw_drop.write_network_id(0x4f06);
+        pw_drop.write_bool(true);
+        write_wire_inventory_location(
+            &mut pw_drop,
+            &WireInventoryLocation::Hands {
+                parent_oid: 0x4f06,
+                item_oid: 0x403f,
+            },
+        )
+        .unwrap();
+        pw_drop.write_int(-1);
+        pw_drop.write_bool(true); // m_CanPerformDrop
+        pw_drop.write_bool(false); // m_IsSet
+        pw_drop.write_bool(true); // m_Dst present
+        pw_drop.write_int(0); // InventoryLocationType.UNKNOWN
+        let parsed_drop = parse_inventory_udt(&pw_drop.into_bytes()).expect("drop parses");
+        assert_eq!(parsed_drop.hand_event_id, Some(3));
+        assert_eq!(parsed_drop.anim_id, -1);
+        assert!(matches!(
+            parsed_drop.primary.as_ref().map(|m| (&m.item_oid, &m.dst)),
+            Some((0x403f, WireInventoryLocation::Ground { .. }))
+        ));
+
+        let encoded_drop = encode_hand_event_drop_udt(
+            0x4f06,
+            parsed_drop.primary.as_ref().and_then(|m| m.src.as_ref()),
+            0x403f,
+            parsed_drop.anim_id,
+            [13102.5, 7.2, 10502.4],
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
+        assert!(
+            encoded_drop.windows(2).any(|w| w == [0x83, 0xDA]),
+            "expected retail 0x83 static-array tag before Ground pos vec3"
+        );
+        assert!(
+            encoded_drop.windows(2).any(|w| w == [0x84, 0xC7]),
+            "expected retail 0x84 static-array tag before Ground dir[4]"
+        );
+        let mut rd = ParamsReader::new(&encoded_drop);
+        assert_eq!(rd.read_int().unwrap(), INPUT_UDT_INVENTORY);
+        assert_eq!(rd.read_int().unwrap(), 2);
+        assert_eq!(rd.read_int().unwrap(), 3);
+        assert_eq!(rd.read_network_id().unwrap(), 0x4f06);
+        assert!(matches!(
+            read_optional_wire_inventory_location(&mut rd).unwrap(),
+            Some(WireInventoryLocation::Hands { item_oid: 0x403f, .. })
+        ));
+        assert_eq!(rd.read_int().unwrap(), -1);
+        assert!(rd.read_bool().unwrap());
+        assert!(rd.read_bool().unwrap());
+        assert!(matches!(
+            read_optional_wire_inventory_location(&mut rd).unwrap(),
+            Some(WireInventoryLocation::Ground { item_oid: 0x403f, .. })
+        ));
+
+        let mut pw_throw = ParamsWriter::new();
+        pw_throw.write_int(INPUT_UDT_INVENTORY);
+        pw_throw.write_int(2); // HAND_EVENT
+        pw_throw.write_int(4); // THROW
+        pw_throw.write_network_id(0x4f06);
+        pw_throw.write_bool(true);
+        write_wire_inventory_location(
+            &mut pw_throw,
+            &WireInventoryLocation::Hands {
+                parent_oid: 0x4f06,
+                item_oid: 0x45ca,
+            },
+        )
+        .unwrap();
+        pw_throw.write_int(7);
+        write_wire_inventory_location(
+            &mut pw_throw,
+            &WireInventoryLocation::Ground {
+                item_oid: 0x45ca,
+                position: [13102.4, 8.5, 10502.3],
+                dir: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .unwrap();
+        pw_throw.write_float(1.5).unwrap();
+        pw_throw.write_float(4.5).unwrap();
+        pw_throw.write_float(-8.0).unwrap();
+        let parsed_throw = parse_inventory_udt(&pw_throw.into_bytes()).expect("throw parses");
+        assert_eq!(parsed_throw.hand_event_id, Some(4));
+        assert_eq!(parsed_throw.anim_id, 7);
+        assert_eq!(parsed_throw.throw_force, Some([1.5, 4.5, -8.0]));
+        assert!(matches!(
+            parsed_throw.primary.as_ref().map(|m| (&m.item_oid, &m.dst)),
+            Some((0x45ca, WireInventoryLocation::Ground { .. }))
+        ));
+
+        // Retail SYNC_MOVE cargo -> Ground drop (e.g., dragging Pear out of T-Shirt) with 0x83 + 0x84 tags
+        let mut pw_sync_drop = ParamsWriter::new();
+        pw_sync_drop.write_int(INPUT_UDT_INVENTORY);
+        pw_sync_drop.write_int(1); // InventoryCommandType.SYNC_MOVE
+        write_wire_inventory_location(
+            &mut pw_sync_drop,
+            &WireInventoryLocation::Cargo {
+                parent_oid: 0x4f10,
+                item_oid: 0x4f20,
+                idx: 0,
+                row: 0,
+                col: 2,
+                flip: false,
+            },
+        )
+        .unwrap();
+        write_wire_inventory_location(
+            &mut pw_sync_drop,
+            &WireInventoryLocation::Ground {
+                item_oid: 0x4f20,
+                position: [8136.63, 6.04, 3152.99],
+                dir: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .unwrap();
+        let parsed_sync_drop =
+            parse_inventory_udt(&pw_sync_drop.into_bytes()).expect("SYNC_MOVE cargo->ground parses");
+        assert_eq!(parsed_sync_drop.command_type, 1);
+        assert!(matches!(
+            parsed_sync_drop.primary.as_ref().map(|m| (&m.item_oid, &m.dst)),
+            Some((0x4f20, WireInventoryLocation::Ground { .. }))
+        ));
     }
 }

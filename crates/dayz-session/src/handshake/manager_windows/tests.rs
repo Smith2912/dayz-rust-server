@@ -712,11 +712,12 @@ fn post_ccca_contract_all_header_control_cases_timer_refresh_retransmit_and_disc
         .track_reliable_outbound(1, 0xc001, &payload, 1_000_000);
     sink.calls.clear();
 
-    // 1. Retransmit due reliable AAA51A7E after 1s RTO (at t = 2_000_000 us),
-    //    NOT before (at t = 1_999_999 us).
-    assert_eq!(manager.process_channel_timers_at(&mut sink, 1_999_999), Ok(None));
+    // 1. Retransmit due reliable AAA51A7E after INITIAL_RTO_US (at t = 1_000_000 + INITIAL_RTO_US),
+    //    NOT 1 us before.
+    let first_due = 1_000_000 + INITIAL_RTO_US;
+    assert_eq!(manager.process_channel_timers_at(&mut sink, first_due - 1), Ok(None));
     assert_eq!(
-        manager.process_channel_timers_at(&mut sink, 2_000_000),
+        manager.process_channel_timers_at(&mut sink, first_due),
         Ok(Some(RawSendOutcome::Positive { bytes: 78 }))
     );
     assert_eq!(sink.calls.len(), 1);
@@ -732,8 +733,11 @@ fn post_ccca_contract_all_header_control_cases_timer_refresh_retransmit_and_disc
         0
     );
     assert_eq!(u32::from_le_bytes(decoded[8..12].try_into().unwrap()), 1);
-    // RTO doubled to 2_000_000 us: no retransmit at 3_999_999 us.
-    assert_eq!(manager.process_channel_timers_at(&mut sink, 3_999_999), Ok(None));
+    // RTO doubled to 2 * INITIAL_RTO_US: no retransmit 1 us before the doubled deadline.
+    assert_eq!(
+        manager.process_channel_timers_at(&mut sink, first_due + INITIAL_RTO_US * 2 - 1),
+        Ok(None)
+    );
 
     // 2. Unvalidated datagrams (bad checksum, unknown source, below-floor seq=0)
     //    MUST NOT refresh last_verified_recv_us (1_000_000 us).
@@ -3737,7 +3741,9 @@ fn process_channel_timers_drains_multiple_sessions_with_retransmits_and_acks() {
         .channel
         .rx_reliable_pending = 2;
 
-    // s4: 1 unacked frame sent at 1_500_000 (not due at 2_000_000) + pending inbound ACK.
+    // s4: 1 unacked frame sent at 1_000_000 + INITIAL_RTO_US/2 (not due at first_due) + pending inbound ACK.
+    let first_due = 1_000_000 + INITIAL_RTO_US;
+    let s4_sent_at = 1_000_000 + INITIAL_RTO_US / 2;
     let ch4 = &mut manager
         .owner
         .sessions
@@ -3747,12 +3753,12 @@ fn process_channel_timers_drains_multiple_sessions_with_retransmits_and_acks() {
         .as_mut()
         .unwrap()
         .channel;
-    ch4.track_reliable_outbound(1, FLAG_RELIABLE, &[0xCC; 20], 1_500_000);
+    ch4.track_reliable_outbound(1, FLAG_RELIABLE, &[0xCC; 20], s4_sent_at);
     ch4.rx_reliable_pending = 1;
 
-    // At t = 2_000_000: ONE call drains s1 (2 retx), s3 (1 ACK), and s4 (1 ACK) = 4 frames; s2 skipped.
+    // At t = first_due: ONE call drains s1 (2 retx), s3 (1 ACK), and s4 (1 ACK) = 4 frames; s2 skipped.
     assert!(manager
-        .process_channel_timers_at(&mut sink, 2_000_000)
+        .process_channel_timers_at(&mut sink, first_due)
         .unwrap()
         .is_some());
     assert_eq!(sink.calls.len(), 4);
@@ -3766,12 +3772,12 @@ fn process_channel_timers_drains_multiple_sessions_with_retransmits_and_acks() {
     assert_eq!(sink.calls[3].1.len(), CONTROL_HEADER_WIRE_LEN);
     sink.calls.clear();
 
-    // Immediately re-polling at t = 2_000_000 emits nothing.
-    assert_eq!(manager.process_channel_timers_at(&mut sink, 2_000_000), Ok(None));
+    // Immediately re-polling at t = first_due emits nothing.
+    assert_eq!(manager.process_channel_timers_at(&mut sink, first_due), Ok(None));
 
-    // At t = 2_500_000: only s4's retransmit becomes due (s1 RTO doubled to 2s -> due at 4_000_000).
+    // At s4_sent_at + INITIAL_RTO_US: only s4's retransmit becomes due (s1 RTO doubled to 2*INITIAL_RTO_US).
     assert!(manager
-        .process_channel_timers_at(&mut sink, 2_500_000)
+        .process_channel_timers_at(&mut sink, s4_sent_at + INITIAL_RTO_US)
         .unwrap()
         .is_some());
     assert_eq!(sink.calls.len(), 1);
@@ -6369,8 +6375,8 @@ fn reliable_bitset_pool_reuses_buffers_zero_alloc_and_telemetry_tracks_lifecycle
         ));
     }
     assert_eq!(ch.unacked_count, 32);
-    assert!(!ch.has_due_retransmit_readonly(1_500_000));
-    assert!(ch.has_due_retransmit_readonly(2_000_010));
+    assert!(!ch.has_due_retransmit_readonly(1_000_000 + INITIAL_RTO_US / 2));
+    assert!(ch.has_due_retransmit_readonly(1_000_010 + INITIAL_RTO_US));
 
     let ptrs_before: Vec<(*const u8, usize)> = (1..=32usize)
         .map(|slot| {
@@ -6469,5 +6475,74 @@ fn reliable_bitset_pool_reuses_buffers_zero_alloc_and_telemetry_tracks_lifecycle
     assert_eq!(snap2.transport_udp_send_count, 4);
     assert!(snap2.transport_encrypt_ns > 0);
     assert_eq!(snap2.reliable_unacked_inflight, 2);
+}
+
+#[test]
+fn ccca_password_match_and_wrong_password_rejected() {
+    use std::num::NonZeroU32;
+
+    let compatibility = JoinCompatibility {
+        minimum_word_e5: 130,
+        maximum_word_e9: 130,
+        required_build: 164_446,
+    };
+    let destination = source(1);
+    let mut peers = PeerKeyProvider::new(1, HashMode::Ephemeral).unwrap();
+    let mut handshake = owner();
+    let id = bind_challenge_peer(&mut handshake, &mut peers, destination, 6);
+    let mut manager = WindowsInputManager::new(
+        handshake,
+        OuterAssociations::new(0, 0).unwrap(),
+        control(0),
+        values(),
+        (),
+    );
+    manager.set_server_password("s3cr3t");
+
+    let selected = manager.owner.established_for_source(destination);
+    let context = ServiceContext {
+        input: InputOutcome {
+            receive: OwnedReceiveOutcome {
+                selected,
+                local: LocalReceiveOutcome {
+                    status: 0,
+                    path: LocalReceivePath::KnownTransformed,
+                },
+                transform_status: Some(0),
+            },
+            continuation: InputContinuation::Processed { alternate: false },
+        },
+        handler: None,
+        outer_metadata: None,
+    };
+    let now = Instant::now();
+    let challenge = NonZeroU32::new(77).unwrap();
+    let expires = now + Duration::from_secs(8);
+    let mut frame = [0u8; 24 + 0x105];
+    frame[2] = 1;
+    frame[24..28].copy_from_slice(&0xccca_5e62_u32.to_le_bytes());
+    frame[28..32].copy_from_slice(b"DayZ");
+    frame[24 + 0xe5..24 + 0xe9].copy_from_slice(&130_i32.to_le_bytes());
+    frame[24 + 0xe9..24 + 0xed].copy_from_slice(&130_i32.to_le_bytes());
+    frame[24 + 0xf5..24 + 0xf9].copy_from_slice(&164_446_u32.to_le_bytes());
+    frame[24 + 0xfb..24 + 0xff].copy_from_slice(&20_u32.to_le_bytes());
+    frame[24 + 0x101..].copy_from_slice(&challenge.get().to_le_bytes());
+
+    // Wrong password at Ccca offset 0x6d..0x95 -> WrongPassword.
+    manager.owner.sessions.get_mut(id).unwrap().join_challenge = Some((challenge, expires));
+    frame[24 + 0x6d..24 + 0x6d + 5].copy_from_slice(b"wrong");
+    assert_eq!(
+        manager.check_join_request(destination, &frame, context, compatibility, now),
+        Err(JoinRequestError::WrongPassword)
+    );
+
+    // Matching password at Ccca offset 0x6d..0x95 -> admitted.
+    manager.owner.sessions.get_mut(id).unwrap().join_challenge = Some((challenge, expires));
+    frame[24 + 0x6d..24 + 0x95].fill(0);
+    frame[24 + 0x6d..24 + 0x6d + 6].copy_from_slice(b"s3cr3t");
+    assert_eq!(
+        manager.check_join_request(destination, &frame, context, compatibility, now),
+        Ok(Some((id, 20)))
+    );
 }
 

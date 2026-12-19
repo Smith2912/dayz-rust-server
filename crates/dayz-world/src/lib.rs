@@ -31,8 +31,8 @@ pub use bubble::{
 };
 pub use ce_mapgroups::{
     CeLootSpawner, MapGroupContainer, MapGroupInstance, MapGroupPoint, MapGroupProto,
-    chernarus_tier_for_pos, instance_orientation_matrix, parse_mapgrouppos_xml,
-    parse_mapgroupproto_xml, transform_mapgroup_point,
+    chernarus_tier_for_pos, instance_orientation_matrix, loot_orientation_matrix,
+    parse_mapgrouppos_xml, parse_mapgroupproto_xml, transform_mapgroup_point,
 };
 pub use combat_spatial::{
     CombatHitZone, HitColliderKind, MeleeHit, RayHit, closest_ray_entity_hit, has_line_of_sight,
@@ -84,8 +84,9 @@ pub use replication_wire::{
     MSG_MUTE_PLAYERS_PLATFORM_REQUEST, MSG_PAS_BROADCASTER_STATE, MSG_PAS_RECEIVER_STATE,
     MSG_RESET_BLOCK_LIST_REQUEST, MSG_RESET_MUTE_LIST_PLATFORM_REQUEST, MSG_TRANSMITTER_STATE,
     MSG_UPDATE_BUILDING, MSG_UPDATE_CAR, MSG_UPDATE_ENTITY_AI, MSG_UPDATE_INVENTORY_ITEM,
-    MSG_UPDATE_PERSON, MSG_UPDATE_POSITION_PAWN_INCREMENTAL,
-    MSG_UPDATE_POSITION_TRANSPORT_INCREMENTAL, MSG_UPDATE_SHOT, MSG_UPDATE_TRANSPORT,
+    MSG_UPDATE_ITEM_RADIO, MSG_UPDATE_ITEM_TRANSMITTER, MSG_UPDATE_MAGAZINE, MSG_UPDATE_PERSON,
+    MSG_UPDATE_POSITION_PAWN_INCREMENTAL, MSG_UPDATE_POSITION_TRANSPORT_INCREMENTAL,
+    MSG_UPDATE_POSITION_WEAPON, MSG_UPDATE_SHOT, MSG_UPDATE_TRANSPORT, MSG_UPDATE_WEAPON,
     MSG_VOICE_LEVEL, MSG_VOICE_ON, MSG_VON_DPID, MSG_VON_MUTE, MissionHeaderMsg, MissionParamsMsg,
     OVERSIZE_RELIABLE_PROMOTE_BYTES, PasBroadcasterStateMsg, PasReceiverStateMsg,
     PlayerIdsListMsg, RELIABLE_COALESCE_MTU_BYTES, ReplicationMessage, SJ_ACTION_ACK_ACCEPT,
@@ -94,7 +95,8 @@ pub use replication_wire::{
     UNRELIABLE_COALESCE_MTU_BYTES, UpdateBuildingMsg, UpdateDayZCreatureAIIncrementalMsg,
     UpdateDayZCreatureIncrementalMsg, UpdateDayZCreatureMsg, UpdateEntityAiMsg,
     UpdateInventoryItemMsg, UpdatePersonMsg, UpdatePositionPawnIncrementalMsg,
-    UpdatePositionTransportIncrementalMsg, UpdateShotMsg, UpdateTransportMsg, UpdateVehicleMsg,
+    UpdatePositionTransportIncrementalMsg, UpdatePositionWeaponMsg, UpdateShotMsg,
+    UpdateTransportMsg, UpdateVehicleMsg, UpdateWeaponMsg,
     VOICE_LEVEL_NORMAL, VOICE_LEVEL_WHISPER, VOICE_LEVEL_YELL, VON_INPUT_RANGE_DEFAULTS,
     VoiceLevelMsg, VoiceOnMsg, VonDpidMsg, VonMuteMsg, WeatherInitMsg, WeatherPropertyInitMsg,
     WeatherPropertyMsg, WeatherStormMsg, WeatherUpdateMsg, WeatherWindMsg,
@@ -102,7 +104,8 @@ pub use replication_wire::{
     coalesce_messages_into_mtu_batches,
     decode_door_states, decode_door_states_2bit, decode_message_packet, encode_door_states,
     encode_door_states_2bit, encode_message_packet, encode_message_packet_into,
-    is_firearm_weapon_class, merge_addon_lists, merge_mission_addons,
+    is_firearm_weapon_class, is_magazine_item_class, is_radio_item_class,
+    is_transmitter_item_class, item_update_msg_id, merge_addon_lists, merge_mission_addons,
 };
 pub use terrain::{
     GridCoord, SurfaceNormal, SurfaceSample, TerrainError, TerrainHeightfield, WorldBounds,
@@ -110,6 +113,7 @@ pub use terrain::{
 pub use wire_codec::moves::{MoveBatch, MoveRecords, PlayerMove, TransportMove};
 pub use wire_codec::{
     ANIMAL_INITIAL_STATE_BYTES, ANIMAL_UPDATE_STATE_BYTES, AnimalAnimCommand, AnimalUpdateState,
+    BARREL_HOLES_NET_SYNC_VAR_COUNT, BARREL_NET_SYNC_VAR_COUNT,
     BOAT_SCRIPT_NET_SYNC_VAR_COUNT, CAR_SCRIPT_NET_SYNC_VAR_COUNT, CHEMLIGHT_NET_SYNC_VAR_COUNT,
     CreateLocation, CreatureAgrKind, ENERGY_ITEM_NO_QTY_NET_SYNC_VAR_COUNT,
     HEATPACK_NET_SYNC_VAR_COUNT, INFECTED_INITIAL_STATE_BYTES, INFECTED_UPDATE_STATE_BYTES,
@@ -125,7 +129,8 @@ pub use wire_codec::{
     decode_latest_move_pose, decode_player_input_for_remotes, decode_zombie_script_sync,
     decode_zombie_script_sync_with_speed,
     encode_animal_update_state, encode_animal_update_state_with_transform,
-    encode_attachment_create_location, encode_boat_script_sync, encode_car_script_sync,
+    encode_attachment_create_location, encode_barrel_holes_script_sync,
+    encode_barrel_script_sync, encode_boat_script_sync, encode_car_script_sync,
     encode_cargo_create_location, encode_chemlight_script_sync, encode_create_location,
     encode_creature_initial_state, encode_creature_update_state,
     encode_dayz_player_initial_state, encode_dayz_player_update_state,
@@ -139,7 +144,7 @@ pub use wire_codec::{
 };
 pub use wrp_doors::{
     StaticBuildingCollider, StaticBuildingColliderIndex, StaticBuildingDoorIndex,
-    StaticBuildingInstance, StaticBuildingModel, parse_odol_model_bbox,
+    StaticBuildingInstance, StaticBuildingModel, load_item_rotation_flags, parse_odol_model_bbox,
 };
 pub use world_runtime::{
     ClientOutboundBatch, DEFAULT_PARALLEL_AUTO_FORCE_REFRESH_CLIENTS,

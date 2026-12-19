@@ -80,6 +80,9 @@ impl<'a> Ccca<'a> {
     pub fn word_at_101(&self) -> u32 {
         word(self.bytes, 0x101)
     }
+    pub fn password_bytes(&self) -> &[u8] {
+        &self.bytes[0x6d..0x95]
+    }
 }
 impl<'a> ClientControlPayload<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, PayloadError> {

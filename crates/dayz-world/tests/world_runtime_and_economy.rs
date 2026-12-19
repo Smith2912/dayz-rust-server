@@ -1214,7 +1214,13 @@ impl DecodedCoverage {
                     | ReplicationMessage::CreateBoat(_) => self.create_vehicle_like += 1,
                     ReplicationMessage::CreateBuilding(_) => self.create_building += 1,
                     ReplicationMessage::UpdateVehicle(_)
+                    | ReplicationMessage::UpdateCar(_)
+                    | ReplicationMessage::UpdateTransport(_)
                     | ReplicationMessage::UpdateInventoryItem(_)
+                    | ReplicationMessage::UpdateWeapon(_)
+                    | ReplicationMessage::UpdateMagazine(_)
+                    | ReplicationMessage::UpdateItemRadio(_)
+                    | ReplicationMessage::UpdateItemTransmitter(_)
                     | ReplicationMessage::UpdatePerson(_)
                     | ReplicationMessage::UpdateBuilding(_) => self.health_reliable += 1,
                     ReplicationMessage::DeleteObject(_) => self.delete_object += 1,
@@ -1225,7 +1231,8 @@ impl DecodedCoverage {
                 match ReplicationMessage::decode_framed(pkt).expect("valid unreliable wire packet")
                 {
                     ReplicationMessage::UpdateDayZPlayer(_) => self.update_player_unreliable += 1,
-                    ReplicationMessage::UpdatePositionVehicle(_) => {
+                    ReplicationMessage::UpdatePositionVehicle(_)
+                    | ReplicationMessage::UpdatePositionWeapon(_) => {
                         self.update_pos_vehicle_unreliable += 1
                     }
                     other => panic!("unexpected message on unreliable channel: {other:?}"),

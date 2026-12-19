@@ -71,6 +71,54 @@ impl StaticBuildingColliderIndex {
         }
     }
 
+    pub fn from_solid_boxes(colliders: Vec<StaticBuildingCollider>) -> Self {
+        let mut meshes = FxHashMap::default();
+        for (idx, c) in colliders.iter().enumerate() {
+            let hx = ((c.max[0] - c.min[0]) * 0.5).max(0.01);
+            let hy = ((c.max[1] - c.min[1]) * 0.5).max(0.01);
+            let hz = ((c.max[2] - c.min[2]) * 0.5).max(0.01);
+            let v000 = [-hx, -hy, -hz];
+            let v001 = [-hx, -hy, hz];
+            let v010 = [-hx, hy, -hz];
+            let v011 = [-hx, hy, hz];
+            let v100 = [hx, -hy, -hz];
+            let v101 = [hx, -hy, hz];
+            let v110 = [hx, hy, -hz];
+            let v111 = [hx, hy, hz];
+            let tris = vec![
+                [v000, v100, v110],
+                [v000, v110, v010],
+                [v001, v011, v111],
+                [v001, v111, v101],
+                [v000, v010, v011],
+                [v000, v011, v001],
+                [v100, v101, v111],
+                [v100, v111, v110],
+                [v000, v001, v101],
+                [v000, v101, v100],
+                [v010, v110, v111],
+                [v010, v111, v011],
+            ];
+            if let Some(part) = crate::static_mesh::Part::new(None, tris) {
+                meshes.insert(
+                    idx,
+                    Placed {
+                        offset: [
+                            (c.min[0] + c.max[0]) * 0.5,
+                            (c.min[1] + c.max[1]) * 0.5,
+                            (c.min[2] + c.max[2]) * 0.5,
+                        ],
+                        basis: crate::static_mesh::IDENTITY,
+                        parts: Arc::from([part]),
+                    },
+                );
+            }
+        }
+        let mut index = Self::from_colliders(colliders);
+        index.meshes = Arc::new(meshes);
+        index
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.colliders.is_empty()
@@ -426,6 +474,8 @@ pub struct StaticBuildingDoorIndex {
     extra_animations: FxHashMap<usize, Vec<(usize, usize)>>,
     anchors: FxHashMap<(u64, usize), Vec<Point>>,
     models: Vec<StaticBuildingModel>,
+    models_by_class: FxHashMap<String, usize>,
+    model_local_anchors: FxHashMap<usize, Vec<(usize, Vec<Point>)>>,
     by_object_id: FxHashMap<u64, StaticBuildingInstance>,
 }
 
@@ -438,6 +488,10 @@ impl StaticBuildingDoorIndex {
         models: Vec<StaticBuildingModel>,
         instances: Vec<StaticBuildingInstance>,
     ) -> Self {
+        let mut models_by_class = fx_hash_map_with_capacity(models.len());
+        for (idx, model) in models.iter().enumerate() {
+            models_by_class.insert(model.class_name.to_ascii_lowercase(), idx);
+        }
         let mut by_object_id = fx_hash_map_with_capacity(instances.len());
         for inst in instances {
             if inst.model_idx < models.len() {
@@ -446,6 +500,7 @@ impl StaticBuildingDoorIndex {
         }
         Self {
             models,
+            models_by_class,
             by_object_id,
             ..Default::default()
         }
@@ -487,6 +542,173 @@ impl StaticBuildingDoorIndex {
         self.anchors.get(&(oid, door)).map_or(&[], Vec::as_slice)
     }
 
+    /// Resolves the closest door at a cursor hit point on `oid`, using `want_open` / `current_states`
+    /// as a tie-breaker when two adjacent doors are within 0.35 m of each other, falling back to a
+    /// wider 3.5 m leaf search for open/wide gates.
+    pub fn resolve_at_hit_with_state(
+        &self,
+        oid: u64,
+        hit: Point,
+        want_open: Option<bool>,
+        current_states: Option<&[bool]>,
+    ) -> Option<(&StaticBuildingInstance, &StaticBuildingModel, usize)> {
+        let tight = self.resolve_at_hit_with_state_bounds(
+            oid,
+            hit,
+            want_open,
+            current_states,
+            1.8,
+            1.6,
+            0.35,
+        );
+        if let (Some((_, _, d)), Some(want), Some(states)) = (tight, want_open, current_states)
+            && states.get(d).copied().unwrap_or(false) == want
+            && let Some(wide) = self.resolve_at_hit_with_state_bounds(
+                oid,
+                hit,
+                want_open,
+                current_states,
+                3.5,
+                2.2,
+                3.5,
+            )
+            && states.get(wide.2).copied().unwrap_or(false) != want
+        {
+            return Some(wide);
+        }
+        tight.or_else(|| {
+            self.resolve_at_hit_with_state_bounds(
+                oid,
+                hit,
+                want_open,
+                current_states,
+                3.5,
+                2.2,
+                3.5,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_at_hit_with_state_bounds(
+        &self,
+        oid: u64,
+        hit: Point,
+        want_open: Option<bool>,
+        current_states: Option<&[bool]>,
+        max_horiz_m: f32,
+        max_vert_m: f32,
+        tie_window_m: f32,
+    ) -> Option<(&StaticBuildingInstance, &StaticBuildingModel, usize)> {
+        let (inst, model) = self.get_building(oid)?;
+        let max_horiz_sq = max_horiz_m * max_horiz_m;
+        let mut best: Option<(usize, f32)> = None;
+        for d in 0..model.door_count {
+            let Some(door_dist_sq) = self
+                .door_points(oid, d)
+                .iter()
+                .filter_map(|p| {
+                    let dx = p[0] - hit[0];
+                    let dy = p[1] - hit[1];
+                    let dz = p[2] - hit[2];
+                    (dx * dx + dz * dz <= max_horiz_sq && dy.abs() <= max_vert_m)
+                        .then_some(dx * dx + dy * dy + dz * dz)
+                })
+                .min_by(f32::total_cmp)
+            else {
+                continue;
+            };
+            let replace = match best {
+                None => true,
+                Some((best_d, best_sq)) => {
+                    let best_dist = best_sq.sqrt();
+                    let cur_dist = door_dist_sq.sqrt();
+                    if (cur_dist - best_dist).abs() <= tie_window_m
+                        && let (Some(want), Some(states)) = (want_open, current_states)
+                    {
+                        let best_matches_want = states.get(best_d).copied().unwrap_or(false) != want;
+                        let cur_matches_want = states.get(d).copied().unwrap_or(false) != want;
+                        if cur_matches_want != best_matches_want {
+                            cur_matches_want
+                        } else {
+                            door_dist_sq < best_sq
+                        }
+                    } else {
+                        door_dist_sq < best_sq
+                    }
+                }
+            };
+            if replace {
+                best = Some((d, door_dist_sq));
+            }
+        }
+        best.map(|(idx, _)| (inst, model, idx))
+    }
+
+    /// Spatial fallback resolving the nearest door anchor to `hit` within `max_dist_m`
+    /// even when the client sent an unmapped or unmatched `component_idx`.
+    pub fn resolve_door_near_hit(
+        &self,
+        hit: Point,
+        max_dist_m: f32,
+        want_open: Option<bool>,
+        is_open: impl Fn(u64, usize) -> bool,
+    ) -> Option<(&StaticBuildingInstance, &StaticBuildingModel, usize)> {
+        if !hit.iter().all(|c| c.is_finite()) || !max_dist_m.is_finite() || max_dist_m <= 0.0 {
+            return None;
+        }
+        let max_horiz_sq = max_dist_m * max_dist_m;
+        let mut best: Option<(&StaticBuildingInstance, &StaticBuildingModel, usize, f32, bool)> =
+            None;
+        for inst in self.by_object_id.values() {
+            if (inst.position[0] - hit[0]).abs() > 60.0
+                || (inst.position[2] - hit[2]).abs() > 60.0
+            {
+                continue;
+            }
+            let Some(model) = self.models.get(inst.model_idx) else {
+                continue;
+            };
+            for d in 0..model.door_count {
+                let Some(door_dist_sq) = self
+                    .door_points(inst.object_id, d)
+                    .iter()
+                    .filter_map(|p| {
+                        let dx = p[0] - hit[0];
+                        let dy = p[1] - hit[1];
+                        let dz = p[2] - hit[2];
+                        (dx * dx + dz * dz <= max_horiz_sq && dy.abs() <= 2.0)
+                            .then_some(dx * dx + dy * dy + dz * dz)
+                    })
+                    .min_by(f32::total_cmp)
+                else {
+                    continue;
+                };
+                let matches_want =
+                    want_open.is_some_and(|want| is_open(inst.object_id, d) != want);
+                let replace = match best {
+                    None => true,
+                    Some((_, _, _, best_sq, best_matches)) => {
+                        let best_dist = best_sq.sqrt();
+                        let cur_dist = door_dist_sq.sqrt();
+                        if want_open.is_some()
+                            && (cur_dist - best_dist).abs() <= 0.35
+                            && matches_want != best_matches
+                        {
+                            matches_want
+                        } else {
+                            door_dist_sq < best_sq
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((inst, model, d, door_dist_sq, matches_want));
+                }
+            }
+        }
+        best.map(|(inst, model, d, _, _)| (inst, model, d))
+    }
+
     /// For unknown component numbers accept only a unique hit on the
     /// requested building. Two adjacent candidate leaves are ambiguous.
     pub fn resolve_at_hit(
@@ -506,12 +728,12 @@ impl StaticBuildingDoorIndex {
         matches.next().is_none().then_some((inst, model, idx))
     }
 
-    pub fn animation_phases(&self, oid: u64, doors: &[bool]) -> Option<Vec<f32>> {
-        let (inst, model) = self.get_building(oid)?;
+    pub fn animation_phases_for_model(&self, model_idx: usize, doors: &[bool]) -> Option<Vec<f32>> {
+        let model = self.models.get(model_idx)?;
         let mut phases = vec![0.; model.anim_count];
         for (d, a) in model.door_to_anim.iter().copied().enumerate().chain(
             self.extra_animations
-                .get(&inst.model_idx)
+                .get(&model_idx)
                 .into_iter()
                 .flatten()
                 .copied(),
@@ -521,6 +743,118 @@ impl StaticBuildingDoorIndex {
             }
         }
         Some(phases)
+    }
+
+    pub fn animation_phases(&self, oid: u64, doors: &[bool]) -> Option<Vec<f32>> {
+        let inst = self.by_object_id.get(&oid)?;
+        self.animation_phases_for_model(inst.model_idx, doors)
+    }
+
+    /// Look up a door model definition by classname (case-insensitive), falling back
+    /// to stripping a trailing `_DE` dynamic-event suffix when inherited aliases are absent.
+    pub fn get_model_by_class(&self, class_name: &str) -> Option<(usize, &StaticBuildingModel)> {
+        let low = class_name.to_ascii_lowercase();
+        let idx = self
+            .models_by_class
+            .get(&low)
+            .copied()
+            .or_else(|| {
+                low.strip_suffix("_de")
+                    .and_then(|base| self.models_by_class.get(base).copied())
+            })?;
+        self.models.get(idx).map(|m| (idx, m))
+    }
+
+    /// Resolve a door index for a dynamic or template-backed `EntityKind::Building` instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_model_door(
+        &self,
+        model_idx: usize,
+        component_index: i32,
+        building_pos: [f32; 3],
+        building_basis: [f32; 9],
+        hit: Option<Point>,
+        want_open: Option<bool>,
+        current_states: Option<&[bool]>,
+    ) -> Option<usize> {
+        let model = self.models.get(model_idx)?;
+        if model.door_count == 0 {
+            return None;
+        }
+        if component_index >= 0
+            && let Some(&door_idx) = model.component_to_door.get(&component_index)
+            && door_idx < model.door_count
+        {
+            return Some(door_idx);
+        }
+        if let Some(hit_pos) = hit
+            && let Some(local_anchors) = self.model_local_anchors.get(&model_idx)
+        {
+            let mut best: Option<(usize, f32)> = None;
+            for (d, points) in local_anchors {
+                if *d >= model.door_count {
+                    continue;
+                }
+                let Some(door_dist_sq) = points
+                    .iter()
+                    .filter_map(|&local_p| {
+                        let p = transform(building_basis, building_pos, local_p);
+                        let dx = p[0] - hit_pos[0];
+                        let dy = p[1] - hit_pos[1];
+                        let dz = p[2] - hit_pos[2];
+                        (dx * dx + dz * dz <= 2.5 * 2.5 && dy.abs() <= 2.0)
+                            .then_some(dx * dx + dy * dy + dz * dz)
+                    })
+                    .min_by(f32::total_cmp)
+                else {
+                    continue;
+                };
+                let replace = match best {
+                    None => true,
+                    Some((best_d, best_sq)) => {
+                        let best_dist = best_sq.sqrt();
+                        let cur_dist = door_dist_sq.sqrt();
+                        if (cur_dist - best_dist).abs() <= 0.15
+                            && let (Some(want), Some(states)) = (want_open, current_states)
+                        {
+                            let best_matches_want =
+                                states.get(best_d).copied().unwrap_or(false) != want;
+                            let cur_matches_want = states.get(*d).copied().unwrap_or(false) != want;
+                            if cur_matches_want != best_matches_want {
+                                cur_matches_want
+                            } else {
+                                door_dist_sq < best_sq
+                            }
+                        } else {
+                            door_dist_sq < best_sq
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((*d, door_dist_sq));
+                }
+            }
+            if let Some((door_idx, _)) = best {
+                return Some(door_idx);
+            }
+        }
+        if model.door_count == 1 {
+            return Some(0);
+        }
+        // Retail models like `Land_Container_1Bo_DE` / `Land_Train_Wagon_Box_DE` can emit twin
+        // missing-geometry warnings with `component_index >= 0` and no mapped ViewGeo components.
+        if component_index >= 0 {
+            let mut idx = (component_index as usize) % model.door_count;
+            if let (Some(want), Some(states)) = (want_open, current_states)
+                && states.get(idx).copied().unwrap_or(false) == want
+                && let Some(alt) = (0..model.door_count)
+                    .find(|&d| states.get(d).copied().unwrap_or(false) != want)
+            {
+                idx = alt;
+            }
+            return Some(idx);
+        }
+        None
     }
 
     pub fn resolve_door(
@@ -541,6 +875,33 @@ impl StaticBuildingDoorIndex {
             return Some((inst, model, 0));
         }
         None
+    }
+
+    /// Bounded `component_index % door_count` fallback (preferring `!= want_open`) for static
+    /// multi-door buildings when both `component_to_door` and door `anchors` are empty.
+    pub fn resolve_multi_door_fallback(
+        &self,
+        object_id: u64,
+        component_index: i32,
+        want_open: Option<bool>,
+        current_states: Option<&[bool]>,
+    ) -> Option<(&StaticBuildingInstance, &StaticBuildingModel, usize)> {
+        let (inst, model) = self.get_building(object_id)?;
+        if model.door_count <= 1 || component_index < 0 || !model.component_to_door.is_empty() {
+            return None;
+        }
+        if (0..model.door_count).any(|d| !self.door_points(object_id, d).is_empty()) {
+            return None;
+        }
+        let mut idx = (component_index as usize) % model.door_count;
+        if let (Some(want), Some(states)) = (want_open, current_states)
+            && states.get(idx).copied().unwrap_or(false) == want
+            && let Some(alt) = (0..model.door_count)
+                .find(|&d| states.get(d).copied().unwrap_or(false) != want)
+        {
+            idx = alt;
+        }
+        Some((inst, model, idx))
     }
 
     pub fn resolve_door_near(
@@ -776,6 +1137,7 @@ impl StaticBuildingDoorIndex {
                         |(model, extra)| {
                             let idx = doors.models.len();
                             doors.models.push(model);
+                            doors.models_by_class.insert(rec.class_lower.clone(), idx);
                             if !extra.is_empty() {
                                 doors.extra_animations.insert(idx, extra);
                             }
@@ -783,6 +1145,13 @@ impl StaticBuildingDoorIndex {
                         },
                     );
                     let geo = geometry::load(&bytes, &cfg, &p3d_index);
+                    if let (Some(model_idx), Some(geo_ref)) = (idx, geo.as_ref())
+                        && !geo_ref.anchors.is_empty()
+                    {
+                        let mut local = geo_ref.anchors.clone();
+                        local.sort_by_key(|(d, _)| *d);
+                        doors.model_local_anchors.insert(model_idx, local);
+                    }
                     let bbox = geo
                         .as_ref()
                         .map(|g| g.bounds)
@@ -845,6 +1214,53 @@ impl StaticBuildingDoorIndex {
                 );
             }
         }
+        let mut remaining_classes: Vec<&String> = cfg_classes
+            .keys()
+            .filter(|cls| !doors.models_by_class.contains_key(*cls))
+            .collect();
+        remaining_classes.sort();
+        for class_lower in remaining_classes {
+            let cfg = inherited_config(class_lower, &cfg_classes);
+            if cfg.doors.is_empty() {
+                continue;
+            }
+            let mut ancestor_match: Option<usize> = None;
+            let mut cur = cfg_classes
+                .get(class_lower)
+                .map_or("", |c| c.parent_lower.as_str());
+            let mut seen = HashSet::new();
+            while !cur.is_empty() && seen.insert(cur) {
+                if let Some(&parent_idx) = doors.models_by_class.get(cur)
+                    && let Some(parent_model) = doors.models.get(parent_idx)
+                    && parent_model.door_count == cfg.doors.len()
+                    && parent_model.anim_count >= cfg.anim_sources.len()
+                {
+                    ancestor_match = Some(parent_idx);
+                    break;
+                }
+                cur = cfg_classes.get(cur).map_or("", |c| c.parent_lower.as_str());
+            }
+            if ancestor_match.is_none()
+                && let Some(base) = class_lower.strip_suffix("_de")
+                && let Some(&base_idx) = doors.models_by_class.get(base)
+                && let Some(base_model) = doors.models.get(base_idx)
+                && base_model.door_count == cfg.doors.len()
+                && base_model.anim_count >= cfg.anim_sources.len()
+            {
+                ancestor_match = Some(base_idx);
+            }
+            if let Some(parent_idx) = ancestor_match {
+                doors.models_by_class.insert(class_lower.clone(), parent_idx);
+            } else if let Some((model, extra)) = build_static_building_model(class_lower, &cfg, &[])
+            {
+                let idx = doors.models.len();
+                doors.models.push(model);
+                doors.models_by_class.insert(class_lower.clone(), idx);
+                if !extra.is_empty() {
+                    doors.extra_animations.insert(idx, extra);
+                }
+            }
+        }
         let mut index = StaticBuildingColliderIndex::from_colliders(colliders);
         index.meshes = Arc::new(meshes);
         index.features = features;
@@ -872,6 +1288,7 @@ struct CfgVehicleDoors {
     parent_lower: String,
     doors: Vec<(String, String)>,
     anim_sources: Vec<String>,
+    door_sources: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1054,6 +1471,7 @@ struct ParsedRapClass {
     parent_lower: String,
     subclasses: Vec<(String, usize)>,
     props_lower: HashMap<String, String>,
+    ints_lower: HashMap<String, i32>,
 }
 
 fn parse_rap_class_shallow(buf: &[u8], mut off: usize) -> Option<ParsedRapClass> {
@@ -1063,6 +1481,7 @@ fn parse_rap_class_shallow(buf: &[u8], mut off: usize) -> Option<ParsedRapClass>
     off = next;
     let mut subclasses = Vec::new();
     let mut props_lower = HashMap::new();
+    let mut ints_lower = HashMap::new();
     for _ in 0..count {
         let etype = *buf.get(off)?;
         off += 1;
@@ -1088,11 +1507,19 @@ fn parse_rap_class_shallow(buf: &[u8], mut off: usize) -> Option<ParsedRapClass>
                         off = n_off;
                         props_lower.insert(vname.to_ascii_lowercase(), val.to_ascii_lowercase());
                     }
-                    1 | 2 => {
+                    1 => {
                         if off + 4 > buf.len() {
                             return None;
                         }
                         off += 4;
+                    }
+                    2 => {
+                        if off + 4 > buf.len() {
+                            return None;
+                        }
+                        let val = i32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
+                        off += 4;
+                        ints_lower.insert(vname.to_ascii_lowercase(), val);
                     }
                     _ => return None,
                 }
@@ -1120,6 +1547,7 @@ fn parse_rap_class_shallow(buf: &[u8], mut off: usize) -> Option<ParsedRapClass>
         parent_lower: parent.to_ascii_lowercase(),
         subclasses,
         props_lower,
+        ints_lower,
     })
 }
 
@@ -1139,14 +1567,25 @@ fn parse_cfg_vehicles_doors(buf: &[u8], out: &mut HashMap<String, CfgVehicleDoor
             };
             let mut doors = Vec::new();
             let mut anim_sources = Vec::new();
+            let mut door_sources = HashMap::new();
             for (ch_name, ch_off) in veh.subclasses {
                 if ch_name.eq_ignore_ascii_case("Doors") {
                     if let Some(doors_cls) = parse_rap_class_shallow(buf, ch_off) {
                         for (dname, doff) in doors_cls.subclasses {
-                            let comp = parse_rap_class_shallow(buf, doff)
+                            let d_cls = parse_rap_class_shallow(buf, doff);
+                            let comp = d_cls
+                                .as_ref()
                                 .and_then(|d| d.props_lower.get("component").cloned())
                                 .unwrap_or_else(|| dname.to_ascii_lowercase());
-                            doors.push((dname.to_ascii_lowercase(), comp));
+                            let dkey = dname.to_ascii_lowercase();
+                            if let Some(src) = d_cls
+                                .as_ref()
+                                .and_then(|d| d.props_lower.get("source"))
+                                .filter(|s| !s.is_empty())
+                            {
+                                door_sources.insert(dkey.clone(), src.clone());
+                            }
+                            doors.push((dkey, comp));
                         }
                     }
                 } else if ch_name.eq_ignore_ascii_case("AnimationSources")
@@ -1157,17 +1596,116 @@ fn parse_cfg_vehicles_doors(buf: &[u8], out: &mut HashMap<String, CfgVehicleDoor
                     }
                 }
             }
-            out.insert(
-                vname.to_ascii_lowercase(),
-                CfgVehicleDoors {
-                    parent_lower: veh.parent_lower,
-                    doors,
-                    anim_sources,
-                },
-            );
+            let entry = out.entry(vname.to_ascii_lowercase()).or_default();
+            if !veh.parent_lower.is_empty() {
+                entry.parent_lower = veh.parent_lower;
+            }
+            for d in doors {
+                if let Some(old) = entry.doors.iter_mut().find(|old| old.0 == d.0) {
+                    *old = d;
+                } else {
+                    entry.doors.push(d);
+                }
+            }
+            for a in anim_sources {
+                if !entry.anim_sources.contains(&a) {
+                    entry.anim_sources.push(a);
+                }
+            }
+            for (k, v) in door_sources {
+                entry.door_sources.insert(k, v);
+            }
         }
     }
     Some(())
+}
+
+fn parse_cfg_vehicles_rotation_flags(
+    buf: &[u8],
+    raw: &mut HashMap<String, (String, Option<u32>)>,
+) -> Option<()> {
+    if buf.len() < 16 || &buf[..4] != b"\x00raP" {
+        return None;
+    }
+    let root = parse_rap_class_shallow(buf, 16)?;
+    for (name, coff) in root.subclasses {
+        if !name.eq_ignore_ascii_case("CfgVehicles") {
+            continue;
+        }
+        let cfg_vehicles = parse_rap_class_shallow(buf, coff)?;
+        for (vname, voff) in cfg_vehicles.subclasses {
+            let Some(veh) = parse_rap_class_shallow(buf, voff) else {
+                continue;
+            };
+            let rot = veh
+                .ints_lower
+                .get("rotationflags")
+                .and_then(|&v| (v >= 0).then_some(v as u32));
+            let key = vname.to_ascii_lowercase();
+            let entry = raw
+                .entry(key)
+                .or_insert_with(|| (veh.parent_lower.clone(), None));
+            if entry.0.is_empty() && !veh.parent_lower.is_empty() {
+                entry.0 = veh.parent_lower;
+            }
+            if rot.is_some() {
+                entry.1 = rot;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Scans `addons_dir/*.pbo` for `CfgVehicles` `rotationFlags` integers and resolves inheritance.
+pub fn load_item_rotation_flags(addons_dir: &Path) -> HashMap<String, u32> {
+    let mut raw: HashMap<String, (String, Option<u32>)> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(addons_dir) else {
+        return HashMap::new();
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|v| v.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(members) = read_pbo_directory(&path) else {
+            continue;
+        };
+        for m in members {
+            if m.packing != 0
+                || m.data_size > (64 << 20)
+                || !m.full_name.ends_with("config.bin")
+            {
+                continue;
+            }
+            if let Ok(cfg_bytes) = read_span(&path, m.offset, m.data_size) {
+                let _ = parse_cfg_vehicles_rotation_flags(&cfg_bytes, &mut raw);
+            }
+        }
+    }
+    let mut out = HashMap::with_capacity(raw.len());
+    for cls in raw.keys() {
+        let mut cur = cls.as_str();
+        for _ in 0..16 {
+            let Some((parent, rot)) = raw.get(cur) else {
+                break;
+            };
+            if let Some(val) = rot {
+                out.insert(cls.clone(), *val);
+                break;
+            }
+            if parent.is_empty() {
+                break;
+            }
+            cur = parent.as_str();
+        }
+    }
+    out
 }
 
 fn parse_wrp_record(buf: &[u8], mut off: usize) -> Option<(WrpClassifiedRecord, usize)> {
@@ -1508,6 +2046,9 @@ fn inherited_config<'a>(
                 result.anim_sources.push(a.clone())
             }
         }
+        for (k, v) in &cfg.door_sources {
+            result.door_sources.insert(k.clone(), v.clone());
+        }
     }
     result
 }
@@ -1521,26 +2062,55 @@ fn build_static_building_model(
     if doors.is_empty() || doors.len() > 256 || cfg.anim_sources.len() > 4096 {
         return None;
     }
-    let component_to_door = [find_odol_view_geometry_range(bytes), lod_range(bytes, 1e13)]
-        .into_iter()
-        .flatten()
-        .map(|(start, end)| map_viewgeo_components_to_doors(&bytes[start..end], doors))
-        .find(|components| !components.is_empty())
-        .unwrap_or_default();
+    let mut component_to_door = HashMap::new();
+    let mut best_coverage = 0usize;
+    for (start, end) in [
+        find_odol_view_geometry_range(bytes),
+        lod_range(bytes, 1e13),
+        lod_range(bytes, 7e15),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let map = map_viewgeo_components_to_doors(&bytes[start..end], doors);
+        let mut seen_doors = vec![false; doors.len()];
+        let mut coverage = 0usize;
+        for &d in map.values() {
+            if let Some(slot) = seen_doors.get_mut(d)
+                && !*slot
+            {
+                *slot = true;
+                coverage += 1;
+            }
+        }
+        if coverage > best_coverage {
+            best_coverage = coverage;
+            component_to_door = map;
+            if best_coverage == doors.len() {
+                break;
+            }
+        }
+    }
     let mut anim_count = cfg.anim_sources.len();
     let mut door_to_anim = Vec::new();
     let mut extra = Vec::new();
     for idx in 0..doors.len() {
+        let explicit_slot = cfg.door_sources.get(&doors[idx].0).and_then(|src| {
+            cfg.anim_sources
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(src))
+        });
         let mut slots = cfg
             .anim_sources
             .iter()
             .enumerate()
             .filter_map(|(i, a)| (door_owner(a, doors) == Some(idx)).then_some(i));
-        door_to_anim.push(slots.next().unwrap_or_else(|| {
+        let first_slot = explicit_slot.or_else(|| slots.next()).unwrap_or_else(|| {
             anim_count += 1;
             anim_count - 1
-        }));
-        extra.extend(slots.map(|slot| (idx, slot)));
+        });
+        door_to_anim.push(first_slot);
+        extra.extend(slots.filter(|&slot| slot != first_slot).map(|slot| (idx, slot)));
     }
     Some((
         StaticBuildingModel {
@@ -1784,6 +2354,114 @@ mod tests {
     }
 
     #[test]
+    fn resolve_at_hit_with_state_picks_closest_adjacent_door_and_breaks_ties_by_state() {
+        let mut idx = StaticBuildingDoorIndex::empty();
+        idx.models.push(StaticBuildingModel {
+            class_name: "Land_DoubleDoorTest".to_owned(),
+            door_count: 2,
+            anim_count: 2,
+            door_to_anim: vec![0, 1],
+            component_to_door: HashMap::new(),
+        });
+        let oid = 0x8009_0000_0000_0001u64;
+        idx.by_object_id.insert(
+            oid,
+            StaticBuildingInstance {
+                object_id: oid,
+                position: [100.0, 10.0, 200.0],
+                model_idx: 0,
+            },
+        );
+        // Two doors only 0.8 m apart.
+        idx.anchors.insert((oid, 0), vec![[100.0, 11.0, 200.0]]);
+        idx.anchors.insert((oid, 1), vec![[100.8, 11.0, 200.0]]);
+
+        let (_, _, d0) = idx
+            .resolve_at_hit_with_state(oid, [100.1, 11.0, 200.0], None, None)
+            .expect("door 0");
+        assert_eq!(d0, 0);
+        let (_, _, d1) = idx
+            .resolve_at_hit_with_state(oid, [100.7, 11.0, 200.0], None, None)
+            .expect("door 1");
+        assert_eq!(d1, 1);
+
+        // Near-tie at midpoint (100.38): if door 0 is already open and want_open=Some(true), picks closed door 1.
+        let (_, _, tie) = idx
+            .resolve_at_hit_with_state(oid, [100.38, 11.0, 200.0], Some(true), Some(&[true, false]))
+            .expect("tie-breaker picks closed adjacent door");
+        assert_eq!(tie, 1);
+    }
+
+    #[test]
+    fn resolve_at_hit_with_state_handles_wide_open_leaf_beyond_1_5m() {
+        let mut idx = StaticBuildingDoorIndex::empty();
+        idx.models.push(StaticBuildingModel {
+            class_name: "Land_WideGateTest".to_owned(),
+            door_count: 2,
+            anim_count: 2,
+            door_to_anim: vec![0, 1],
+            component_to_door: HashMap::new(),
+        });
+        let oid = 0x8009_0000_0000_0002u64;
+        idx.by_object_id.insert(
+            oid,
+            StaticBuildingInstance {
+                object_id: oid,
+                position: [100.0, 10.0, 200.0],
+                model_idx: 0,
+            },
+        );
+        idx.anchors.insert((oid, 0), vec![[100.0, 11.0, 200.0]]);
+        idx.anchors.insert((oid, 1), vec![[103.8, 11.0, 200.0]]);
+
+        // Clicking a swung-open gate leaf 2.6 m from door 0 anchor must still resolve door 0,
+        // and prefer closing an already-open door when want_open=Some(false).
+        let (_, _, resolved) = idx
+            .resolve_at_hit_with_state(oid, [102.6, 11.5, 200.0], Some(false), Some(&[true, false]))
+            .expect("wide open leaf hit resolves door 0");
+        assert_eq!(resolved, 0);
+    }
+
+    #[test]
+    fn resolve_door_near_hit_resolves_unmapped_component_by_anchor() {
+        let mut idx = StaticBuildingDoorIndex::empty();
+        idx.models.push(StaticBuildingModel {
+            class_name: "Land_WorkshopTest".to_owned(),
+            door_count: 2,
+            anim_count: 2,
+            door_to_anim: vec![0, 1],
+            component_to_door: HashMap::new(),
+        });
+        let oid_a = 0x8009_0000_0000_0010u64;
+        let oid_b = 0x8009_0000_0000_0011u64;
+        idx.by_object_id.insert(
+            oid_a,
+            StaticBuildingInstance {
+                object_id: oid_a,
+                position: [500.0, 10.0, 500.0],
+                model_idx: 0,
+            },
+        );
+        idx.by_object_id.insert(
+            oid_b,
+            StaticBuildingInstance {
+                object_id: oid_b,
+                position: [508.0, 10.0, 500.0],
+                model_idx: 0,
+            },
+        );
+        idx.anchors.insert((oid_a, 0), vec![[500.0, 11.0, 500.0]]);
+        idx.anchors.insert((oid_a, 1), vec![[502.0, 11.0, 500.0]]);
+        idx.anchors.insert((oid_b, 0), vec![[508.0, 11.0, 500.0]]);
+
+        let (inst, _, door_idx) = idx
+            .resolve_door_near_hit([507.6, 11.2, 500.1], 2.5, Some(true), |_, _| false)
+            .expect("spatial anchor hit");
+        assert_eq!(inst.object_id, oid_b);
+        assert_eq!(door_idx, 0);
+    }
+
+    #[test]
     #[ignore = "requires local DayZ 1.30 install assets"]
     fn real_chernarus_assets_map_229_models_and_known_buildings() {
         let root = std::env::var_os("DAYZ_SERVER_ROOT")
@@ -1821,6 +2499,119 @@ mod tests {
             idx.model_count() >= 225,
             "expected >=225 door models, got {}",
             idx.model_count()
+        );
+        for dyn_cls in [
+            "Land_Container_1Bo_DE",
+            "Land_Container_1Aoh_DE",
+            "Land_Train_Wagon_Box_DE",
+        ] {
+            let (_, model) = idx
+                .get_model_by_class(dyn_cls)
+                .unwrap_or_else(|| panic!("expected dynamic building door model for {dyn_cls}"));
+            assert!(model.door_count > 0, "{dyn_cls} should have >=1 door");
+        }
+    }
+
+    #[test]
+    fn model_door_lookup_resolves_dynamic_de_classes_local_anchors_and_missing_components() {
+        let mut component_to_door = HashMap::new();
+        component_to_door.insert(2, 0);
+        component_to_door.insert(3, 1);
+        let mut idx = StaticBuildingDoorIndex::from_parts(
+            vec![StaticBuildingModel {
+                class_name: "land_container_1bo".to_owned(),
+                door_count: 2,
+                anim_count: 2,
+                door_to_anim: vec![0, 1],
+                component_to_door,
+            }],
+            vec![],
+        );
+        idx.model_local_anchors.insert(
+            0,
+            vec![
+                (0, vec![[1.0, 1.0, 0.0]]),
+                (1, vec![[-1.0, 1.0, 0.0]]),
+            ],
+        );
+
+        let (model_idx, model) = idx
+            .get_model_by_class("Land_Container_1Bo_DE")
+            .expect("_DE suffix falls back to base model");
+        assert_eq!(model_idx, 0);
+        assert_eq!(model.door_count, 2);
+
+        // Exact ViewGeometry component match.
+        assert_eq!(
+            idx.resolve_model_door(model_idx, 3, [100.0, 0.0, 200.0], IDENTITY, None, None, None),
+            Some(1)
+        );
+        // Unmapped component resolves by transformed local door anchor near cursor hit.
+        assert_eq!(
+            idx.resolve_model_door(
+                model_idx,
+                5,
+                [100.0, 10.0, 200.0],
+                IDENTITY,
+                Some([99.1, 10.9, 200.0]),
+                None,
+                None,
+            ),
+            Some(1)
+        );
+        // Unmapped component without hit falls back modulo door_count and skips already-open leaf.
+        assert_eq!(
+            idx.resolve_model_door(
+                model_idx,
+                5,
+                [100.0, 10.0, 200.0],
+                IDENTITY,
+                None,
+                Some(true),
+                Some(&[false, true]),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            idx.animation_phases_for_model(model_idx, &[false, true]),
+            Some(vec![0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn resolve_multi_door_fallback_only_fires_when_map_and_anchors_are_empty() {
+        let oid = 0x8009_0000_0000_0099u64;
+        let mut idx = StaticBuildingDoorIndex::from_parts(
+            vec![StaticBuildingModel {
+                class_name: "land_multi_no_geo".to_owned(),
+                door_count: 3,
+                anim_count: 3,
+                door_to_anim: vec![0, 1, 2],
+                component_to_door: HashMap::new(),
+            }],
+            vec![StaticBuildingInstance {
+                object_id: oid,
+                position: [200.0, 10.0, 200.0],
+                model_idx: 0,
+            }],
+        );
+        // Component 4 % 3 == 1.
+        let (_, _, d) = idx
+            .resolve_multi_door_fallback(oid, 4, Some(true), Some(&[false, false, false]))
+            .expect("multi-door fallback when map and anchors empty");
+        assert_eq!(d, 1);
+
+        // If door 1 is already open and want_open == Some(true), prefer door 0 (!= want_open).
+        let (_, _, d_alt) = idx
+            .resolve_multi_door_fallback(oid, 4, Some(true), Some(&[false, true, false]))
+            .expect("multi-door fallback prefers closed door");
+        assert_eq!(d_alt, 0);
+
+        // Once anchors are populated, fallback must yield to anchor-based resolution.
+        idx.anchors.insert((oid, 0), vec![[200.0, 11.0, 200.0]]);
+        assert!(
+            idx.resolve_multi_door_fallback(oid, 4, Some(true), None)
+                .is_none()
         );
     }
 }

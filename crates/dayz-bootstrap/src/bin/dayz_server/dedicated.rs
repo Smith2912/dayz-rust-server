@@ -322,7 +322,7 @@ pub(super) fn build_a2s_info_bytes(
         environment: b'w',
         password_protected: cfg.passworded(),
         secure: steam_secure,
-        version: "1.30.164446".to_owned(),
+        version: "1.30.164484".to_owned(),
         extra: Some(dayz_query::Extra {
             game_port: Some(cfg.game_port()),
             steam_id,
@@ -699,7 +699,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                 advertise: args.steam_public,
                 password_protected: cfg.passworded(),
                 tags: "",
-                version: "1.30.164446",
+                version: "1.30.164484",
             },
         )?;
         Some(gs)
@@ -800,6 +800,15 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         args.world_size,
     )?;
     stage4.set_synthetic_peers(usize::from(args.synthetic_peers));
+    if let Some(be_max_ping) = cfg.be_server_config().max_ping
+        && be_max_ping > 0
+    {
+        stage4.max_ping_ms = if stage4.max_ping_ms == 0 {
+            be_max_ping
+        } else {
+            stage4.max_ping_ms.min(be_max_ping)
+        };
+    }
     if cfg.verify_signatures() > 0
         && stage4.pbo_engine.as_ref().is_none_or(|engine| {
             engine.catalog().is_empty() || engine.policy().allowed_bikeys.is_empty()
@@ -822,6 +831,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         .shard_id
         .clone()
         .unwrap_or_else(|| cfg.instance_id().to_string());
+    server.input_mut().set_server_password(cfg.password());
     server.input_mut().set_player_login_meta(PlayerLoginServerMeta {
         hostname: cfg.hostname().to_owned(),
         shard_id,
@@ -838,7 +848,15 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| cfg.be_server_config().rcon_password.clone());
     let rcon_port = args.rcon_port.unwrap_or(cfg.be_server_config().rcon_port);
     let rcon_ip = cfg.be_server_config().rcon_ip;
-    let rcon_cfg = BeRconConfig::new(rcon_password);
+    let mut rcon_cfg = BeRconConfig::new(rcon_password);
+    if cfg.be_server_config().restrict_rcon {
+        let allowed_ip = if rcon_ip.is_unspecified() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            rcon_ip
+        };
+        rcon_cfg.allowed_ips = vec![allowed_ip];
+    }
     let mut rcon = if rcon_cfg.is_enabled() && rcon_port > 0 {
         Some(BeRconUdpEndpoint::bind(
             SocketAddr::new(rcon_ip, rcon_port),
@@ -1178,7 +1196,7 @@ pub(super) fn run_dedicated(args: RunCliArgs) -> Result<(), Box<dyn Error>> {
                     &journal,
                 );
             }
-            stage4.process_von_udp_queue(&von_bridge, &journal);
+            stage4.process_von_udp_queue(server.input_mut(), &von_bridge, &journal);
             von_bridge.borrow_mut().flush_tx();
             stage4.tick_world(server.input_mut(), tick_ms, &journal);
             if let Some(endpoint) = rcon.as_mut() {

@@ -22,6 +22,7 @@ pub enum DynamicEventKind {
     Train,
     PoliceCar,
     ContaminatedZone,
+    Planks,
 }
 
 impl DynamicEventKind {
@@ -37,6 +38,8 @@ impl DynamicEventKind {
             Some(Self::PoliceCar)
         } else if name.contains("contaminated") || name.contains("artillery") {
             Some(Self::ContaminatedZone)
+        } else if name.contains("itemplanks") {
+            Some(Self::Planks)
         } else {
             None
         }
@@ -91,6 +94,8 @@ pub struct EventChanges {
     pub loot: Vec<NetId>,
     pub removed: Vec<NetId>,
     pub warnings: Vec<[f32; 3]>,
+    pub heli_crashes: Vec<[f32; 3]>,
+    pub contaminations: Vec<[f32; 3]>,
     pub changed: bool,
 }
 
@@ -188,7 +193,7 @@ impl EventScheduler {
                     pos[1] = h;
                 }
                 let Ok(nid) = world.spawn_world_object(
-                    object(&area.class, pos, 0., EntityKind::StaticObject),
+                    object(&area.class, pos, 0., EntityKind::Building),
                     now,
                 ) else {
                     continue;
@@ -251,12 +256,15 @@ impl EventScheduler {
             if now >= e.impact_ms
                 && let Some(class) = e.pending_shape.as_ref()
                 && let Ok(id) = world.spawn_world_object(
-                    object(class, e.position, 0., EntityKind::StaticObject),
+                    object(class, e.position, 0., EntityKind::Building),
                     now,
                 )
             {
                 e.entity_net_ids.push(id);
                 e.pending_shape = None;
+                if e.kind == DynamicEventKind::ContaminatedZone {
+                    changes.contaminations.push(e.position);
+                }
                 changes.changed = true;
             }
             true
@@ -472,11 +480,22 @@ impl EventSpawn<'_> {
                 &m.class,
                 center,
                 yaw + m.angle_deg.to_radians(),
-                EntityKind::StaticObject,
+                if kind == DynamicEventKind::Planks {
+                    EntityKind::Item
+                } else {
+                    EntityKind::Building
+                },
             );
             let Ok(anchor) = self.world.spawn_world_object(spec, now) else {
                 continue;
             };
+            if event.entity_net_ids.is_empty() {
+                match kind {
+                    DynamicEventKind::HeliCrash => self.changes.heli_crashes.push(pos),
+                    DynamicEventKind::ContaminatedZone => self.changes.contaminations.push(pos),
+                    _ => {}
+                }
+            }
             event.entity_net_ids.push(anchor);
             if gas || m.loot_max == 0 || m.loot_max < m.loot_min {
                 continue;

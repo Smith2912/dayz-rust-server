@@ -327,7 +327,7 @@ impl CreatureAgent {
     }
 
     /// Replicated `infected.agr` `MovementSpeed` (`0.0..=3.0`, `ZombieBase.c:56`):
-    /// `0.0 = idle`, `1.0 = walk`, `2.0 = jog`, `3.0 = sprint/chase`.
+    /// `0.0 = idle`, `1.0 = walk (1.5 m/s)`, `2.0 = jog (2.9 m/s)`, `3.0 = sprint (8.9 m/s)`.
     #[inline]
     pub fn anim_speed(&self) -> f32 {
         if !self.alive || matches!(self.brain, AiBrainState::Idle | AiBrainState::Dead) {
@@ -340,6 +340,15 @@ impl CreatureAgent {
         };
         if h_speed <= 0.1 {
             return 0.0;
+        }
+        if self.kind == CreatureKind::Infected {
+            return if h_speed <= 1.5 {
+                h_speed / 1.5
+            } else if h_speed <= 2.9 {
+                1.0 + (h_speed - 1.5) / (2.9 - 1.5)
+            } else {
+                (2.0 + (h_speed - 2.9) / (8.9 - 2.9)).min(3.0)
+            };
         }
         match self.brain {
             AiBrainState::Idle | AiBrainState::Dead => 0.0,
@@ -1987,6 +1996,7 @@ fn update_single_actual_speed_ema(agent: &mut CreatureAgent, px: f32, pz: f32, i
         let instant = disp * inv_dt;
         match agent.actual_speed_mps {
             Some(prev) if instant <= 0.05 && prev < 0.4 => 0.0,
+            Some(prev) if instant >= prev => prev * 0.20 + instant * 0.80,
             Some(prev) => prev * 0.65 + instant * 0.35,
             None => instant,
         }
@@ -2203,10 +2213,11 @@ fn resolve_detour_step(
     navmesh: Option<&DetourNavMesh>,
     closed_doors: &[[f32; 3]],
     open_doors: &[[f32; 3]],
+    base_yaw_override: Option<f32>,
 ) {
     let speed =
         (agent.velocity[0] * agent.velocity[0] + agent.velocity[2] * agent.velocity[2]).sqrt();
-    let base_yaw = agent.velocity[0].atan2(agent.velocity[2]);
+    let base_yaw = base_yaw_override.unwrap_or_else(|| agent.velocity[0].atan2(agent.velocity[2]));
     let mut best_sq = moved_sq;
     let mut best_pos = (*next_x, *next_z);
     let mut best_y = *resolved_y;
@@ -2303,9 +2314,20 @@ fn resolve_detour_step(
         *next_z = best_pos.1;
         *resolved_y = best_y;
         *hit_wall = !best_clear;
-        agent.yaw_radians = best_yaw;
-        let (bs, bc) = best_yaw.sin_cos();
-        agent.velocity = [bs * speed, 0.0, bc * speed];
+        steer_yaw(agent, best_yaw, 5.5, dt_secs);
+        let (bs, bc) = agent.facing_xz();
+        let out_speed = if agent.kind == CreatureKind::Infected {
+            let err = wrap_angle_diff(agent.yaw_radians, best_yaw).abs();
+            if err > 0.785 {
+                let s = (1.0 - (err - 0.785) / (1.832_595_7 - 0.785)).clamp(0.0, 1.0);
+                speed * s
+            } else {
+                speed
+            }
+        } else {
+            speed
+        };
+        agent.velocity = [bs * out_speed, 0.0, bc * out_speed];
         agent.detour_sign = win_sign;
         agent.detour_timer_secs = 1.5;
     } else if moved_sq < min_step * min_step {
@@ -2375,12 +2397,14 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
         return;
     }
 
-    let mesh_visible = |a: [f32; 3], b: [f32; 3]| {
+    let mesh_visible = |a: [f32; 3], b: [f32; 3], target_h: f32, dy_abs: f32| {
         if !HAS_WORLD_GEO {
             return true;
         }
         !static_colliders.is_some_and(|sc| {
-            sc.mesh_occludes([a[0], a[1] + 1.2, a[2]], [b[0], b[1] + 1.2, b[2]])
+            sc.mesh_occludes([a[0], a[1] + 1.2, a[2]], [b[0], b[1] + target_h, b[2]])
+                || (dy_abs > 0.5
+                    && sc.mesh_occludes([a[0], a[1] + 0.5, a[2]], [b[0], b[1] + 0.5, b[2]]))
         })
     };
 
@@ -2407,13 +2431,14 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                     let dist = dist_sq.sqrt();
                     let (fx, fz) = agent.facing_xz();
                     let in_front = (dx * fx + dz * fz) >= dist * 65.0_f32.to_radians().cos();
+                    let target_h = perception.target_los_height(pending_pid);
                     let melee_los_clear = in_front
                         && (!HAS_WORLD_GEO
                             || (!static_colliders.is_some_and(|sc| {
                                 sc.features
                                     .barrier_crossed(agent.position, target_pos)
                                     .is_some()
-                            }) && mesh_visible(agent.position, target_pos)
+                            }) && mesh_visible(agent.position, target_pos, target_h, dy_abs)
                                 && match navmesh {
                                     Some(nm) => nm.is_walkable_segment_clear(
                                         agent.position,
@@ -2428,7 +2453,11 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                                                 agent.position[1] + 1.2,
                                                 agent.position[2],
                                             ],
-                                            [target_pos[0], target_pos[1] + 1.2, target_pos[2]],
+                                            [
+                                                target_pos[0],
+                                                target_pos[1] + target_h,
+                                                target_pos[2],
+                                            ],
                                         )
                                     }),
                                 }));
@@ -2448,6 +2477,7 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
     }
 
     let mut following_nav_path = false;
+    let mut detour_base_yaw: Option<f32> = None;
     if let Some(Goal {
         player,
         position: target_pos,
@@ -2484,9 +2514,10 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                 });
             let in_melee_range =
                 player.is_some() && !barrier && dist_sq <= atk_range_sq && dy_abs <= 1.8;
+            let target_h = player.map_or(1.2, |pid| perception.target_los_height(pid));
             let melee_los_clear = in_melee_range
                 && (!HAS_WORLD_GEO
-                    || (mesh_visible(agent.position, target_pos)
+                    || (mesh_visible(agent.position, target_pos, target_h, dy_abs)
                         && match navmesh {
                             Some(nm) => nm.is_walkable_segment_clear(
                                 agent.position,
@@ -2497,7 +2528,7 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                             None => !static_colliders.is_some_and(|sc| {
                                 sc.segment_intersects_static(
                                     [agent.position[0], agent.position[1] + 1.2, agent.position[2]],
-                                    [target_pos[0], target_pos[1] + 1.2, target_pos[2]],
+                                    [target_pos[0], target_pos[1] + target_h, target_pos[2]],
                                 )
                             }),
                         }));
@@ -2632,22 +2663,36 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                 } else {
                     (dx, dz, direct_dist)
                 };
-                let halted_at_closed_door = HAS_WORLD_GEO
+                let final_nav_wp = HAS_WORLD_GEO
                     && following_nav_path
-                    && !agent.path_reached_goal
-                    && agent.path_cursor + 1 >= agent.path_waypoints.len()
-                    && sdist < 0.85;
-                if halted_at_closed_door {
-                    steer_yaw(agent, fast_atan2(dx, dz), 5.5, dt_secs);
+                    && agent.path_cursor + 1 >= agent.path_waypoints.len();
+                let goal_off_nav_sq = (target_pos[0] - steer_target[0]).powi(2)
+                    + (target_pos[2] - steer_target[2]).powi(2);
+                let target_elevated_or_off_nav = !agent.path_reached_goal
+                    || (target_pos[1] - agent.position[1]).abs() > 1.35
+                    || goal_off_nav_sq > 0.75 * 0.75;
+                let halted_at_unreachable_edge =
+                    final_nav_wp && target_elevated_or_off_nav && sdist < 0.85;
+                if halted_at_unreachable_edge {
+                    steer_yaw(agent, fast_atan2(dx, dz), 3.6, dt_secs);
                     agent.velocity = [0.0, 0.0, 0.0];
                 } else {
-                    let target_speed = if player.is_none() {
+                    let mut target_speed = if player.is_none() {
                         agent.kind.jog_speed().min(direct_dist / dt_secs)
                     } else if direct_dist <= 10.0 {
                         agent.kind.chase_speed()
                     } else {
                         agent.kind.jog_speed()
                     };
+                    if agent.kind == CreatureKind::Infected && player.is_some() {
+                        if direct_dist < 3.2 {
+                            let t = ((direct_dist - atk_range) / (3.2 - atk_range)).clamp(0.0, 1.0);
+                            target_speed = 2.2 + t * (target_speed - 2.2);
+                        }
+                        if final_nav_wp && target_elevated_or_off_nav {
+                            target_speed = target_speed.min(sdist / dt_secs.max(0.01));
+                        }
+                    }
                     let cur_speed_sq = agent.velocity[0] * agent.velocity[0]
                         + agent.velocity[2] * agent.velocity[2];
                     let max_delta = 12.0 * dt_secs;
@@ -2668,9 +2713,31 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                         }
                     };
                     let move_yaw = fast_atan2(sdx, sdz);
-                    steer_yaw(agent, move_yaw, 5.5, dt_secs);
-                    let inv_sdist = speed / sdist;
-                    agent.velocity = [sdx * inv_sdist, 0.0, sdz * inv_sdist];
+                    detour_base_yaw = Some(move_yaw);
+                    if agent.kind == CreatureKind::Infected {
+                        steer_yaw(agent, move_yaw, 5.0, dt_secs);
+                        let angle_err = wrap_angle_diff(agent.yaw_radians, move_yaw).abs();
+                        let min_align = if agent.brain == AiBrainState::Chase {
+                            0.30
+                        } else {
+                            0.0
+                        };
+                        let align = if angle_err <= 0.436_332_3 {
+                            1.0
+                        } else if angle_err >= 1.308_996_9 {
+                            min_align
+                        } else {
+                            1.0 - (1.0 - min_align) * (angle_err - 0.436_332_3)
+                                / (1.308_996_9 - 0.436_332_3)
+                        };
+                        let fwd_speed = speed * align;
+                        let (fx, fz) = agent.facing_xz();
+                        agent.velocity = [fx * fwd_speed, 0.0, fz * fwd_speed];
+                    } else {
+                        steer_yaw(agent, move_yaw, 5.5, dt_secs);
+                        let inv_sdist = speed / sdist;
+                        agent.velocity = [sdx * inv_sdist, 0.0, sdz * inv_sdist];
+                    }
                 }
             }
         }
@@ -2769,6 +2836,7 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                     None,
                     &[],
                     &[],
+                    detour_base_yaw,
                 );
                 if agent.velocity[0] != 0.0 || agent.velocity[2] != 0.0 {
                     let actual_dx = next_x - old_x;
@@ -2829,6 +2897,7 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
                     navmesh,
                     closed_doors,
                     open_doors,
+                    detour_base_yaw,
                 );
             }
             let _ = hit_wall;
@@ -2970,10 +3039,10 @@ mod tests {
         if wander.brain == AiBrainState::Wander {
             let v = wander.velocity[0].hypot(wander.velocity[2]);
             assert!((v - 1.5).abs() < 1e-4);
-            assert_eq!(wander.anim_speed(), 1.0);
+            assert!((0.3..=1.0).contains(&wander.anim_speed()));
         }
 
-        // Distant player (20m away) -> jog (~3.15 m/s -> anim Speed 2.0) after smooth accel ramp
+        // Distant player (20m away) -> jog (~3.15 m/s -> anim Speed ~2.04 matching movementSpeedMapping) after smooth accel ramp
         let wpos = wander.position;
         // This test isolates acceleration. Put the target in the visual cone.
         world.agents[0].yaw_radians = std::f32::consts::FRAC_PI_2;
@@ -2993,10 +3062,10 @@ mod tests {
         assert_eq!(jog.brain, AiBrainState::Chase);
         let v_jog = jog.velocity[0].hypot(jog.velocity[2]);
         assert!((v_jog - 3.15).abs() < 1e-3);
-        assert_eq!(jog.anim_speed(), 2.0);
+        assert!((1.9..=2.1).contains(&jog.anim_speed()));
 
-        // Close player -> sprint (4.4 m/s -> anim Speed 3.0) after accel ramp
-        for _ in 0..6 {
+        // Close player -> sprint (4.4 m/s -> anim Speed 2.25 matching movementSpeedMapping) after accel ramp
+        for _ in 0..14 {
             let cur_pos = world.agent(id).unwrap().position;
             world.step_ai(
                 0.05,
@@ -3012,7 +3081,7 @@ mod tests {
         let sprint = world.agent(id).unwrap();
         let v_sprint = sprint.velocity[0].hypot(sprint.velocity[2]);
         assert!((v_sprint - 4.4).abs() < 1e-3);
-        assert_eq!(sprint.anim_speed(), 3.0);
+        assert!((sprint.anim_speed() - 2.25).abs() < 0.05);
     }
 
     #[test]
@@ -3701,7 +3770,11 @@ mod tests {
         for _ in 0..10 {
             world.step_ai(0.05, &target, None, None);
         }
-        assert_eq!(world.agent(id).unwrap().anim_speed(), 3.0);
+        let pre_speed = world.agent(id).unwrap().anim_speed();
+        assert!(
+            (2.0..=2.3).contains(&pre_speed),
+            "unexpected pre-nudge anim_speed={pre_speed}"
+        );
         // Spawn a second infected right in front at +0.15m so apply_infected_separation nudges backward for 1 tick.
         let id2 = world
             .spawn_agent(
@@ -3715,7 +3788,7 @@ mod tests {
         world.step_ai(0.05, &target, None, None);
         let _ = id2;
         assert!(
-            world.agent(id).unwrap().anim_speed() >= 2.0,
+            world.agent(id).unwrap().anim_speed() >= 1.8,
             "EMA speed smoothing must prevent single-tick nudge from twitching anim_speed down to 1.0 or 0.0: actual={:?}",
             world.agent(id).unwrap().actual_speed_mps
         );
@@ -4378,5 +4451,191 @@ mod tests {
                 "Z-sweep EMA mismatch on agent #{idx}"
             );
         }
+    }
+
+    #[test]
+    fn elevated_off_navmesh_target_halts_smoothly_without_yaw_spazzing() {
+        use crate::navmesh::{POLY_FLAG_WALK, tests::{SyntheticTileSpec, build_synthetic_nm}};
+
+        // Navmesh covers x=[0..10], z=[0..10] at y=5.0. Player stands off-navmesh / elevated (e.g. car roof at x=12.2, y=6.8).
+        let verts = [
+            [0.0, 5.0, 0.0],
+            [10.0, 5.0, 0.0],
+            [10.0, 5.0, 10.0],
+            [0.0, 5.0, 10.0],
+        ];
+        let p0 = ([0, 3, 2, 1, 0, 0], [0; 6], POLY_FLAG_WALK, 4, POLY_AREA_GROUND);
+        let nm_bytes = build_synthetic_nm(
+            2,
+            2,
+            50.0,
+            &[SyntheticTileSpec {
+                tx: 0,
+                ty: 0,
+                layer: 0,
+                verts: &verts,
+                polys: &[p0],
+            }],
+        );
+        let nav = Arc::new(DetourNavMesh::from_bytes(nm_bytes).unwrap());
+
+        let mut world = CreatureAiWorld::new(8);
+        world.set_navmesh(nav);
+        let id = world
+            .spawn_agent(CreatureKind::Infected, "ZmbM_PatrolNormal_Autumn", [6.0, 5.0, 5.0], 10.0, None)
+            .unwrap();
+        let target = [AiPlayerTarget {
+            player_id: 1,
+            position: [12.2, 6.8, 5.0],
+            noise_radius: 20.0,
+        }];
+
+        let mut prev_yaw = world.agent(id).unwrap().yaw_radians;
+        for _ in 0..45 {
+            world.step_ai(0.05, &target, None, None);
+            let a = world.agent(id).unwrap();
+            let dyaw_deg = wrap_angle_diff(prev_yaw, a.yaw_radians).abs().to_degrees();
+            assert!(
+                dyaw_deg <= 15.0,
+                "yaw must rotate smoothly without snapping ({dyaw_deg} deg)"
+            );
+            prev_yaw = a.yaw_radians;
+        }
+
+        // Settled at the navmesh edge facing player: anim_speed stays 0.0 with no idle/sprint oscillation.
+        for _ in 0..10 {
+            world.step_ai(0.05, &target, None, None);
+            let a = world.agent(id).unwrap();
+            assert_eq!(a.anim_speed(), 0.0, "halted edge infected must not flicker anim_speed");
+            assert_eq!(a.velocity, [0.0, 0.0, 0.0]);
+            let dyaw_deg = wrap_angle_diff(prev_yaw, a.yaw_radians).abs().to_degrees();
+            assert!(dyaw_deg <= 15.0, "settled yaw must not snap ({dyaw_deg} deg)");
+            prev_yaw = a.yaw_radians;
+        }
+    }
+
+    #[test]
+    fn infected_chase_velocity_aligns_with_facing_yaw_and_decelerates_in_slow_radius() {
+        let mut world = CreatureAiWorld::new(8);
+        let id = world
+            .spawn_agent(CreatureKind::Infected, "ZmbM_PatrolNormal_Autumn", [100.0, 0.0, 100.0], 10.0, None)
+            .unwrap();
+        // Force initial facing West (-X) while target is directly East (+X) — 180 deg turn required.
+        world.agents[0].yaw_radians = 3.0 * std::f32::consts::FRAC_PI_2;
+        let _ = world.apply_damage_with_attacker(id, 1.0, Some(1));
+        world.agents[0].stagger_timer_secs = 0.0;
+
+        let target = [AiPlayerTarget {
+            player_id: 1,
+            position: [110.0, 0.0, 100.0],
+            noise_radius: 20.0,
+        }];
+        for _ in 0..30 {
+            world.step_ai(0.05, &target, None, None);
+            let a = world.agent(id).unwrap();
+            let h_speed = a.velocity[0].hypot(a.velocity[2]);
+            if h_speed > 0.01 {
+                let (fx, fz) = a.yaw_radians.sin_cos();
+                let dot = (a.velocity[0] * fx + a.velocity[2] * fz) / h_speed;
+                assert!(dot >= 0.99, "infected velocity must align with facing_xz (dot={dot})");
+            }
+        }
+
+        // Inside vanilla slowRadius = 3.2 m (at 2.0 m from target): speed tapers well below 4.4 m/s.
+        let near_world_idx = 0usize;
+        world.agents[near_world_idx].position = [108.0, 0.0, 100.0];
+        world.agents[near_world_idx].yaw_radians = std::f32::consts::FRAC_PI_2;
+        world.agents[near_world_idx].velocity = [4.4, 0.0, 0.0];
+        for _ in 0..6 {
+            let cur_x = world.agents[near_world_idx].position[0];
+            world.step_ai(
+                0.05,
+                &[AiPlayerTarget {
+                    player_id: 1,
+                    position: [cur_x + 2.0, 0.0, 100.0],
+                    noise_radius: 20.0,
+                }],
+                None,
+                None,
+            );
+        }
+        let slow_agent = world.agent(id).unwrap();
+        let slow_speed = slow_agent.velocity[0].hypot(slow_agent.velocity[2]);
+        assert!(
+            slow_speed < 3.4,
+            "expected slowRadius=3.2m taper below 3.4 m/s at 2.0m distance, got {slow_speed}"
+        );
+    }
+
+    #[test]
+    fn infected_melee_los_respects_stance_visibility_behind_low_cover() {
+        let mut world = CreatureAiWorld::new(4);
+        let z_pos = [100.0, 0.0, 101.3];
+        let p_pos = [100.0, 0.0, 100.0];
+        let id = world
+            .spawn_agent(
+                CreatureKind::Infected,
+                "ZmbM_PatrolNormal_Autumn",
+                z_pos,
+                10.0,
+                None,
+            )
+            .unwrap();
+        // Low wall of height 1.05m between infected (z=101.3) and player (z=100.0).
+        // Erect ray (1.2m -> 1.2m) passes above 1.05m; crouch (1.2m -> 0.8m) and prone (1.2m -> 0.35m)
+        // intersect the cover near the player.
+        world.set_static_colliders(StaticBuildingColliderIndex::from_solid_boxes(vec![
+            crate::StaticBuildingCollider {
+                building_oid: 0x8009_0000_1111_2222,
+                min: [90.0, 0.0, 100.2],
+                max: [110.0, 1.05, 100.6],
+            },
+        ]));
+        let _ = world.apply_damage_with_attacker(id, 1.0, Some(1));
+        world.agents[0].stagger_timer_secs = 0.0;
+        world.agents[0].yaw_radians = std::f32::consts::PI; // facing -Z toward player
+        let target = [AiPlayerTarget {
+            player_id: 1,
+            position: p_pos,
+            noise_radius: 10.0,
+        }];
+
+        // Prone (visibility=0.15 -> 0.35m target height): blocked by 1.05m cover.
+        world.set_player_visibility([(1, 0.15)]);
+        for _ in 0..12 {
+            world.agents[0].position = z_pos;
+            let out = world.step_ai(0.05, &target, None, None);
+            assert!(
+                out.combat_hits.is_empty(),
+                "prone player behind 1.05m cover must not receive melee hit"
+            );
+        }
+
+        // Crouch (visibility=0.35 -> 0.8m target height): blocked by 1.05m cover.
+        world.set_player_visibility([(1, 0.35)]);
+        for _ in 0..12 {
+            world.agents[0].position = z_pos;
+            let out = world.step_ai(0.05, &target, None, None);
+            assert!(
+                out.combat_hits.is_empty(),
+                "crouched player behind 1.05m cover must not receive melee hit"
+            );
+        }
+
+        // Erect (visibility=0.65 -> 1.2m target height): clears 1.05m cover and lands hit.
+        world.set_player_visibility([(1, 0.65)]);
+        let mut landed = false;
+        for _ in 0..20 {
+            world.agents[0].position = z_pos;
+            let out = world.step_ai(0.05, &target, None, None);
+            if !out.combat_hits.is_empty() {
+                landed = true;
+                break;
+            }
+        }
+        assert!(
+            landed,
+            "erect player standing above 1.05m cover should be hittable"
+        );
     }
 }

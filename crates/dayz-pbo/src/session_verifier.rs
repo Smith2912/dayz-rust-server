@@ -480,7 +480,7 @@ impl PboSessionVerifier {
         if self.is_rejected() || matches!(self.state, PboSessionState::Idle) {
             return Err(PboSessionVerifierError::InvalidStateForAsk);
         }
-        if self.engine.catalog().get_by_name(file).is_none() {
+        if self.engine.catalog().get_by_name_or_virtual_path(file).is_none() {
             return Ok(self.fail_closed(
                 PBO_REJECT_MISSING_PBO,
                 format!("FileSignatureAsk target '{file}' not in server catalog"),

@@ -904,16 +904,28 @@ pub fn write_rstring(buf: &mut Vec<u8>, s: &str, fmt: u8) -> Result<(), WireErro
     }
 }
 
-/// Decode `RString` (`wire_type=5, 6`, unpooled literals; pooled index > 0 returns `UnsupportedFormat`).
+/// Decode `RString` (`wire_type=5, 6`), tolerating pooled indices (`pool_idx > 0` without inline literal).
 pub fn read_rstring(rd: &mut WireReader<'_>, fmt: u8) -> Result<String, WireError> {
+    read_rstring_pooled(rd, fmt, &[])
+}
+
+/// Decode `RString` with an optional string pool for compressed `fmt = 2 | 3` indices (`pool_idx > 0`).
+pub fn read_rstring_pooled(
+    rd: &mut WireReader<'_>,
+    fmt: u8,
+    pool: &[&str],
+) -> Result<String, WireError> {
     match fmt {
         0 => read_nul_terminated_utf8(rd),
         2 | 3 => {
             let pool_idx = rd.read_uleb128_u32()?;
-            if pool_idx != 0 {
-                return Err(WireError::UnsupportedFormat(fmt));
+            if pool_idx == 0 {
+                read_nul_terminated_utf8(rd)
+            } else if let Some(entry) = pool.get((pool_idx - 1) as usize) {
+                Ok((*entry).to_owned())
+            } else {
+                Ok(format!("<pool:{pool_idx}>"))
             }
-            read_nul_terminated_utf8(rd)
         }
         _ => Err(WireError::UnsupportedFormat(fmt)),
     }
@@ -1280,8 +1292,9 @@ const PLAYER_MAIN_INITIAL_STATE_PREFIX: [u8; 139] = {
 
 /// Encode `Human::initialState` (`Man(-1)`, bit 17) matching `DayZ_x64.exe!0x140AE41B0` /
 /// `0x140B17610` + `player_main.agr`: `144` header zero bits + `958`-bit `44`-variable table +
-/// `6` zero bits + `position` (at bit `1108`) + unit `quat` (at bit `1204`) + `20` zero bits
-/// (`1352` bits = `169` bytes).
+/// `6` zero bits + `position` (at bit `1108`) + unit `quat` (at bit `1204`) + `20`-bit Human tail
+/// (`16`-bit instance id `0` + `3` zero flags + bit `1351 = 1` for
+/// `HumanItemAccessor::EnableAutoAnimInstUpdateOnHandsChange(true)`) (`1352` bits = `169` bytes).
 pub fn encode_dayz_player_initial_state_array(position: [f32; 3], quat: [f32; 4]) -> [u8; 169] {
     let payload = pack_pos_quat_payload(position, quat);
     let mut out = [0u8; 169];
@@ -1291,6 +1304,8 @@ pub fn encode_dayz_player_initial_state_array(position: [f32; 3], quat: [f32; 4]
         out[138 + i] |= b >> 4;
         out[139 + i] |= b << 4;
     }
+    // Bit 1351 (MSB-first byte 168 LSB): EnableAutoAnimInstUpdateOnHandsChange = true.
+    out[168] |= 0x01;
     out
 }
 
@@ -1349,6 +1364,33 @@ fn normalize_quat_or_identity(quat: [f32; 4]) -> [f32; 4] {
     } else {
         [0.0, 0.0, 0.0, 1.0]
     }
+}
+
+/// Exact inverse of [`quat_from_matrix3`] mapping `[x, y, z, w]` to a 3x3 rotation matrix.
+#[inline]
+pub fn matrix3_from_quat(quat: [f32; 4]) -> [f32; 9] {
+    let len_sq = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+    let [x, y, z, w] =
+        if quat.iter().all(|c| c.is_finite()) && len_sq > 1e-12 && len_sq.is_finite() {
+            let inv = 1.0 / len_sq.sqrt();
+            [quat[0] * inv, quat[1] * inv, quat[2] * inv, quat[3] * inv]
+        } else {
+            return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        };
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    [
+        1.0 - 2.0 * (yy + zz),
+        2.0 * (xy + wz),
+        2.0 * (xz - wy),
+        2.0 * (xy - wz),
+        1.0 - 2.0 * (xx + zz),
+        2.0 * (yz + wx),
+        2.0 * (xz + wy),
+        2.0 * (yz - wx),
+        1.0 - 2.0 * (xx + yy),
+    ]
 }
 
 #[inline]
@@ -2659,6 +2701,10 @@ pub const ROADFLARE_NET_SYNC_VAR_COUNT: usize = 23;
 pub const CHEMLIGHT_NET_SYNC_VAR_COUNT: usize = 23;
 /// Total registered NetSync variables for `Heatpack` (`EnergyManager=true`, `CanHaveTemperature=true`, `HasQuantity=false`).
 pub const HEATPACK_NET_SYNC_VAR_COUNT: usize = 23;
+/// Total registered NetSync variables for `Barrel_ColorBase` (`Container_Base` + `m_IsTakeable` bit `4`, `m_Openable.m_IsOpened` bit `6`).
+pub const BARREL_NET_SYNC_VAR_COUNT: usize = 22;
+/// Total registered NetSync variables for `BarrelHoles_ColorBase` (`FireplaceBase` + `m_IsTakeable` bit `4`, `m_Openable.m_IsOpened` bit `12`).
+pub const BARREL_HOLES_NET_SYNC_VAR_COUNT: usize = 29;
 /// Total registered NetSync variables for no-quantity `EnergyManager` items (`Flashlight`, `PersonalRadio`, `Headtorch`).
 pub const ENERGY_ITEM_NO_QTY_NET_SYNC_VAR_COUNT: usize = 21;
 
@@ -2955,7 +3001,38 @@ pub fn encode_fence_script_sync(
     w.finish()
 }
 
-/// Shared `[Bools | Ints | Floats]` encoder for energy items with `m_EM.m_IsSwichedOn` (0),
+fn encode_openable_container_sync(
+    var_count: usize,
+    takeable_bit: usize,
+    opened_bit: usize,
+    is_opened: bool,
+    is_takeable: bool,
+) -> Vec<u8> {
+    let mut w = MsbBitWriter::with_capacity_bytes(6);
+    for bit_idx in 0..var_count {
+        let dirty = bit_idx == takeable_bit || bit_idx == opened_bit;
+        w.write_bits_msb(u32::from(dirty), 1);
+    }
+    w.write_bits_msb(u32::from(is_takeable), 1);
+    w.write_bits_msb(u32::from(is_opened), 1);
+    w.finish()
+}
+
+/// Encode `Barrel_ColorBase` `[Bools]` (`m_IsTakeable` bit `4`, `m_Openable.m_IsOpened` bit `6` of `22`).
+pub fn encode_barrel_script_sync(is_opened: bool, is_takeable: bool) -> Vec<u8> {
+    encode_openable_container_sync(BARREL_NET_SYNC_VAR_COUNT, 4, 6, is_opened, is_takeable)
+}
+
+/// Encode `BarrelHoles_ColorBase` `[Bools]` (`m_IsTakeable` bit `4`, `m_Openable.m_IsOpened` bit `12` of `29`).
+pub fn encode_barrel_holes_script_sync(is_opened: bool, is_takeable: bool) -> Vec<u8> {
+    encode_openable_container_sync(
+        BARREL_HOLES_NET_SYNC_VAR_COUNT,
+        4,
+        12,
+        is_opened,
+        is_takeable,
+    )
+}
 /// `m_EM.m_CanWork` (1), 1 int state (18), `m_EM.m_Energy` (19), and `m_VarQuantity` (20).
 fn encode_quantized_energy_item_sync(
     total_vars: usize,
@@ -3420,8 +3497,9 @@ impl ParamsWriter {
         }
     }
 
+    /// Encode an Enforce Script `bool` via `Serializer::Write` -> `WriteInt` (`DayZ_x64.exe!0x1402634e0` / `0x140b428f0` -> `0x140981c40`, fixint `0x00`/`0x01`).
     pub fn write_bool(&mut self, v: bool) {
-        self.buf.push(if v { 0xC3 } else { 0xC2 });
+        self.buf.push(u8::from(v));
     }
 
     pub fn write_float(&mut self, v: f32) -> Result<(), WireError> {
@@ -3552,6 +3630,23 @@ impl ParamsWriter {
         }
         Ok(())
     }
+
+    /// Write an Enforce Script `vector` (`float[3]`) with its retail `WriteStaticArray`
+    /// length prefix (`0x83`) before `0xDA` (`DayZ_x64.exe!0x140263290`).
+    pub fn write_script_vec3(&mut self, v: [f32; 3]) -> Result<(), WireError> {
+        self.write_uint(3);
+        self.write_vec3(v)
+    }
+
+    /// Write an Enforce Script static `float[4]` array with its retail `WriteStaticArray`
+    /// length prefix (`0x84`) before the 4 scalar floats (`DayZ_x64.exe!0x140263290`).
+    pub fn write_script_float4(&mut self, v: [f32; 4]) -> Result<(), WireError> {
+        self.write_uint(4);
+        for c in v {
+            self.write_float(c)?;
+        }
+        Ok(())
+    }
 }
 
 /// Enforce `ParamsReadContext` / `Serializer` binary decoder (`SRV 0x1408D1130..0x1408D1900`).
@@ -3606,10 +3701,15 @@ impl<'a> ParamsReader<'a> {
         }
     }
 
+    /// Decode an Enforce Script `bool` via `Serializer::Read` -> `ReadInt` (`DayZ_x64.exe!0x14025f060` / `0x140b42360`),
+    /// accepting retail fixint `0x00`/`0x01`, signed integer tags, and legacy MsgPack `0xC2`/`0xC3`.
     pub fn read_bool(&mut self) -> Result<bool, WireError> {
         match self.rd.read_u8()? {
-            0xC2 => Ok(false),
-            0xC3 => Ok(true),
+            0x00 | 0xC2 => Ok(false),
+            0x01 | 0xC3 => Ok(true),
+            tag @ (0x02..=0x7F | 0xE0..=0xFF | 0xD0..=0xD2) => {
+                self.read_signed_by_tag(tag).map(|v| v != 0)
+            }
             other => Err(WireError::UnsupportedFormat(other)),
         }
     }
@@ -3767,6 +3867,24 @@ impl<'a> ParamsReader<'a> {
             };
         }
         Ok(out)
+    }
+
+    /// Read an Enforce Script static `float[4]` array (`DayZ_x64.exe!0x14025ed80`),
+    /// consuming the retail `0x84` element-count prefix when present while remaining
+    /// compatible with legacy headerless fixtures.
+    pub fn read_script_float4(&mut self) -> Result<[f32; 4], WireError> {
+        if matches!(self.peek_u8(), Some(0x80..=0x8F | 0xD7..=0xD9)) {
+            let count = self.read_uint()?;
+            if count != 4 {
+                return Err(WireError::InvalidCount(count as usize));
+            }
+        }
+        Ok([
+            self.read_float()?,
+            self.read_float()?,
+            self.read_float()?,
+            self.read_float()?,
+        ])
     }
 }
 
@@ -4265,6 +4383,35 @@ mod tests {
         // 0x83 followed by non-0xDA tag rejects cleanly
         let mut bad = ParamsReader::new(&[0x83, 0xC7]);
         assert_eq!(bad.read_vec3(), Err(WireError::UnsupportedFormat(0xC7)));
+
+        // Retail static-array script vec3 (0x83 + 0xDA) and float[4] (0x84 + 4 floats)
+        let mut script_pw = ParamsWriter::new();
+        script_pw.write_script_vec3([123.5, 4.25, 456.75]).unwrap();
+        script_pw.write_script_float4([0.0, 0.5, 0.0, 0.8660254]).unwrap();
+        let script_bytes = script_pw.into_bytes();
+        assert_eq!(script_bytes[0], 0x83);
+        assert_eq!(script_bytes[1], 0xDA);
+        assert!(script_bytes.contains(&0x84));
+
+        let mut script_rd = ParamsReader::new(&script_bytes);
+        let sv = script_rd.read_vec3().unwrap();
+        assert!((sv[0] - 123.5).abs() < 1e-4);
+        assert!((sv[1] - 4.25).abs() < 1e-4);
+        assert!((sv[2] - 456.75).abs() < 1e-4);
+        let sq = script_rd.read_script_float4().unwrap();
+        assert!((sq[1] - 0.5).abs() < 1e-4);
+        assert!((sq[3] - 0.8660254).abs() < 1e-4);
+        assert!(script_rd.is_empty());
+
+        // Legacy headerless float[4] fixture still decodes cleanly
+        let mut legacy_pw = ParamsWriter::new();
+        for c in [0.0f32, 0.0, 0.0, 1.0] {
+            legacy_pw.write_float(c).unwrap();
+        }
+        let legacy_bytes = legacy_pw.into_bytes();
+        let mut legacy_rd = ParamsReader::new(&legacy_bytes);
+        assert_eq!(legacy_rd.read_script_float4().unwrap(), [0.0, 0.0, 0.0, 1.0]);
+        assert!(legacy_rd.is_empty());
     }
 
     #[test]
@@ -4977,5 +5124,93 @@ mod tests {
         }
         assert_eq!(pack_matrix3_fmt12(&[0.0; 9]).unwrap(), [0u8; 10]);
         assert!(pack_matrix3_fmt12(&[f32::NAN; 9]).is_err());
+    }
+
+    #[test]
+    fn params_writer_bool_uses_retail_fixint_and_reader_accepts_legacy_and_int() {
+        let mut pw = ParamsWriter::new();
+        pw.write_bool(false);
+        pw.write_bool(true);
+        assert_eq!(pw.as_bytes(), &[0x00, 0x01]);
+
+        let mut pr = ParamsReader::new(pw.as_bytes());
+        assert!(!pr.read_bool().unwrap());
+        assert!(pr.read_bool().unwrap());
+        assert!(pr.is_empty());
+
+        let mut legacy = ParamsReader::new(&[0xC2, 0xC3, 0x05, 0xD0, 0xFF]);
+        assert!(!legacy.read_bool().unwrap());
+        assert!(legacy.read_bool().unwrap());
+        assert!(legacy.read_bool().unwrap());
+        assert!(legacy.read_bool().unwrap());
+        assert!(legacy.is_empty());
+
+        let mut bad = ParamsReader::new(&[0xC7]);
+        assert_eq!(bad.read_bool(), Err(WireError::UnsupportedFormat(0xC7)));
+    }
+
+    #[test]
+    fn barrel_script_sync_sets_takeable_and_opened_bits() {
+        // 22-bit mask (4 and 6 set) + 2 bool values = 24 bits = 3 bytes exact.
+        // Bits: 0..22 -> byte 0: 00001010 (0x0A), byte 1: 0, byte 2: 000000 | takeable(0), opened(1) -> 0x01.
+        let open_bytes = encode_barrel_script_sync(true, false);
+        assert_eq!(open_bytes, vec![0x0A, 0x00, 0x01]);
+        let closed_bytes = encode_barrel_script_sync(false, true);
+        assert_eq!(closed_bytes, vec![0x0A, 0x00, 0x02]);
+
+        // 29-bit mask (4 and 12 set) + 2 bool values = 31 bits = 4 bytes.
+        // Byte 0: 0x08 (bit 4), Byte 1: 0x08 (bit 12), Byte 2: 0x00, Byte 3 top bits: 00000 + takeable, opened << 1.
+        let holes_open = encode_barrel_holes_script_sync(true, false);
+        assert_eq!(holes_open, vec![0x08, 0x08, 0x00, 0x02]);
+        let holes_closed = encode_barrel_holes_script_sync(false, true);
+        assert_eq!(holes_closed, vec![0x08, 0x08, 0x00, 0x04]);
+    }
+
+    #[test]
+    fn pooled_rstring_fmt2_and_fmt3_decode_from_pool_and_inline() {
+        let mut rd_inline = WireReader::new(b"\x00inline\x00");
+        assert_eq!(read_rstring(&mut rd_inline, 2).unwrap(), "inline");
+
+        let mut rd_pool = WireReader::new(b"\x02");
+        assert_eq!(
+            read_rstring_pooled(&mut rd_pool, 3, &["alpha", "beta"]).unwrap(),
+            "beta"
+        );
+
+        let mut rd_fallback = WireReader::new(b"\x04");
+        assert_eq!(read_rstring(&mut rd_fallback, 2).unwrap(), "<pool:4>");
+    }
+
+    #[test]
+    fn matrix3_from_quat_round_trips_unit_quaternions() {
+        let cases = [
+            [0.0f32, 0.0, 0.0, 1.0],
+            quat_from_yaw(std::f32::consts::FRAC_PI_2),
+            quat_from_yaw(-2.1),
+            [0.18257418, -0.36514837, 0.5477226, 0.73029673],
+        ];
+        for q in cases {
+            let m = matrix3_from_quat(q);
+            let q2 = quat_from_matrix3(&m);
+            let dot = (q[0] * q2[0] + q[1] * q2[1] + q[2] * q2[2] + q[3] * q2[3]).abs();
+            assert!((dot - 1.0).abs() < 1e-5, "q={q:?} m={m:?} q2={q2:?} dot={dot}");
+        }
+        assert_eq!(
+            matrix3_from_quat([0.0, 0.0, 0.0, 0.0]),
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn dayz_player_initial_state_enables_auto_anim_inst_update_bit() {
+        let pos = [8706.16f32, 6.91, 2411.05];
+        let quat = quat_from_yaw(0.75);
+        let init = encode_dayz_player_initial_state_array(pos, quat);
+        assert_eq!(init[168], 0x01);
+        let (dec_pos, dec_quat) = decode_dayz_player_initial_state(&init).unwrap();
+        assert_eq!(dec_pos, pos);
+        for (i, (&got, &want)) in dec_quat.iter().zip(quat.iter()).enumerate() {
+            assert!((got - want).abs() < 1e-6, "quat[{i}]={got} vs {want}");
+        }
     }
 }

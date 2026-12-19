@@ -74,6 +74,157 @@ pub struct SpawnableItemGroup {
     pub chance: f32,
     pub preset: Option<String>,
     pub items: Vec<SpawnableItemChance>,
+    has_explicit_chance: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RandomPresetsConfig {
+    cargo: FxHashMap<String, (f32, Vec<SpawnableItemChance>)>,
+    attachments: FxHashMap<String, (f32, Vec<SpawnableItemChance>)>,
+}
+
+impl RandomPresetsConfig {
+    /// Parse `cfgrandompresets.xml` (`<randompresets>` -> `<cargo>` / `<attachments>`).
+    pub fn parse_str(xml: &str) -> Result<Self, SpawnableTypesXmlError> {
+        if xml.len() > MAX_XML_BYTES {
+            return Err(SpawnableTypesXmlError::Xml(XmlError::InputTooLarge));
+        }
+        let trimmed_bom = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+        let mut cursor = Cursor::new(trimmed_bom);
+        cursor.skip_misc()?;
+        if cursor.is_eof() {
+            return Err(SpawnableTypesXmlError::Xml(XmlError::EmptyDocument));
+        }
+        if cursor.starts_with_bytes(b"</") {
+            cursor.pos += 2;
+            let name = cursor.read_name().unwrap_or("").to_owned();
+            return Err(SpawnableTypesXmlError::Xml(
+                XmlError::UnexpectedClosingTag(name),
+            ));
+        }
+
+        let mut seen_attrs = Vec::with_capacity(8);
+        let (root_name, root_self_closing) =
+            cursor.parse_open_tag_with_amp(&mut seen_attrs, |_, raw, has_amp| {
+                if has_amp {
+                    validate_entities(raw)
+                } else {
+                    Ok(())
+                }
+            })?;
+        if root_name != "randompresets" {
+            return Err(SpawnableTypesXmlError::WrongRoot {
+                found: root_name.to_owned(),
+            });
+        }
+
+        let mut out = Self::default();
+        let mut scratch = String::with_capacity(64);
+        if !root_self_closing {
+            loop {
+                cursor.skip_ws();
+                let Some(b) = cursor.peek() else {
+                    return Err(SpawnableTypesXmlError::Xml(XmlError::UnexpectedEof));
+                };
+                if b == b'<' {
+                    match cursor.peek_at(1) {
+                        Some(b'/') => {
+                            cursor.read_closing_tag_checked("randompresets")?;
+                            break;
+                        }
+                        Some(b'!') if cursor.starts_with_bytes(b"<!--") => {
+                            cursor.skip_comment_body()?;
+                        }
+                        Some(b'!') if cursor.starts_with_bytes(b"<![CDATA[") => {
+                            let _ = cursor.read_cdata_slice()?;
+                        }
+                        _ => {
+                            let mut raw_name: Option<&str> = None;
+                            let mut raw_chance: Option<&str> = None;
+                            let (tag_name, self_closing) =
+                                cursor.parse_open_tag_with(&mut seen_attrs, |attr, raw| {
+                                    validate_entities(raw)?;
+                                    match attr {
+                                        "name" => raw_name = Some(raw),
+                                        "chance" => raw_chance = Some(raw),
+                                        _ => {}
+                                    }
+                                    Ok(())
+                                })?;
+                            match tag_name {
+                                "cargo" | "attachments" => {
+                                    let is_attachments = tag_name == "attachments";
+                                    let group_tag: &'static str = if is_attachments {
+                                        "attachments"
+                                    } else {
+                                        "cargo"
+                                    };
+                                    let preset_name = match raw_name {
+                                        Some(raw) => unescape_entities(raw)?,
+                                        None => {
+                                            return Err(SpawnableTypesXmlError::MissingAttribute {
+                                                type_name: "<preset>".to_owned(),
+                                                element: group_tag,
+                                                attr: "name",
+                                            });
+                                        }
+                                    };
+                                    let chance = match raw_chance {
+                                        Some(raw) => parse_f32_attr(
+                                            &preset_name,
+                                            group_tag,
+                                            "chance",
+                                            raw,
+                                            &mut scratch,
+                                        )?,
+                                        None => 1.0,
+                                    };
+                                    let items = if self_closing {
+                                        Vec::new()
+                                    } else {
+                                        parse_spawnable_group_body(
+                                            &mut cursor,
+                                            &preset_name,
+                                            group_tag,
+                                            chance,
+                                            true,
+                                            &mut seen_attrs,
+                                            &mut scratch,
+                                        )?
+                                        .items
+                                    };
+                                    let map = if is_attachments {
+                                        &mut out.attachments
+                                    } else {
+                                        &mut out.cargo
+                                    };
+                                    map.insert(preset_name, (chance, items));
+                                }
+                                other => {
+                                    if !self_closing {
+                                        cursor.skip_element_body(other, 1)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let raw = cursor.scan_text_until_tag();
+                    validate_entities(raw)?;
+                }
+            }
+        }
+        cursor.skip_misc()?;
+        if !cursor.is_eof() {
+            if cursor.peek() == Some(b'<') && cursor.peek_at(1) != Some(b'/') {
+                return Err(SpawnableTypesXmlError::Xml(
+                    XmlError::MultipleRootElements,
+                ));
+            }
+            return Err(SpawnableTypesXmlError::Xml(XmlError::TrailingContent));
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +403,49 @@ impl SpawnableTypesConfig {
         applied
     }
 
+    /// Resolve `preset="..."` groups in `cfgspawnabletypes.xml` using `cfgrandompresets.xml`.
+    /// Returns the number of groups populated from presets.
+    pub fn resolve_random_presets(&mut self, presets: &RandomPresetsConfig) -> usize {
+        let mut resolved = 0usize;
+        for entry in &mut self.entries {
+            for group in &mut entry.attachments {
+                let Some(name) = group.preset.as_deref() else {
+                    continue;
+                };
+                if !group.items.is_empty() {
+                    continue;
+                }
+                if let Some((preset_chance, items)) =
+                    presets.attachments.get(name).or_else(|| presets.cargo.get(name))
+                {
+                    if !group.has_explicit_chance {
+                        group.chance = *preset_chance;
+                    }
+                    group.items.clone_from(items);
+                    resolved += 1;
+                }
+            }
+            for group in &mut entry.cargo {
+                let Some(name) = group.preset.as_deref() else {
+                    continue;
+                };
+                if !group.items.is_empty() {
+                    continue;
+                }
+                if let Some((preset_chance, items)) =
+                    presets.cargo.get(name).or_else(|| presets.attachments.get(name))
+                {
+                    if !group.has_explicit_chance {
+                        group.chance = *preset_chance;
+                    }
+                    group.items.clone_from(items);
+                    resolved += 1;
+                }
+            }
+        }
+        resolved
+    }
+
     /// Deterministically roll attachment classnames configured for `classname`.
     pub fn default_attachments_for(&self, classname: &str, seed: u64) -> Vec<String> {
         let Some(def) = self.get(classname) else {
@@ -424,6 +618,7 @@ fn parse_spawnable_type_stream<'a>(
                             } else {
                                 "cargo"
                             };
+                            let has_explicit_chance = raw_chance.is_some();
                             let group_chance = match raw_chance {
                                 Some(raw) => parse_f32_attr(&name, group_tag, "chance", raw, scratch)?,
                                 None => 1.0,
@@ -433,6 +628,7 @@ fn parse_spawnable_type_stream<'a>(
                                     chance: group_chance,
                                     preset: None,
                                     items: Vec::new(),
+                                    has_explicit_chance,
                                 }
                             } else {
                                 parse_spawnable_group_body(
@@ -440,6 +636,7 @@ fn parse_spawnable_type_stream<'a>(
                                     &name,
                                     group_tag,
                                     group_chance,
+                                    has_explicit_chance,
                                     seen_attrs,
                                     scratch,
                                 )?
@@ -475,6 +672,7 @@ fn parse_spawnable_group_body<'a>(
     type_name: &str,
     group_tag: &'static str,
     chance: f32,
+    has_explicit_chance: bool,
     seen_attrs: &mut Vec<&'a str>,
     scratch: &mut String,
 ) -> Result<SpawnableItemGroup, SpawnableTypesXmlError> {
@@ -482,6 +680,7 @@ fn parse_spawnable_group_body<'a>(
         chance,
         preset: None,
         items: Vec::new(),
+        has_explicit_chance,
     };
     loop {
         cursor.skip_ws();
@@ -640,5 +839,37 @@ mod tests {
         let bag_cargo = cfg.default_cargo_for("Bag_Alice", 42);
         assert_eq!(bag_cargo, vec!["WaterBottle"]);
         assert!(cfg.get("CustomModBox").expect("custom").hoarder);
+
+        // Resolve cfgrandompresets.xml cargo + attachments (inheriting preset chance when omitted, keeping override when explicit)
+        let preset_spawnable_xml = r#"<spawnabletypes>
+  <type name="ZmbM_PatrolNormal_Autumn">
+    <cargo preset="foodVillage" />
+    <attachments preset="hatVillage" chance="1.0" />
+  </type>
+</spawnabletypes>"#;
+        let random_presets_xml = r#"<randompresets>
+  <cargo chance="1.0" name="foodVillage">
+    <item name="Apple" chance="1.0" />
+  </cargo>
+  <attachments chance="0.1" name="hatVillage">
+    <item name="RadarCap_Black" chance="1.0" />
+  </attachments>
+</randompresets>"#;
+        let mut st_with_presets = SpawnableTypesConfig::parse_str(preset_spawnable_xml).unwrap();
+        let presets = RandomPresetsConfig::parse_str(random_presets_xml).unwrap();
+        assert_eq!(st_with_presets.resolve_random_presets(&presets), 2);
+        assert_eq!(
+            st_with_presets.default_cargo_for("ZmbM_PatrolNormal_Autumn", 7),
+            vec!["Apple"]
+        );
+        assert_eq!(
+            st_with_presets.default_attachments_for("ZmbM_PatrolNormal_Autumn", 7),
+            vec!["RadarCap_Black"]
+        );
+        assert!(
+            (st_with_presets.get("ZmbM_PatrolNormal_Autumn").unwrap().attachments[0].chance - 1.0)
+                .abs()
+                < 1e-6
+        );
     }
 }

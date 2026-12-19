@@ -1955,6 +1955,11 @@ impl PboCatalog {
     /// Prefers non-server-only entries when multiple archives share a prefix.
     pub fn get_by_bank_prefix(&self, bank_prefix: &str) -> Option<&PboCatalogEntry> {
         let indices = self.get_all_indices_by_bank_prefix(bank_prefix);
+        self.prefer_non_server_only_entry(indices)
+    }
+
+    #[inline]
+    fn prefer_non_server_only_entry(&self, indices: &[usize]) -> Option<&PboCatalogEntry> {
         if indices.is_empty() {
             return None;
         }
@@ -1963,6 +1968,64 @@ impl PboCatalog {
             .map(|&idx| &self.entries[idx])
             .find(|entry| !self.is_entry_server_only(entry))
             .or_else(|| indices.first().map(|&idx| &self.entries[idx]))
+    }
+
+    /// Resolves a client-virtual file path (e.g., `scripts\config.cpp`) to its owning catalog PBO
+    /// by longest normalized `bank_prefix` match, mirroring `GFileBanks::FindBank` (`0x140BC2A40`).
+    pub fn get_by_virtual_path(&self, virtual_path: &str) -> Option<&PboCatalogEntry> {
+        let bytes = virtual_path.as_bytes();
+        if bytes.is_empty()
+            || bytes[0] == b'/'
+            || bytes[0] == b'\\'
+            || (bytes.len() >= 2 && bytes[1] == b':')
+        {
+            return None;
+        }
+        let lookup_norm = |norm: &str| -> Option<&PboCatalogEntry> {
+            for (pos, _) in norm.rmatch_indices('\\') {
+                let prefix = &norm[..=pos];
+                if let Some(indices) = self.by_bank_prefix.get(prefix)
+                    && let Some(entry) = self.prefer_non_server_only_entry(indices)
+                {
+                    return Some(entry);
+                }
+            }
+            None
+        };
+        if bytes.len() <= 256 {
+            let mut buf = [0u8; 256];
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == 0 {
+                    return None;
+                }
+                buf[i] = if b == b'/' {
+                    b'\\'
+                } else {
+                    b.to_ascii_lowercase()
+                };
+            }
+            let norm = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+            return lookup_norm(norm);
+        }
+        if bytes.contains(&0) {
+            return None;
+        }
+        let mut owned = String::with_capacity(virtual_path.len());
+        for ch in virtual_path.chars() {
+            owned.push(if ch == '/' {
+                '\\'
+            } else {
+                ch.to_ascii_lowercase()
+            });
+        }
+        lookup_norm(&owned)
+    }
+
+    /// Resolves either a PBO file/relative path (`dta\scripts.pbo` / `scripts.pbo`) or a mounted
+    /// virtual file path inside a PBO (`scripts\config.cpp`).
+    pub fn get_by_name_or_virtual_path(&self, query: &str) -> Option<&PboCatalogEntry> {
+        self.get_by_name(query)
+            .or_else(|| self.get_by_virtual_path(query))
     }
 
     /// Zero-allocation slice lookup of entry indices sharing `bank_prefix`.

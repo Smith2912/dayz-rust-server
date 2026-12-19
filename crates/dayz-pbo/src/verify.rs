@@ -20,6 +20,7 @@ use crate::{
         encode_structured_segmented_outbound,
     },
 };
+use sha1::{Digest, Sha1};
 use std::{
     collections::BTreeMap,
     hash::{Hash, Hasher},
@@ -332,8 +333,8 @@ impl PboVerificationEngine {
     /// Encodes the Channel `0` (`Challenge`) inner payload.
     ///
     /// Matches retail `SRV 0x1408BAA00`: when signature verification is active and
-    /// `allowed_bikeys` is non-empty, emits `(key_name, raw .bikey bytes)` for each
-    /// allowlisted `.bikey`. Falls back to catalog PBO entries in `HashOnly` / keyless mode.
+    /// `allowed_bikeys` is non-empty, emits `(key_name, Win32 PUBLICKEYBLOB key_blob bytes)`
+    /// for each allowlisted `.bikey`. Falls back to catalog PBO entries in `HashOnly` / keyless mode.
     pub fn build_challenge(&self) -> Result<PboChallengeMessage, PboPayloadError> {
         if self.policy.signature_level != SignatureVerificationLevel::HashOnly
             && !self.policy.allowed_bikeys.is_empty()
@@ -350,7 +351,7 @@ impl PboVerificationEngine {
                 .into_iter()
                 .map(|key| PboChallengeEntry {
                     name: key.key_name.as_bytes().to_vec(),
-                    hash: key.raw_bytes().to_vec(),
+                    hash: key.key_blob().to_vec(),
                 })
                 .collect();
             if entries.len() > MAX_PBO_ENTRY_COUNT {
@@ -1236,7 +1237,10 @@ impl PboVerificationEngine {
 
         let Some((client_sha1, suffix_opt)) = extract_answer_sha1_and_suffix(version, hash_bytes)
         else {
-            let expected = self.catalog.get_by_name(raw_name).map(|e| e.footer_sha1);
+            let expected = self
+                .catalog
+                .get_by_name_or_virtual_path(raw_name)
+                .map(|e| e.footer_sha1);
             return rejected_outcome(
                 PboVerdictStatus::HashMismatch,
                 vec![PboMismatchRecord {
@@ -1257,10 +1261,16 @@ impl PboVerificationEngine {
         if let Some(suffix) = suffix_opt
             && (suffix.is_empty()
                 || std::str::from_utf8(suffix)
-                    .map(|s| !is_safe_relative_pbo_path(s))
+                    .map(|s| {
+                        let trimmed = s.trim_end_matches(['/', '\\']);
+                        trimmed.is_empty() || !is_safe_relative_pbo_path(trimmed)
+                    })
                     .unwrap_or(true))
         {
-            let expected = self.catalog.get_by_name(raw_name).map(|e| e.footer_sha1);
+            let expected = self
+                .catalog
+                .get_by_name_or_virtual_path(raw_name)
+                .map(|e| e.footer_sha1);
             return rejected_outcome(
                 PboVerdictStatus::MalformedManifest,
                 vec![PboMismatchRecord {
@@ -1279,8 +1289,8 @@ impl PboVerificationEngine {
             );
         }
 
-        let (expected_sha1, server_bisigns) = if let Some(entry) = self.catalog.get_by_name(raw_name)
-        {
+        let (expected_sha1, server_bisigns) =
+            if let Some(entry) = self.catalog.get_by_name_or_virtual_path(raw_name) {
             (Some(entry.footer_sha1), Some(entry.bisigns.as_slice()))
         } else if let Some(extra) = with_normalized_pbo_name(raw_name, |canonical| {
             self.policy
@@ -1329,7 +1339,7 @@ impl PboVerificationEngine {
         };
 
         let require_footer_sha1_match =
-            suffix_opt.is_none() && (level == 0 || !self.policy.verify_rsa_signatures);
+            level == 0 || (suffix_opt.is_none() && !self.policy.verify_rsa_signatures);
         if require_footer_sha1_match
             && let Some(expected) = expected_sha1
             && client_sha1 != expected
@@ -1352,11 +1362,17 @@ impl PboVerificationEngine {
             );
         }
 
+        let rsa_digest: [u8; PBO_SHA1_LEN] = if version >= 2 && suffix_opt.is_some() {
+            Sha1::digest(hash_bytes).into()
+        } else {
+            client_sha1
+        };
+
         if let Some(sig_err) = self.evaluate_separated_signature(
             key_name,
             key_content,
             signature,
-            &client_sha1,
+            &rsa_digest,
             version,
             level,
             server_bisigns,

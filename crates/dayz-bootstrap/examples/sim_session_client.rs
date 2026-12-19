@@ -38,7 +38,7 @@ use std::{
 
 const JOIN_MIN_WORD_E5: u32 = 130;
 const JOIN_MAX_WORD_E9: u32 = 130;
-const JOIN_REQUIRED_BUILD: u32 = 164_446;
+const JOIN_REQUIRED_BUILD: u32 = 164_484;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientPhase {

@@ -93,6 +93,18 @@ impl Perception {
         !self.smoke.is_empty()
     }
 
+    /// Stance-aware LOS target height derived from `set_player_visibility` scale
+    /// (`0.65` erect -> `1.2 m`, `0.35` crouch -> `0.8 m`, `0.15` prone -> `0.35 m`;
+    /// defaults to `1.2 m` when unset).
+    #[inline]
+    pub(super) fn target_los_height(&self, player_id: u64) -> f32 {
+        match self.visibility.get(&player_id).copied() {
+            Some(v) if v <= 0.25 => 0.35,
+            Some(v) if v <= 0.50 => 0.8,
+            _ => 1.2,
+        }
+    }
+
     pub(super) fn advance(&mut self, dt: f32) {
         if !self.smoke.is_empty() {
             self.smoke.retain_mut(|(_, ttl)| {
@@ -839,6 +851,29 @@ fn passes_world_los<const HAS_WORLD_GEO: bool>(
 }
 
 #[inline(always)]
+fn effective_audible<const HAS_WORLD_GEO: bool>(
+    ctx: &SenseCtx<'_>,
+    p: &TargetHot,
+    d3_sq: f32,
+    max_sq: f32,
+) -> bool {
+    if d3_sq > max_sq {
+        return false;
+    }
+    if !HAS_WORLD_GEO || d3_sq <= max_sq * 0.1225 {
+        return true;
+    }
+    // Solid static walls muffle sound to 35% range (`0.35^2 = 0.1225`); smoke does not muffle sound.
+    !ctx.colliders.is_some_and(|sc| {
+        let [px, py, pz] = p.position;
+        sc.segment_intersects_static(
+            [ctx.x, ctx.y + 1.4, ctx.z],
+            [px, py + 1.4 * p.visibility, pz],
+        )
+    })
+}
+
+#[inline(always)]
 fn eval_remembered<const HAS_WORLD_GEO: bool>(
     ctx: &SenseCtx<'_>,
     p: &TargetHot,
@@ -870,7 +905,9 @@ fn eval_remembered<const HAS_WORLD_GEO: bool>(
     }
     let dy = py - ctx.y;
     let d3_sq = d2 + dy * dy;
-    if d3_sq <= p.rear_noise_sq || (!ctx.infected && d3_sq <= p.noise_sq) {
+    let hear_rear = effective_audible::<HAS_WORLD_GEO>(ctx, p, d3_sq, p.rear_noise_sq);
+    let hear_main = effective_audible::<HAS_WORLD_GEO>(ctx, p, d3_sq, p.noise_sq);
+    if hear_rear || (!ctx.infected && hear_main) {
         best.player = Some(p.player_id);
         best.pos = p.position;
         best.d2 = d2;
@@ -883,7 +920,7 @@ fn eval_remembered<const HAS_WORLD_GEO: bool>(
         fast_sin_cos(ctx.yaw)
     });
     let dot = dx * fx + dz * fz;
-    let maybe_audible = ctx.infected && d3_sq <= p.noise_sq;
+    let maybe_audible = ctx.infected && hear_main;
     if maybe_audible && dot >= 0.0 {
         best.player = Some(p.player_id);
         best.pos = p.position;
@@ -949,7 +986,9 @@ fn eval_other<const HAS_WORLD_GEO: bool>(
     let dy = py - ctx.y;
     let d3_sq = d2 + dy * dy;
     // Short-circuit 1: audible regardless of facing angle (no sqrt, no sin_cos).
-    if d3_sq <= p.rear_noise_sq || (!ctx.infected && d3_sq <= p.noise_sq) {
+    let hear_rear = effective_audible::<HAS_WORLD_GEO>(ctx, p, d3_sq, p.rear_noise_sq);
+    let hear_main = effective_audible::<HAS_WORLD_GEO>(ctx, p, d3_sq, p.noise_sq);
+    if hear_rear || (!ctx.infected && hear_main) {
         best.player = Some(p.player_id);
         best.pos = p.position;
         best.d2 = d2;
@@ -957,7 +996,7 @@ fn eval_other<const HAS_WORLD_GEO: bool>(
         best.sorted_idx = s_idx as u32;
         return;
     }
-    let maybe_audible = ctx.infected && d3_sq <= p.noise_sq;
+    let maybe_audible = ctx.infected && hear_main;
     if !maybe_audible && !ctx.all_vis_one && d2 > 4.0 {
         let vis_r = detect_r * p.visibility;
         if d2 > vis_r * vis_r {

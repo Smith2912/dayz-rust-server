@@ -1918,15 +1918,7 @@ impl CreateWeaponMsg {
             write_int(buf, v, 2)?;
         }
         if let Some(ref entries) = self.muzzles {
-            write_uleb128_u64(buf, entries.len() as u64);
-            for raw in entries {
-                if raw.is_empty() {
-                    buf.push(0);
-                } else {
-                    buf.push(1);
-                    buf.extend_from_slice(raw);
-                }
-            }
+            encode_weapon_muzzles(entries, buf);
         }
         if let Some(ref v) = self.fsm_state {
             write_byte_array(buf, v);
@@ -1948,37 +1940,7 @@ impl CreateWeaponMsg {
             None
         };
         let muzzles = if (mask & (1 << 18)) != 0 {
-            let count = rd.read_uleb128_usize()?;
-            rd.checked_array_len(count, 1)?;
-            let mut list = Vec::with_capacity(count);
-            for _ in 0..count {
-                let present = rd.read_u8()?;
-                if present == 0 {
-                    list.push(Vec::new());
-                } else {
-                    // WeaponMuzzleCreate(-1): mandatory currentMode (2,2) ZigZag32 + ammo AutoArray<(i32, f32)> (32,0)
-                    // where each ammo entry is serialized via ParamsWriter (int ammo_type_id, float damage)
-                    // (`DayZ_x64.exe!0x1409C6420..0x1409C6444`).
-                    let mode = rd.read_int(2)?;
-                    let ammo_count = rd.read_uleb128_usize()?;
-                    rd.checked_array_len(ammo_count, 2)?;
-                    let mut raw = Vec::with_capacity(2 + ammo_count.min(128) * 6);
-                    write_int(&mut raw, mode, 2)?;
-                    write_uleb128_u64(&mut raw, ammo_count as u64);
-                    if ammo_count > 0 {
-                        let mut pr = ParamsReader::new(rd.remaining_slice());
-                        for _ in 0..ammo_count {
-                            let _ammo_type_id = pr.read_int()?;
-                            let _damage = pr.read_float()?;
-                        }
-                        let consumed = pr.position();
-                        let ammo_bytes = rd.read_bytes(consumed)?;
-                        raw.extend_from_slice(ammo_bytes);
-                    }
-                    list.push(raw);
-                }
-            }
-            Some(list)
+            Some(decode_weapon_muzzles(rd)?)
         } else {
             None
         };
@@ -1990,6 +1952,117 @@ impl CreateWeaponMsg {
         Ok(Self {
             vehicle,
             script_synchronization,
+            current_muzzle,
+            muzzles,
+            fsm_state,
+        })
+    }
+}
+
+fn encode_weapon_muzzles(entries: &[Vec<u8>], buf: &mut Vec<u8>) {
+    write_uleb128_u64(buf, entries.len() as u64);
+    for raw in entries {
+        if raw.is_empty() {
+            buf.push(0);
+        } else {
+            buf.push(1);
+            buf.extend_from_slice(raw);
+        }
+    }
+}
+
+fn decode_weapon_muzzles(rd: &mut WireReader<'_>) -> Result<Vec<Vec<u8>>, WireError> {
+    let count = rd.read_uleb128_usize()?;
+    rd.checked_array_len(count, 1)?;
+    let mut list = Vec::with_capacity(count);
+    for _ in 0..count {
+        let present = rd.read_u8()?;
+        if present == 0 {
+            list.push(Vec::new());
+        } else {
+            // WeaponMuzzleCreate(-1): mandatory currentMode (2,2) ZigZag32 + ammo AutoArray<(i32, f32)> (32,0)
+            // where each ammo entry is serialized via ParamsWriter (int ammo_type_id, float damage)
+            // (`DayZ_x64.exe!0x1409C6420..0x1409C6444`).
+            let mode = rd.read_int(2)?;
+            let ammo_count = rd.read_uleb128_usize()?;
+            rd.checked_array_len(ammo_count, 2)?;
+            let mut raw = Vec::with_capacity(2 + ammo_count.min(128) * 6);
+            write_int(&mut raw, mode, 2)?;
+            write_uleb128_u64(&mut raw, ammo_count as u64);
+            if ammo_count > 0 {
+                let mut pr = ParamsReader::new(rd.remaining_slice());
+                for _ in 0..ammo_count {
+                    let _ammo_type_id = pr.read_int()?;
+                    let _damage = pr.read_float()?;
+                }
+                let consumed = pr.position();
+                let ammo_bytes = rd.read_bytes(consumed)?;
+                raw.extend_from_slice(ammo_bytes);
+            }
+            list.push(raw);
+        }
+    }
+    Ok(list)
+}
+
+/// `UpdateWeapon(91)` (`Weapon`, `op = 0`, `StreamRoute = 0`):
+/// 1 mandatory (`objectId`) + 21 optional (`bit 0..20`, up to 3-byte presence mask).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpdateWeaponMsg {
+    /// Fields `0..17` (`InventoryItem` `op = 0`).
+    pub item: UpdateInventoryItemMsg,
+    /// bit 18 (`Weapon(0)`): `(2, 2)` ZigZag32 `ULEB128`
+    pub current_muzzle: Option<i32>,
+    /// bit 19 (`Weapon(0)`): `(19, 0)` `AutoArray<WeaponMuzzle*>`
+    pub muzzles: Option<Vec<Vec<u8>>>,
+    /// bit 20 (`Weapon(0)`): `(7, 0)`
+    pub fsm_state: Option<Vec<u8>>,
+}
+
+impl UpdateWeaponMsg {
+    #[inline]
+    fn opt_mask(&self) -> u64 {
+        self.item.opt_mask()
+            | (u64::from(self.current_muzzle.is_some()) << 18)
+            | (u64::from(self.muzzles.is_some()) << 19)
+            | (u64::from(self.fsm_state.is_some()) << 20)
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        write_presence_mask_u64(buf, self.opt_mask(), 21);
+        self.item.encode_fields_after_mask(buf)?;
+        if let Some(v) = self.current_muzzle {
+            write_int(buf, v, 2)?;
+        }
+        if let Some(ref entries) = self.muzzles {
+            encode_weapon_muzzles(entries, buf);
+        }
+        if let Some(ref v) = self.fsm_state {
+            write_byte_array(buf, v);
+        }
+        Ok(())
+    }
+
+    fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let mask = read_presence_mask_u64(rd, 21)?;
+        let item = UpdateInventoryItemMsg::decode_fields_with_mask(mask & 0x3_FFFF, rd)?;
+        let current_muzzle = if (mask & (1 << 18)) != 0 {
+            Some(rd.read_int(2)?)
+        } else {
+            None
+        };
+        let muzzles = if (mask & (1 << 19)) != 0 {
+            Some(decode_weapon_muzzles(rd)?)
+        } else {
+            None
+        };
+        let fsm_state = if (mask & (1 << 20)) != 0 {
+            Some(rd.read_byte_array()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            item,
             current_muzzle,
             muzzles,
             fsm_state,
@@ -2157,11 +2230,19 @@ impl UpdateInventoryItemMsg {
         }
     }
 
-    fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        let mask = self.vehicle.opt_mask()
+    #[inline]
+    fn opt_mask(&self) -> u64 {
+        self.vehicle.opt_mask()
             | entity_ai_update_mask(&self.ai_fields())
-            | (u64::from(self.is_on.is_some()) << 17);
-        write_presence_mask_u64(buf, mask, 18);
+            | (u64::from(self.is_on.is_some()) << 17)
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        write_presence_mask_u64(buf, self.opt_mask(), 18);
+        self.encode_fields_after_mask(buf)
+    }
+
+    fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
         self.vehicle.encode_fields_after_mask(buf)?;
         encode_entity_ai_update_fields(&self.ai_fields(), buf)?;
         if let Some(v) = self.is_on {
@@ -2172,6 +2253,22 @@ impl UpdateInventoryItemMsg {
 
     fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let mask = read_presence_mask_u64(rd, 18)?;
+        Self::decode_fields_with_mask(mask, rd)
+    }
+
+    fn decode_with_bit_count(
+        rd: &mut WireReader<'_>,
+        bit_count: usize,
+        msg_id: u32,
+    ) -> Result<Self, WireError> {
+        let mask = read_presence_mask_u64(rd, bit_count)?;
+        if (mask >> 18) != 0 {
+            return Err(WireError::UnsupportedFormat(msg_id as u8));
+        }
+        Self::decode_fields_with_mask(mask, rd)
+    }
+
+    fn decode_fields_with_mask(mask: u64, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let vehicle = UpdateVehicleMsg::decode_fields_with_mask(mask & 0x1FF, rd)?;
         let ai = decode_entity_ai_update_fields(mask, rd)?;
         Ok(Self {
@@ -2312,6 +2409,48 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
     } else {
         let lower = trimmed.to_ascii_lowercase();
         is_firearm_weapon_class_lower(&lower)
+    }
+}
+
+/// Returns `true` when `classname` represents a `Magazine` / loose ammo pile (`UpdateMagazine(96)`).
+#[inline]
+pub fn is_magazine_item_class(classname: &str) -> bool {
+    let trimmed = classname.trim();
+    let bytes = trimmed.as_bytes();
+    (bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"mag_"))
+        || (bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"ammo_"))
+}
+
+/// Returns `true` when `classname` represents an `ItemTransmitter` (`UpdateItemTransmitter(104)`).
+#[inline]
+pub fn is_transmitter_item_class(classname: &str) -> bool {
+    let trimmed = classname.trim();
+    trimmed.eq_ignore_ascii_case("PersonalRadio")
+        || trimmed.eq_ignore_ascii_case("BaseRadio")
+        || trimmed.eq_ignore_ascii_case("Megaphone")
+}
+
+/// Returns `true` when `classname` represents a legacy `ItemRadio` (`UpdateItemRadio(103)`).
+#[inline]
+pub fn is_radio_item_class(classname: &str) -> bool {
+    let trimmed = classname.trim();
+    trimmed.eq_ignore_ascii_case("Radio")
+        || (trimmed.len() >= 6 && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"radio_"))
+}
+
+/// Returns the `.423` `op = 0` (`UpdateGeneric`) message ID required by `DayZ_x64.exe` for `classname`.
+#[inline]
+pub fn item_update_msg_id(classname: &str) -> u32 {
+    if is_firearm_weapon_class(classname) {
+        MSG_UPDATE_WEAPON
+    } else if is_magazine_item_class(classname) {
+        MSG_UPDATE_MAGAZINE
+    } else if is_transmitter_item_class(classname) {
+        MSG_UPDATE_ITEM_TRANSMITTER
+    } else if is_radio_item_class(classname) {
+        MSG_UPDATE_ITEM_RADIO
+    } else {
+        MSG_UPDATE_INVENTORY_ITEM
     }
 }
 
@@ -2710,6 +2849,44 @@ impl UpdatePositionVehicleMsg {
     }
 }
 
+/// `UpdatePositionWeapon(92)` (`Weapon`, `op = 1`, `StreamRoute = 1`):
+/// 1 mandatory (`objectId`) + 5 optional (`bit 0..4`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpdatePositionWeaponMsg {
+    /// Fields `0..3` (`UpdatePositionVehicle(37)`).
+    pub vehicle: UpdatePositionVehicleMsg,
+    /// bit 4 (`Weapon(1)`): `(19, 0)` `AutoArray<WeaponMuzzle*>`
+    pub muzzles: Option<Vec<Vec<u8>>>,
+}
+
+impl UpdatePositionWeaponMsg {
+    #[inline]
+    fn opt_mask(&self) -> u64 {
+        self.vehicle.opt_mask() | (u64::from(self.muzzles.is_some()) << 4)
+    }
+
+    #[inline]
+    fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        write_presence_mask_u64(buf, self.opt_mask(), 5);
+        self.vehicle.encode_fields_after_mask(buf)?;
+        if let Some(ref entries) = self.muzzles {
+            encode_weapon_muzzles(entries, buf);
+        }
+        Ok(())
+    }
+
+    fn decode(rd: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let mask = read_presence_mask_u64(rd, 5)?;
+        let vehicle = UpdatePositionVehicleMsg::decode_fields_with_mask(mask & 0x0F, rd)?;
+        let muzzles = if (mask & (1 << 4)) != 0 {
+            Some(decode_weapon_muzzles(rd)?)
+        } else {
+            None
+        };
+        Ok(Self { vehicle, muzzles })
+    }
+}
+
 /// `BacktrackingStateVehicle(38)` (`Vehicle`, `op = 5`): 6 mandatory fields, 0 mask bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BacktrackingStateVehicleMsg {
@@ -2889,6 +3066,72 @@ impl ScriptRpcMsg {
             rpc_params: q.into_bytes(),
         }
     }
+
+    pub fn write_note(paper_object_id: u64, text: &str) -> Self {
+        let mut q = QStreamWriter::with_capacity(4 + text.len());
+        q.write_string(text);
+        Self {
+            rpc_type: ERPC_WRITE_NOTE,
+            rpc_target: paper_object_id,
+            rpc_params: q.into_bytes(),
+        }
+    }
+
+    pub fn init_set_quickbar(player_object_id: u64, shortcuts: &[(u64, i32)]) -> Self {
+        let mut q = QStreamWriter::with_capacity(4 + shortcuts.len() * 12);
+        q.write_i32(shortcuts.len() as i32);
+        for &(entity_oid, slot) in shortcuts {
+            q.write_object(entity_oid);
+            q.write_i32(slot);
+        }
+        Self {
+            rpc_type: ERPC_INIT_SET_QUICKBAR,
+            rpc_target: player_object_id,
+            rpc_params: q.into_bytes(),
+        }
+    }
+
+    pub fn sound_helicrash(pos: [f32; 3], soundset_hash: i32) -> Self {
+        let mut q = QStreamWriter::with_capacity(20);
+        q.write_bool(true);
+        q.write_vec3(pos);
+        q.write_i32(soundset_hash);
+        Self {
+            rpc_type: ERPC_SOUND_HELICRASH,
+            rpc_target: 0,
+            rpc_params: q.into_bytes(),
+        }
+    }
+
+    pub fn sound_artillery(pos: [f32; 3]) -> Self {
+        let mut q = QStreamWriter::with_capacity(12);
+        q.write_vec3(pos);
+        Self {
+            rpc_type: ERPC_SOUND_ARTILLERY,
+            rpc_target: 0,
+            rpc_params: q.into_bytes(),
+        }
+    }
+
+    pub fn sound_contamination(pos: [f32; 3]) -> Self {
+        let mut q = QStreamWriter::with_capacity(12);
+        q.write_vec3(pos);
+        Self {
+            rpc_type: ERPC_SOUND_CONTAMINATION,
+            rpc_target: 0,
+            rpc_params: q.into_bytes(),
+        }
+    }
+
+    pub fn code_lock_response(lock_object_id: u64, accepted: bool) -> Self {
+        let mut q = QStreamWriter::with_capacity(4);
+        q.write_bool(accepted);
+        Self {
+            rpc_type: ERPC_CODE_LOCK_RESPONSE,
+            rpc_target: lock_object_id,
+            rpc_params: q.into_bytes(),
+        }
+    }
 }
 
 /// `SyncJuncture(30)` (`0x140890B50`, all `a6 = 0` -> 0 mask bytes).
@@ -2919,7 +3162,7 @@ impl SyncJunctureMsg {
             SJ_DEATH => &[Int, Float],
             SJ_GESTURE_REQUEST => &[Int, Int, Int, Bool],
             SJ_DELETE_ITEM => &[Object],
-            SJ_STAMINA => &[Float, Float, Float],
+            SJ_STAMINA => &[Float, Float, Bool],
             SJ_STAMINA_MISC => &[Float, Float],
             other => return Err(WireError::InvalidMessageType(other)),
         };
@@ -4353,6 +4596,11 @@ pub enum ReplicationMessage {
     UpdateShot(UpdateShotMsg),
     CreateObjectDestructed(CreateObjectDestructedMsg),
     CreateWeapon(CreateWeaponMsg),
+    UpdateWeapon(UpdateWeaponMsg),
+    UpdatePositionWeapon(UpdatePositionWeaponMsg),
+    UpdateMagazine(UpdateInventoryItemMsg),
+    UpdateItemRadio(UpdateInventoryItemMsg),
+    UpdateItemTransmitter(UpdateInventoryItemMsg),
     CreateEntityAi(CreateEntityAiMsg),
     UpdateEntityAi(UpdateEntityAiMsg),
     UpdateEntityAiIncremental(UpdateEntityAiIncrementalMsg),
@@ -4435,6 +4683,11 @@ impl ReplicationMessage {
             Self::UpdateShot(_) => MSG_UPDATE_SHOT,
             Self::CreateObjectDestructed(_) => MSG_CREATE_OBJECT_DESTRUCTED,
             Self::CreateWeapon(_) => MSG_CREATE_WEAPON,
+            Self::UpdateWeapon(_) => MSG_UPDATE_WEAPON,
+            Self::UpdatePositionWeapon(_) => MSG_UPDATE_POSITION_WEAPON,
+            Self::UpdateMagazine(_) => MSG_UPDATE_MAGAZINE,
+            Self::UpdateItemRadio(_) => MSG_UPDATE_ITEM_RADIO,
+            Self::UpdateItemTransmitter(_) => MSG_UPDATE_ITEM_TRANSMITTER,
             Self::CreateEntityAi(_) => MSG_CREATE_ENTITY_AI,
             Self::UpdateEntityAi(_) => MSG_UPDATE_ENTITY_AI,
             Self::UpdateEntityAiIncremental(_) => MSG_UPDATE_ENTITY_AI_INCREMENTAL,
@@ -4565,6 +4818,11 @@ impl ReplicationMessage {
             Self::UpdateShot(m) => m.encode(buf),
             Self::CreateObjectDestructed(m) => m.encode(buf),
             Self::CreateWeapon(m) => m.encode(buf),
+            Self::UpdateWeapon(m) => m.encode(buf),
+            Self::UpdatePositionWeapon(m) => m.encode(buf),
+            Self::UpdateMagazine(m)
+            | Self::UpdateItemRadio(m)
+            | Self::UpdateItemTransmitter(m) => m.encode(buf),
             Self::CreateEntityAi(m) => m.encode(buf),
             Self::UpdateEntityAi(m) => m.encode(buf),
             Self::UpdateEntityAiIncremental(m) => m.encode(buf),
@@ -4694,7 +4952,9 @@ impl ReplicationMessage {
             | Self::CreateCar(_)
             | Self::CreateBoat(_)
             | Self::CreateHelicopter(_) => 128,
-            Self::UpdatePositionVehicle(_) | Self::UpdatePositionTransportIncremental(_) => 48,
+            Self::UpdatePositionVehicle(_)
+            | Self::UpdatePositionWeapon(_)
+            | Self::UpdatePositionTransportIncremental(_) => 48,
             Self::UpdatePositionHelicopter(_) => 64,
             Self::UpdateEntityAiIncremental(_) => 24,
             Self::BacktrackingStateDayZPlayer(_) | Self::BacktrackingStateVehicle(_) => 64,
@@ -4706,6 +4966,10 @@ impl ReplicationMessage {
             | Self::UpdateTransport(_)
             | Self::UpdateCar(_)
             | Self::UpdateInventoryItem(_)
+            | Self::UpdateWeapon(_)
+            | Self::UpdateMagazine(_)
+            | Self::UpdateItemRadio(_)
+            | Self::UpdateItemTransmitter(_)
             | Self::UpdateDayZCreature(_)
             | Self::UpdateBuilding(_)
             | Self::PasBroadcasterState(_)
@@ -4791,6 +5055,19 @@ impl ReplicationMessage {
                 CreateObjectDestructedMsg::decode(rd)?,
             )),
             MSG_CREATE_WEAPON => Ok(Self::CreateWeapon(CreateWeaponMsg::decode(rd)?)),
+            MSG_UPDATE_WEAPON => Ok(Self::UpdateWeapon(UpdateWeaponMsg::decode(rd)?)),
+            MSG_UPDATE_POSITION_WEAPON => Ok(Self::UpdatePositionWeapon(
+                UpdatePositionWeaponMsg::decode(rd)?,
+            )),
+            MSG_UPDATE_MAGAZINE => Ok(Self::UpdateMagazine(
+                UpdateInventoryItemMsg::decode_with_bit_count(rd, 19, MSG_UPDATE_MAGAZINE)?,
+            )),
+            MSG_UPDATE_ITEM_RADIO => Ok(Self::UpdateItemRadio(
+                UpdateInventoryItemMsg::decode_with_bit_count(rd, 20, MSG_UPDATE_ITEM_RADIO)?,
+            )),
+            MSG_UPDATE_ITEM_TRANSMITTER => Ok(Self::UpdateItemTransmitter(
+                UpdateInventoryItemMsg::decode_with_bit_count(rd, 22, MSG_UPDATE_ITEM_TRANSMITTER)?,
+            )),
             MSG_CREATE_ENTITY_AI => Ok(Self::CreateEntityAi(CreateEntityAiMsg::decode(rd)?)),
             MSG_UPDATE_ENTITY_AI => Ok(Self::UpdateEntityAi(UpdateEntityAiMsg::decode(rd)?)),
             MSG_UPDATE_ENTITY_AI_INCREMENTAL => Ok(Self::UpdateEntityAiIncremental(
@@ -5599,5 +5876,56 @@ mod tests {
         // MSG_SHOT_EVENT_BATCH (111), response=false, ev_cnt=50_000
         let bad_shots = [0x6F, 0x00, 0xD0, 0x86, 0x03];
         assert!(matches!(decode_message_packet(&bad_shots), Err(WireError::Truncated)));
+    }
+
+    #[test]
+    fn sj_stamina_validates_two_floats_and_retail_bool_cooldown() {
+        let mut pw = ParamsWriter::with_capacity(16);
+        pw.write_float(75.5).unwrap();
+        pw.write_float(100.0).unwrap();
+        pw.write_bool(true);
+        assert_eq!(
+            pw.as_bytes(),
+            &[
+                0xCA,
+                0x00, 0x00, 0x97, 0x42, // 75.5f32 LE
+                0xCA,
+                0x00, 0x00, 0xC8, 0x42, // 100.0f32 LE
+                0x01,
+            ]
+        );
+        let sj = SyncJunctureMsg {
+            juncture_id: SJ_STAMINA,
+            params: pw.into_bytes(),
+        };
+        sj.validate_params().unwrap();
+    }
+
+    #[test]
+    fn verified_primitive_script_rpc_builders_roundtrip() {
+        use crate::wire_codec::QStreamReader;
+        let note = ScriptRpcMsg::write_note(42, "hello");
+        assert_eq!(note.rpc_type, ERPC_WRITE_NOTE);
+        assert_eq!(note.rpc_target, 42);
+        let mut nr = QStreamReader::new(&note.rpc_params);
+        assert_eq!(nr.read_string().unwrap(), "hello");
+
+        let qb = ScriptRpcMsg::init_set_quickbar(7, &[(101, 0), (202, 3)]);
+        assert_eq!(qb.rpc_type, ERPC_INIT_SET_QUICKBAR);
+        let mut qbr = QStreamReader::new(&qb.rpc_params);
+        assert_eq!(qbr.read_i32().unwrap(), 2);
+        assert_eq!(qbr.read_object().unwrap(), 101);
+        assert_eq!(qbr.read_i32().unwrap(), 0);
+
+        let heli = ScriptRpcMsg::sound_helicrash([10.0, 20.0, 30.0], 123);
+        assert_eq!(heli.rpc_type, ERPC_SOUND_HELICRASH);
+        let art = ScriptRpcMsg::sound_artillery([1.0, 2.0, 3.0]);
+        assert_eq!(art.rpc_type, ERPC_SOUND_ARTILLERY);
+        let cont = ScriptRpcMsg::sound_contamination([4.0, 5.0, 6.0]);
+        assert_eq!(cont.rpc_type, ERPC_SOUND_CONTAMINATION);
+        let lock = ScriptRpcMsg::code_lock_response(99, true);
+        assert_eq!(lock.rpc_type, ERPC_CODE_LOCK_RESPONSE);
+        let mut lr = QStreamReader::new(&lock.rpc_params);
+        assert!(lr.read_bool().unwrap());
     }
 }

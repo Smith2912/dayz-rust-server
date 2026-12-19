@@ -39,7 +39,7 @@ pub(super) const ENUMERATION_PAYLOAD_BYTES: usize = 0x2d6;
 pub(super) const JOIN_COMPATIBILITY: JoinCompatibility = JoinCompatibility {
     minimum_word_e5: 130,
     maximum_word_e9: 130,
-    required_build: 164_446,
+    required_build: 164_484,
 };
 pub(super) const TRANSPORT_PEERS: usize = 8;
 // A fixed lifetime for the private pre-admission diagnostic.

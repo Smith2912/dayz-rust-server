@@ -59,7 +59,7 @@ pub(super) fn observe(
         let gs = SteamGameServerAuth::init(
             &server_root.join(dayz_session::handshake::steam_auth_windows::STEAM_LIBRARY),
             GAME_PORT,
-            "1.30.164446",
+            "1.30.164484",
         )?;
         record(
             &journal,

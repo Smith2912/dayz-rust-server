@@ -332,6 +332,12 @@ impl<I: DatagramIo, N: ControlNotifier, A: MissAdmissionPolicy, C: ProcessedServ
     pub fn set_player_login_meta(&mut self, meta: PlayerLoginServerMeta) {
         self.manager.set_player_login_meta(meta);
     }
+    pub fn set_server_password(&mut self, password: impl Into<String>) {
+        self.manager.set_server_password(password);
+    }
+    pub fn session_rtt_ms(&self, session: SessionId) -> Option<u32> {
+        self.manager.session_rtt_ms(session)
+    }
 
     /// Send `PlayerLogin` (`enum = 2`) and `ServerHostname` (`enum = 0x59`) once
     /// for the active `UpdateSent` session.

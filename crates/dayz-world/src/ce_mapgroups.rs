@@ -336,6 +336,10 @@ fn is_spawnable_ground_loot_spec(spec: &LootTypeSpec) -> bool {
         return false;
     }
     let low = spec.name.to_ascii_lowercase();
+    let is_vehicle_part = low.contains("door")
+        || low.contains("hood")
+        || low.contains("trunk")
+        || low.contains("wheel");
     if low.starts_with("land_")
         || low.starts_with("wreck_")
         || low.starts_with("staticobj_")
@@ -344,14 +348,16 @@ fn is_spawnable_ground_loot_spec(spec: &LootTypeSpec) -> bool {
         || low.starts_with("survivor")
         || low.ends_with("_base")
         || low.contains("carscript")
-        || low.starts_with("offroad")
-        || low.starts_with("civilian")
-        || low.starts_with("hatchback")
-        || low.starts_with("sedan")
-        || low.starts_with("truck_")
-        || low.starts_with("boat_")
+        || (!is_vehicle_part
+            && (low.starts_with("offroad")
+                || low.starts_with("civilian")
+                || low.starts_with("hatchback")
+                || low.starts_with("sedan")
+                || low.starts_with("truck_")
+                || low.starts_with("boat_")))
         || low.contains("christmas")
         || low.contains("santa")
+        || low == "pileofwoodenplanks"
     {
         return false;
     }
@@ -359,11 +365,18 @@ fn is_spawnable_ground_loot_spec(spec: &LootTypeSpec) -> bool {
         let c = cat.to_ascii_lowercase();
         if !matches!(
             c.as_str(),
-            "food" | "tools" | "clothes" | "containers" | "weapons" | "explosives" | "books"
+            "food"
+                | "tools"
+                | "clothes"
+                | "containers"
+                | "weapons"
+                | "explosives"
+                | "books"
+                | "lootdispatch"
         ) {
             return false;
         }
-    } else if spec.usages.is_empty() {
+    } else if spec.usages.is_empty() && !matches!(low.as_str(), "waterbottle" | "glassbottle") {
         return false;
     }
     true
@@ -371,7 +384,7 @@ fn is_spawnable_ground_loot_spec(spec: &LootTypeSpec) -> bool {
 
 fn is_oversized_container_or_tool(name: &str, category: Option<&str>) -> bool {
     if let Some(cat) = category
-        && !matches!(cat, "containers" | "tools")
+        && !matches!(cat, "containers" | "tools" | "lootdispatch")
     {
         return false;
     }
@@ -380,6 +393,10 @@ fn is_oversized_container_or_tool(name: &str, category: Option<&str>) -> bool {
         || low.starts_with("shelter")
         || low.starts_with("barrel")
         || low.ends_with("wheel")
+        || low.ends_with("wheeldouble")
+        || low.contains("door")
+        || low.contains("hood")
+        || low.contains("trunk")
         || matches!(
             low.as_str(),
             "seachest"
@@ -434,6 +451,37 @@ struct NormalizedItemType {
     category: Option<String>,
     usages: Vec<String>,
     values: Vec<String>,
+    rotation_flags: u32,
+}
+
+/// Converts yaw and `CfgVehicles` `rotationFlags` (`RF_FRONT=1`, `RF_TOP=2`, `RF_LEFT=4`,
+/// `RF_RIGHT=8`, `RF_BACK=16`, `RF_BOTTOM=32`, `RF_IGNORE=64`) into a valid RV Engine
+/// row-vector orientation matrix (`det = +1`).
+pub fn loot_orientation_matrix(yaw_rad: f32, rotation_flags: u32, choice_seed: u64) -> [f32; 9] {
+    let (sin_y, cos_y) = yaw_rad.sin_cos();
+    let upright = [cos_y, 0.0, -sin_y, 0.0, 1.0, 0.0, sin_y, 0.0, cos_y];
+    if rotation_flags == 0 || (rotation_flags & 64) != 0 {
+        return upright;
+    }
+    let mut choices = [0u32; 6];
+    let mut count = 0usize;
+    for bit in [1u32, 2, 4, 8, 16, 32] {
+        if (rotation_flags & bit) != 0 {
+            choices[count] = bit;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return upright;
+    }
+    match choices[(choice_seed as usize) % count] {
+        1 => [cos_y, 0.0, -sin_y, -sin_y, 0.0, -cos_y, 0.0, 1.0, 0.0],
+        4 => [0.0, 1.0, 0.0, sin_y, 0.0, cos_y, cos_y, 0.0, -sin_y],
+        8 => [0.0, -1.0, 0.0, sin_y, 0.0, cos_y, -cos_y, 0.0, sin_y],
+        16 => [cos_y, 0.0, -sin_y, sin_y, 0.0, cos_y, 0.0, -1.0, 0.0],
+        32 => [cos_y, 0.0, -sin_y, 0.0, -1.0, 0.0, -sin_y, 0.0, -cos_y],
+        _ => upright,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -559,6 +607,7 @@ impl CeLootSpawner {
                 category: s.category.as_ref().map(|c| c.to_ascii_lowercase()),
                 usages: s.usages.iter().map(|u| u.to_ascii_lowercase()).collect(),
                 values: s.values.iter().map(|v| v.to_ascii_lowercase()).collect(),
+                rotation_flags: 0,
             })
             .collect();
 
@@ -587,6 +636,15 @@ impl CeLootSpawner {
 
     pub fn type_count(&self) -> usize {
         self.types.len()
+    }
+
+    pub fn set_rotation_flags(&mut self, flags_lower: &HashMap<String, u32>) {
+        for ty in &mut self.types {
+            ty.rotation_flags = flags_lower
+                .get(&ty.name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0);
+        }
     }
 
     pub fn active_item_count(&self) -> usize {
@@ -693,14 +751,52 @@ impl CeLootSpawner {
         x
     }
 
-    fn item_matches_point(item: &NormalizedItemType, pt: &CandidatePoint) -> bool {
-        if !pt.categories.is_empty() {
-            let Some(cat) = item.category.as_deref() else {
-                return false;
-            };
-            if !pt.categories.iter().any(|c| c == cat) {
-                return false;
+    fn category_matches_point(item: &NormalizedItemType, pt: &CandidatePoint) -> bool {
+        if pt.categories.is_empty() {
+            return true;
+        }
+        match item.category.as_deref() {
+            Some("lootdispatch") => pt
+                .categories
+                .iter()
+                .any(|c| c == "tools" || c == "containers"),
+            Some(cat) => pt.categories.iter().any(|c| c == cat),
+            None => {
+                let low = item.name.to_ascii_lowercase();
+                if low.ends_with("bottle") {
+                    pt.categories
+                        .iter()
+                        .any(|c| c == "food" || c == "containers")
+                } else {
+                    pt.categories
+                        .iter()
+                        .any(|c| c == "clothes" || c == "containers")
+                }
             }
+        }
+    }
+
+    fn item_matches_point(item: &NormalizedItemType, pt: &CandidatePoint) -> bool {
+        if !Self::category_matches_point(item, pt) {
+            return false;
+        }
+        if item.category.is_none()
+            && item.usages.is_empty()
+            && !pt.usages.is_empty()
+            && !pt.usages.iter().any(|pu| {
+                matches!(
+                    pu.as_str(),
+                    "town"
+                        | "village"
+                        | "farm"
+                        | "coast"
+                        | "industrial"
+                        | "school"
+                        | "office"
+                )
+            })
+        {
+            return false;
         }
         if !item.usages.is_empty()
             && !pt.usages.is_empty()
@@ -770,8 +866,27 @@ impl CeLootSpawner {
         }
         let mut spawned = 0usize;
 
-        // Pass 1: iterate points in shuffled order respecting group/container lootmax and nominal caps.
-        let type_len = self.types.len();
+        // Partition types into category buckets once so per-point weighted matching avoids scanning irrelevant categories.
+        let mut buckets: [Vec<usize>; 9] = std::array::from_fn(|_| Vec::new());
+        let bucket_idx = |cat: Option<&str>| -> usize {
+            match cat {
+                Some("food") => 0,
+                Some("tools") => 1,
+                Some("clothes") => 2,
+                Some("containers") => 3,
+                Some("weapons") => 4,
+                Some("explosives") => 5,
+                Some("books") => 6,
+                Some("lootdispatch") => 7,
+                _ => 8,
+            }
+        };
+        for (t_idx, ty) in self.types.iter().enumerate() {
+            buckets[bucket_idx(ty.category.as_deref())].push(t_idx);
+        }
+        let mut candidates: Vec<(usize, u64)> = Vec::with_capacity(256);
+
+        // Pass 1: iterate points in spatially balanced order respecting lootmax and remaining-nominal weights.
         for pt_idx in order {
             if self.active_items.len() >= self.max_total_items {
                 break;
@@ -779,7 +894,6 @@ impl CeLootSpawner {
             if self.active_by_point[pt_idx].is_some() || self.blocked_points[pt_idx].is_some() {
                 continue;
             }
-            let start_t = (Self::step_rng(&mut self.rng_state) as usize) % type_len;
             let rand_deg = (Self::step_rng(&mut self.rng_state) % 360) as f32;
             let pt = &self.points[pt_idx];
             if group_counts.get(&pt.group_key).copied().unwrap_or(0) >= pt.group_lootmax {
@@ -789,22 +903,59 @@ impl CeLootSpawner {
             {
                 continue;
             }
-            let mut chosen_type: Option<usize> = None;
-            // Probe a bounded deterministic window first, then full scan for tight slots (weapons/medic).
-            for step in 0..type_len {
-                let t_idx = (start_t + step) % type_len;
-                if self.active_counts_by_type[t_idx] >= self.types[t_idx].nominal {
-                    continue;
+
+            let mut mask: u16 = if pt.categories.is_empty() {
+                (1u16 << 9) - 1
+            } else {
+                let mut m = 0u16;
+                for c in &pt.categories {
+                    match c.as_str() {
+                        "food" => m |= (1 << 0) | (1 << 8),
+                        "tools" => m |= (1 << 1) | (1 << 7),
+                        "clothes" => m |= (1 << 2) | (1 << 8),
+                        "containers" => m |= (1 << 3) | (1 << 7) | (1 << 8),
+                        "weapons" => m |= 1 << 4,
+                        "explosives" => m |= 1 << 5,
+                        "books" => m |= 1 << 6,
+                        _ => {}
+                    }
                 }
-                if Self::item_matches_point(&self.types[t_idx], pt) {
-                    chosen_type = Some(t_idx);
+                m
+            };
+
+            candidates.clear();
+            let mut total_weight = 0u64;
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                for &t_idx in &buckets[b] {
+                    let rem = self.types[t_idx]
+                        .nominal
+                        .saturating_sub(self.active_counts_by_type[t_idx]);
+                    if rem == 0 {
+                        continue;
+                    }
+                    if Self::item_matches_point(&self.types[t_idx], pt) {
+                        let w = rem as u64;
+                        total_weight += w;
+                        candidates.push((t_idx, w));
+                    }
+                }
+            }
+            if total_weight == 0 {
+                continue;
+            }
+            let pick = Self::step_rng(&mut self.rng_state) % total_weight;
+            let mut accum = 0u64;
+            let mut chosen_type = candidates[0].0;
+            for &(t_idx, w) in &candidates {
+                accum += w;
+                if pick < accum {
+                    chosen_type = t_idx;
                     break;
                 }
             }
-            let Some(t_idx) = chosen_type else {
-                continue;
-            };
-            if self.spawn_at_point(world, pt_idx, t_idx, rand_deg, now_ms) {
+            if self.spawn_at_point(world, pt_idx, chosen_type, rand_deg, now_ms) {
                 let pt = &self.points[pt_idx];
                 *group_counts.entry(pt.group_key).or_insert(0) += 1;
                 *container_counts.entry(pt.container_key).or_insert(0) += 1;
@@ -822,14 +973,16 @@ impl CeLootSpawner {
         rand_deg: f32,
         now_ms: u64,
     ) -> bool {
+        let seed = Self::step_rng(&mut self.rng_state);
         let pt = &self.points[pt_idx];
+        let rot_flags = self.types[t_idx].rotation_flags;
         let yaw = pt.building_yaw_rad + rand_deg.to_radians();
-        let (sin_y, cos_y) = yaw.sin_cos();
+        let orientation = loot_orientation_matrix(yaw, rot_flags, seed);
         let spec = NetworkObjectSpec {
             kind: EntityKind::Item,
             shape: self.types[t_idx].name.clone(),
             position: pt.world_pos,
-            orientation: [cos_y, 0.0, -sin_y, 0.0, 1.0, 0.0, sin_y, 0.0, cos_y],
+            orientation,
             scale: 1.0,
             parent_net_id: None,
             local: false,
@@ -1524,5 +1677,119 @@ mod tests {
             spawner.restock_tick_with_players(&mut rt, &[], 35.0, 130_000),
             (0, 1)
         );
+    }
+
+    #[test]
+    fn excludes_event_driven_pile_of_wooden_planks_from_building_loot() {
+        let spec = LootTypeSpec {
+            name: "PileOfWoodenPlanks".to_owned(),
+            nominal: 40,
+            min: 20,
+            lifetime: 28800,
+            restock: 0,
+            quantmin: -1,
+            quantmax: -1,
+            cost: 100,
+            flags: LootFlags::default(),
+            category: Some("tools".to_owned()),
+            usages: vec!["Industrial".to_owned()],
+            values: vec![],
+        };
+        assert!(!is_spawnable_ground_loot_spec(&spec));
+    }
+
+    #[test]
+    fn loot_orientation_matrix_applies_rotation_flags_and_preserves_right_handed_det() {
+        let mat3_det = |m: [f32; 9]| -> f32 {
+            m[0] * (m[4] * m[8] - m[5] * m[7])
+                - m[1] * (m[3] * m[8] - m[5] * m[6])
+                + m[2] * (m[3] * m[7] - m[4] * m[6])
+        };
+        let upright = loot_orientation_matrix(0.75, 0, 0);
+        assert!((upright[4] - 1.0).abs() < 1e-6);
+        assert!((mat3_det(upright) - 1.0).abs() < 1e-5);
+
+        // FishingRod rotationFlags = 17 (RF_FRONT=1 | RF_BACK=16) must lay flat (Row 1 Y == 0).
+        for seed in 0..6 {
+            let m = loot_orientation_matrix(1.1, 17, seed);
+            assert!(m[4].abs() < 1e-6, "FishingRod upright Y must be 0, got {}", m[4]);
+            assert!((mat3_det(m) - 1.0).abs() < 1e-5, "det must remain +1");
+        }
+
+        // Verify all 6 single-face flags preserve det == +1 and horizontal flags lay flat (Row 1 Y == 0).
+        for bit in [1u32, 2, 4, 8, 16, 32, 64] {
+            let m = loot_orientation_matrix(0.42, bit, 3);
+            assert!((mat3_det(m) - 1.0).abs() < 1e-5, "bit {bit} det != +1");
+            if matches!(bit, 1 | 4 | 8 | 16) {
+                assert!(m[4].abs() < 1e-6, "bit {bit} upright Y must be 0, got {}", m[4]);
+            }
+        }
+    }
+
+    #[test]
+    fn retail_lootdispatch_bottles_and_nbc_spawn_on_floor_not_shelves() {
+        let proto_xml = r#"<prototype>
+  <group name="Land_Garage" lootmax="6">
+    <usage name="Industrial" />
+    <usage name="Town" />
+    <usage name="Military" />
+    <container name="lootFloor" lootmax="6">
+      <category name="tools" />
+      <category name="food" />
+      <category name="clothes" />
+      <point pos="0.0 0.0 0.0" range="1.2" height="2.2" />
+      <point pos="1.5 0.0 0.0" range="1.2" height="2.2" />
+      <point pos="3.0 0.0 0.0" range="1.2" height="2.2" />
+      <point pos="4.5 0.0 0.0" range="1.2" height="2.2" />
+    </container>
+    <container name="lootShelf" lootmax="2">
+      <category name="tools" />
+      <point pos="0.0 1.2 0.0" range="0.3" height="0.5" />
+    </container>
+  </group>
+</prototype>"#;
+        let pos_xml = r#"<map>
+  <group name="Land_Garage" pos="2000.0 10.0 2000.0" rpy="0 0 0" a="0" />
+</map>"#;
+        let protos = parse_mapgroupproto_xml(proto_xml);
+        let instances = parse_mapgrouppos_xml(pos_xml);
+        let mk = |name: &str, nominal: u32, cat: Option<&str>, usages: Vec<&str>| LootTypeSpec {
+            name: name.to_owned(),
+            nominal,
+            min: 1,
+            lifetime: 600,
+            restock: 0,
+            quantmin: -1,
+            quantmax: -1,
+            cost: 100,
+            flags: LootFlags::default(),
+            category: cat.map(str::to_owned),
+            usages: usages.into_iter().map(str::to_owned).collect(),
+            values: vec![],
+        };
+        let specs = vec![
+            mk("CivSedanDoors_Driver_BlackRust", 1, Some("lootdispatch"), vec!["Industrial"]),
+            mk("WaterBottle", 1, None, vec![]),
+            mk("GlassBottle", 1, None, vec![]),
+            mk("NBCPack_Grey", 1, None, vec!["Military"]),
+            mk("OffroadHatchback", 1, Some("lootdispatch"), vec!["Industrial"]),
+        ];
+        let mut spawner = CeLootSpawner::build(&protos, &instances, &specs, None, 20, 99);
+        let mut rt = WorldReplicationRuntime::new(99, 200.0).unwrap();
+        let spawned = spawner.spawn_initial(&mut rt, 1000);
+        assert_eq!(spawned, 4, "all 4 valid retail specs must spawn, excluding OffroadHatchback hull");
+        let names: Vec<String> = rt.registry().iter_active().map(|o| o.shape.clone()).collect();
+        assert!(names.contains(&"CivSedanDoors_Driver_BlackRust".to_owned()));
+        assert!(names.contains(&"WaterBottle".to_owned()));
+        assert!(names.contains(&"GlassBottle".to_owned()));
+        assert!(names.contains(&"NBCPack_Grey".to_owned()));
+        assert!(!names.contains(&"OffroadHatchback".to_owned()));
+        // CivSedanDoors must not spawn on small shelf (height 0.5m).
+        let door = rt
+            .registry()
+            .iter_active()
+            .find(|o| o.shape == "CivSedanDoors_Driver_BlackRust")
+            .unwrap();
+        assert!((door.position[1] - 10.0).abs() < 0.05);
     }
 }
