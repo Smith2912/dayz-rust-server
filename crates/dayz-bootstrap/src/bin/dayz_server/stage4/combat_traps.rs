@@ -158,7 +158,7 @@ fn horiz_dist_and_dy(a: [f32; 3], b: [f32; 3]) -> (f32, f32) {
 }
 
 impl Stage4Coordinator {
-    pub(super) fn default_ammo_or_mag_capacity(classname: &str) -> u16 {
+    pub(crate) fn default_ammo_or_mag_capacity(classname: &str) -> u16 {
         let low = classname.trim().to_ascii_lowercase();
         if low.starts_with("ammo_") {
             ammo_stack_max(classname)
@@ -358,6 +358,17 @@ impl Stage4Coordinator {
             ),
         );
         self.magazine_ammo.insert(nid, count);
+        if let Some(bullet) =
+            dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(ammo_cls)
+        {
+            let _ = self.world_runtime.set_magazine_ammo_sync(
+                nid,
+                count,
+                bullet,
+                ((100.0 - health_hp) / 100.0).clamp(0.0, 1.0),
+                now_ms,
+            );
+        }
         match &loc {
             CreateLocation::Ground { position, .. } => {
                 self.gameplay_rpc.register_ground_item(GroundItemEntry {
@@ -458,30 +469,73 @@ impl Stage4Coordinator {
         }
     }
 
-    fn resolve_load_magazine_pair(
+    pub(super) fn resolve_load_magazine_pair(
         &self,
         session: SessionId,
         main_item_oid: Option<u64>,
         target_oid: Option<u64>,
     ) -> Option<(NetId, u64, String, NetId, u64, String)> {
-        let a_oid = main_item_oid.filter(|&o| o != 0)?;
-        let b_oid = target_oid.filter(|&o| o != 0)?;
-        if a_oid == b_oid {
-            return None;
-        }
+        let a_oid = main_item_oid
+            .filter(|&o| o != 0)
+            .or_else(|| self.session_hands_item.get(&session).copied())?;
         let (a_nid, a_cls) = self.accessible(session, a_oid)?;
-        let (b_nid, b_cls) = self.accessible(session, b_oid)?;
         let a_low = a_cls.to_ascii_lowercase();
-        let b_low = b_cls.to_ascii_lowercase();
         let is_mag = |l: &str| l.starts_with("mag_") || l.starts_with("clip_");
         let is_ammo = |l: &str| l.starts_with("ammo_");
+
         let ((mag_nid, mag_oid, mag_cls), (ammo_nid, ammo_oid, ammo_cls)) =
-            if is_mag(&a_low) && is_ammo(&b_low) {
-                ((a_nid, a_oid, a_cls), (b_nid, b_oid, b_cls))
-            } else if is_mag(&b_low) && is_ammo(&a_low) {
-                ((b_nid, b_oid, b_cls), (a_nid, a_oid, a_cls))
+            if let Some(b_oid) = target_oid.filter(|&o| o != 0) {
+                if a_oid == b_oid {
+                    return None;
+                }
+                let (b_nid, b_cls) = self.accessible(session, b_oid)?;
+                let b_low = b_cls.to_ascii_lowercase();
+                if is_mag(&a_low) && is_ammo(&b_low) {
+                    ((a_nid, a_oid, a_cls), (b_nid, b_oid, b_cls))
+                } else if is_mag(&b_low) && is_ammo(&a_low) {
+                    ((b_nid, b_oid, b_cls), (a_nid, a_oid, a_cls))
+                } else {
+                    return None;
+                }
             } else {
-                return None;
+                // Retail `ActionLoadMagazineQuick(314)` has `HasTarget() == false` and pulls
+                // compatible loose ammunition from the player's inventory (`GetPreparedMagazine()`).
+                if !is_mag(&a_low) || self.is_firearm_parent(a_nid) {
+                    return None;
+                }
+                let player_oid = self.sessions.get(&session)?.world_object_id?;
+                let player_nid = self
+                    .world_runtime
+                    .registry()
+                    .get_by_object_id(player_oid)?
+                    .net_id;
+                let mut stack = vec![player_nid];
+                let mut found_ammo: Option<(NetId, u64, String)> = None;
+                while let Some(cur) = stack.pop() {
+                    for &child_nid in self.world_runtime.registry().children_of(cur) {
+                        let Some(obj) = self.world_runtime.registry().get(child_nid) else {
+                            continue;
+                        };
+                        if !obj.is_active() || obj.is_destroyed {
+                            continue;
+                        }
+                        if obj.kind == EntityKind::Item {
+                            let low = obj.shape.to_ascii_lowercase();
+                            if is_ammo(&low)
+                                && ammo_compatible_with_magazine(&obj.shape, &a_cls)
+                                && self.magazine_count(child_nid, &obj.shape) > 0
+                            {
+                                found_ammo = Some((child_nid, obj.object_id, obj.shape.clone()));
+                                break;
+                            }
+                        }
+                        stack.push(child_nid);
+                    }
+                    if found_ammo.is_some() {
+                        break;
+                    }
+                }
+                ((a_nid, a_oid, a_cls), found_ammo?)
             };
         if self.is_firearm_parent(mag_nid) {
             return None;
@@ -662,6 +716,23 @@ impl Stage4Coordinator {
         target_oid: Option<u64>,
         now_ms: u64,
     ) -> &'static str {
+        self.execute_load_magazine_rounds(server, session, main_item_oid, target_oid, None, now_ms)
+    }
+
+    pub(super) fn execute_load_magazine_rounds<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        &mut self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        session: SessionId,
+        main_item_oid: Option<u64>,
+        target_oid: Option<u64>,
+        max_rounds: Option<u16>,
+        now_ms: u64,
+    ) -> &'static str {
         let Some((mag_nid, _, mag_cls, ammo_nid, ammo_oid, ammo_cls)) =
             self.resolve_load_magazine_pair(session, main_item_oid, target_oid)
         else {
@@ -670,7 +741,10 @@ impl Stage4Coordinator {
         let cap = Self::default_magazine_capacity_for_classname(&mag_cls);
         let cur = self.magazine_count(mag_nid, &mag_cls).min(cap);
         let avail = self.magazine_count(ammo_nid, &ammo_cls);
-        let transfer = cap.saturating_sub(cur).min(avail);
+        let mut transfer = cap.saturating_sub(cur).min(avail);
+        if let Some(limit) = max_rounds {
+            transfer = transfer.min(limit);
+        }
         if transfer == 0 {
             return "load_magazine_rejected";
         }

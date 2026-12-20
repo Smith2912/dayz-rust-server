@@ -281,6 +281,15 @@ pub struct CreatureAgent {
     /// Remaining windup time before an in-flight infected melee swing connects (`ZombieBase.c` `WasHit`).
     pub pending_attack_windup_secs: f32,
     pub pending_attack_damage: f32,
+    /// Vanilla `CfgAIBehaviours.Infected.AlertSystem` alertness meter (`0..=100`).
+    /// `< 20`: Calm, `20..80`: Alert/Disturbed, `>= 80`: Chase/Attracted.
+    pub alert_level: f32,
+    /// Remaining delay before `alert_level` begins decaying (`DropDelay = 1.0`).
+    pub alert_decay_delay_secs: f32,
+    /// Remaining bleed wound timer from sharp melee cuts.
+    pub bleed_timer_secs: f32,
+    /// Health loss per second while bleeding from sharp melee cuts.
+    pub bleed_dps: f32,
     pub attack_sequence: u32,
     pub corpse_timer_secs: f32,
     rng_state: u64,
@@ -1028,6 +1037,10 @@ impl CreatureAiWorld {
             pending_attack_windup_secs: 0.0,
             pending_attack_target_id: None,
             pending_attack_damage: 0.0,
+            alert_level: 0.0,
+            alert_decay_delay_secs: 0.0,
+            bleed_timer_secs: 0.0,
+            bleed_dps: 0.0,
             turn_cmd_cooldown_secs: 0.0,
             actual_speed_mps: None,
             crawling: false,
@@ -1118,6 +1131,24 @@ impl CreatureAiWorld {
     }
 
     /// Apply damage and immediately aggro living infected/hostiles onto `attacker_player_id`.
+    pub fn apply_bleed(&mut self, creature_id: u64, duration_secs: f32, dps: f32) -> bool {
+        if !duration_secs.is_finite() || !dps.is_finite() || duration_secs <= 0.0 || dps <= 0.0 {
+            return false;
+        }
+        let Some(&idx) = self.id_to_index.get(&creature_id) else {
+            return false;
+        };
+        let Some(agent) = self.agents.get_mut(idx) else {
+            return false;
+        };
+        if !agent.alive || agent.brain == AiBrainState::Dead {
+            return false;
+        }
+        agent.bleed_timer_secs = agent.bleed_timer_secs.max(duration_secs);
+        agent.bleed_dps = agent.bleed_dps.max(dps);
+        true
+    }
+
     pub fn apply_damage_with_attacker(
         &mut self,
         creature_id: u64,
@@ -1175,7 +1206,11 @@ impl CreatureAiWorld {
             if let Some(pid) = attacker_player_id {
                 agent.last_known = None;
                 agent.target_player_id = Some(pid);
-                agent.aggro_memory_secs = 12.0;
+                agent.aggro_memory_secs = 10.0;
+                if agent.kind == CreatureKind::Infected {
+                    agent.alert_level = 100.0;
+                    agent.alert_decay_delay_secs = 1.0;
+                }
                 agent.brain = if agent.kind.is_prey() {
                     AiBrainState::Flee
                 } else {
@@ -2362,6 +2397,32 @@ fn step_single_agent<const HAS_WORLD_GEO: bool>(
         return;
     }
 
+    if agent.bleed_timer_secs > 0.0 && agent.bleed_dps > 0.0 {
+        let bleed_dt = dt_secs.min(agent.bleed_timer_secs);
+        agent.bleed_timer_secs = (agent.bleed_timer_secs - dt_secs).max(0.0);
+        agent.health = (agent.health - agent.bleed_dps * bleed_dt).max(0.0);
+        if agent.bleed_timer_secs == 0.0 {
+            agent.bleed_dps = 0.0;
+        }
+        if agent.health == 0.0 {
+            agent.alive = false;
+            agent.brain = AiBrainState::Dead;
+            agent.velocity = [0.0, 0.0, 0.0];
+            agent.actual_speed_mps = Some(0.0);
+            agent.pending_attack_windup_secs = 0.0;
+            agent.pending_attack_target_id = None;
+            agent.pending_attack_damage = 0.0;
+            agent.bleed_timer_secs = 0.0;
+            agent.bleed_dps = 0.0;
+            agent.revision = tick_rev;
+            events_out.push(CreatureAiEvent::Died {
+                creature_id: agent.id,
+                kind: agent.kind,
+            });
+            return;
+        }
+    }
+
     let prev_attack_cooldown = agent.attack_cooldown_remaining_secs;
     if prev_attack_cooldown > 0.0 {
         agent.attack_cooldown_remaining_secs = (prev_attack_cooldown - dt_secs).max(0.0);
@@ -2989,6 +3050,7 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_PatrolNormal_Autumn", [100.0, 0.0, 100.0], 10.0, None)
             .unwrap();
+        world.agents[0].alert_level = 100.0;
         let target = [AiPlayerTarget {
             player_id: 1,
             position: [115.0, 0.0, 100.0], // due East (+X)
@@ -3079,6 +3141,7 @@ mod tests {
 
         // Distant player (20m away) -> jog (~3.15 m/s -> anim Speed ~2.04 matching movementSpeedMapping) after smooth accel ramp
         let wpos = wander.position;
+        world.agents[0].alert_level = 100.0;
         // This test isolates acceleration. Put the target in the visual cone.
         world.agents[0].yaw_radians = std::f32::consts::FRAC_PI_2;
         for _ in 0..8 {
@@ -3173,6 +3236,7 @@ mod tests {
                 None,
             )
             .unwrap();
+        world.agents[0].alert_level = 100.0;
         let target = [AiPlayerTarget {
             player_id: 1,
             position: [120.0, 0.0, 100.0],
@@ -3272,10 +3336,11 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [3.0, 5.0, 3.0], 10.0, None)
             .unwrap();
+        world.agents[0].alert_level = 100.0;
         let target = [AiPlayerTarget {
             player_id: 1,
             position: [18.0, 5.0, 17.0],
-            noise_radius: 20.0,
+            noise_radius: 25.0,
         }];
 
         // With door closed, infected chases up toward the doorway around x <= 6.2 and stops.
@@ -3427,6 +3492,7 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [100.0, 0.0, 100.0], 10.0, None)
             .unwrap();
+        world.agents[0].alert_level = 100.0;
         let target = [AiPlayerTarget {
             player_id: 1,
             position: [101.0, 0.0, 100.0],
@@ -3456,6 +3522,9 @@ mod tests {
         let b = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [100.05, 0.0, 100.0], 10.0, None)
             .unwrap();
+        for agent in &mut world.agents {
+            agent.alert_level = 100.0;
+        }
         let target = [AiPlayerTarget {
             player_id: 1,
             position: [100.0, 0.0, 101.0],
@@ -3557,6 +3626,7 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [100.0, 0.0, 100.0], 10.0, None)
             .unwrap();
+        world.agents[0].alert_level = 100.0;
         let close_target = [AiPlayerTarget {
             player_id: 1,
             position: [101.0, 0.0, 100.0],
@@ -3678,7 +3748,7 @@ mod tests {
             noise_radius: 0.0,
         }];
         let mut hits = 0usize;
-        for _ in 0..30 {
+        for _ in 0..80 {
             let out = world.step_ai(0.05, &quiet_target, None, None);
             hits += out.combat_hits.len();
         }
@@ -3766,7 +3836,9 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [100.0, 0.0, 100.0], 10.0, None)
             .unwrap();
-        world.agents.iter_mut().find(|a| a.id == id).unwrap().yaw_radians = 0.0;
+        let a0 = world.agents.iter_mut().find(|a| a.id == id).unwrap();
+        a0.yaw_radians = 0.0;
+        a0.alert_level = 100.0;
         let close_target = [AiPlayerTarget {
             player_id: 1,
             position: [100.0, 0.0, 101.35],
@@ -3797,6 +3869,7 @@ mod tests {
         let id = world
             .spawn_agent(CreatureKind::Infected, "ZmbM_HermitSkinny_Base", [100.0, 0.0, 100.0], 10.0, None)
             .unwrap();
+        world.agents[0].alert_level = 100.0;
         let target = [AiPlayerTarget {
             player_id: 1,
             position: [108.0, 0.0, 100.0],
@@ -3842,7 +3915,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        world.agents.iter_mut().find(|a| a.id == id).unwrap().yaw_radians = 0.0;
+        let a0 = world.agents.iter_mut().find(|a| a.id == id).unwrap();
+        a0.yaw_radians = 0.0;
+        a0.alert_level = 100.0;
         let front_close = [AiPlayerTarget {
             player_id: 1,
             position: [100.0, 0.0, 101.20],
@@ -3877,7 +3952,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        world2.agents.iter_mut().find(|a| a.id == id2).unwrap().yaw_radians = 0.0;
+        let a2 = world2.agents.iter_mut().find(|a| a.id == id2).unwrap();
+        a2.yaw_radians = 0.0;
+        a2.alert_level = 100.0;
         let out2 = world2.step_ai(0.05, &front_close, None, None);
         assert!(out2
             .events
@@ -3917,7 +3994,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        world.agents.iter_mut().find(|a| a.id == id).unwrap().yaw_radians = std::f32::consts::PI; // facing -Z, directly away from player
+        let a0 = world.agents.iter_mut().find(|a| a.id == id).unwrap();
+        a0.yaw_radians = std::f32::consts::PI; // facing -Z, directly away from player
+        a0.alert_level = 100.0;
         let target_in_pos_z = [AiPlayerTarget {
             player_id: 1,
             position: [100.0, 0.0, 101.0],
@@ -4168,7 +4247,12 @@ mod tests {
         );
         world.add_smoke([6500.0, 10.0, 2402.5]);
 
-        // Reference exhaustive linear sense oracle matching pre-optimization perception.rs.
+        for a in &mut world.agents {
+            if a.kind == CreatureKind::Infected {
+                a.alert_level = 85.0;
+            }
+        }
+        // Reference exhaustive linear sense oracle matching vanilla Infected alertness & wildlife perception.
         let oracle_sense = |agent: &mut CreatureAgent,
                             players: &[AiPlayerTarget],
                             vis: &[(u64, f32)],
@@ -4176,8 +4260,6 @@ mod tests {
                             dt: f32|
          -> Option<(Option<u64>, [f32; 3], f32)> {
             let infected = agent.kind == CreatureKind::Infected;
-            let base = agent.kind.awareness_radius();
-            let mut best: Option<(Option<u64>, [f32; 3], f32)> = None;
             let (fx, fz) = agent.yaw_radians.sin_cos();
             let obscured = |a: [f32; 3], b: [f32; 3]| -> bool {
                 smoke.iter().any(|(center, _)| {
@@ -4190,6 +4272,121 @@ mod tests {
                         <= 16.0
                 })
             };
+            if infected {
+                let is_fresh_hit = agent.aggro_memory_secs > 0. && agent.last_known.is_none();
+                let mut best: Option<(u64, [f32; 3], f32, f32, bool, usize)> = None;
+                for (orig_idx, p) in players.iter().enumerate() {
+                    let [x, y, z] = agent.position;
+                    let [px, py, pz] = p.position;
+                    let (dx, dz) = (px - x, pz - z);
+                    let d2 = dx * dx + dz * dz;
+                    let noise = p.noise_radius.max(0.);
+                    if is_fresh_hit {
+                        if agent.target_player_id == Some(p.player_id) {
+                            best = Some((p.player_id, p.position, d2, 1000.0, true, orig_idx));
+                            break;
+                        }
+                        continue;
+                    }
+                    let visibility = vis.iter().find(|(id, _)| *id == p.player_id).map(|(_, v)| *v).unwrap_or(1.);
+                    let vis_max_r = (40.0 * visibility).max(2.5);
+                    let max_r = vis_max_r.max(noise);
+                    if !d2.is_finite() || !py.is_finite() || d2 > max_r * max_r {
+                        continue;
+                    }
+                    let dy = py - y;
+                    let d3_sq = d2 + dy * dy;
+                    let mut noise_gain = 0.0f32;
+                    let mut instant = false;
+                    if noise > 0.0 && d3_sq <= noise * noise {
+                        if noise >= 30.0 {
+                            instant = true;
+                            noise_gain = 1000.0;
+                        } else {
+                            noise_gain = (1.0 - d3_sq.sqrt() / noise).clamp(0.0, 1.0) * noise * 4.5;
+                        }
+                    }
+                    let mut vis_gain = 0.0f32;
+                    if d2 <= vis_max_r * vis_max_r {
+                        let dist = d2.sqrt();
+                        if dy.abs() <= 3.0 + dist * 0.6 {
+                            let contact = dist <= 2.5;
+                            let mut raw_vis = 0.0f32;
+                            if contact {
+                                raw_vis = 2.0 * (1.0 - dist / 5.0).max(0.5);
+                            } else {
+                                let forward = (dx * fx + dz * fz) / dist.max(0.001);
+                                if forward >= 0.85 {
+                                    let close_r = (10.0 * visibility).max(2.5);
+                                    let vs = visibility.max(0.35);
+                                    raw_vis = if dist <= close_r {
+                                        1.5 * vs
+                                    } else {
+                                        (0.15 + 0.85 * ((vis_max_r - dist) / (vis_max_r - close_r).max(1.0)).clamp(0.0, 1.0)) * vs
+                                    };
+                                } else if forward >= 0.40 {
+                                    let periph_r = (20.0 * visibility).max(2.5);
+                                    if dist <= periph_r {
+                                        raw_vis = 0.55 * (0.15 + 0.85 * ((periph_r - dist) / periph_r).clamp(0.0, 1.0)) * visibility.max(0.35);
+                                    }
+                                }
+                            }
+                            if raw_vis > 0.0 && (contact || !obscured(agent.position, p.position)) {
+                                let mm = if noise >= 12.0 { 1.4 } else { 1.0 };
+                                vis_gain = raw_vis * 20.0 * mm;
+                            }
+                        }
+                    }
+                    let gain = noise_gain + vis_gain;
+                    if gain <= 0.0 && !instant {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some((_, _, bd2, bgain, binst, bidx)) => {
+                            (instant && !binst)
+                                || (instant == binst
+                                    && (gain > bgain + 1e-4
+                                        || ((gain - bgain).abs() <= 1e-4
+                                            && (d2 < bd2 - 1e-4
+                                                || ((d2 - bd2).abs() <= 1e-4 && orig_idx < bidx)))))
+                        }
+                    };
+                    if better {
+                        best = Some((p.player_id, p.position, d2, gain, instant, orig_idx));
+                    }
+                }
+                if let Some((pid, pos, d2, gain, instant, _)) = best {
+                    agent.alert_level = if instant { 100.0 } else { (agent.alert_level + gain * dt).min(100.0) };
+                    agent.alert_decay_delay_secs = 1.0;
+                    agent.target_player_id = Some(pid);
+                    agent.last_known = Some(pos);
+                    if agent.alert_level >= 80.0 {
+                        agent.aggro_memory_secs = 10.0;
+                        return Some((Some(pid), pos, d2));
+                    }
+                    if agent.alert_level >= 20.0 {
+                        agent.aggro_memory_secs = agent.aggro_memory_secs.max(4.0);
+                        return Some((None, pos, d2));
+                    }
+                    return None;
+                }
+                if agent.alert_decay_delay_secs > 0.0 {
+                    agent.alert_decay_delay_secs = (agent.alert_decay_delay_secs - dt).max(0.0);
+                } else {
+                    agent.alert_level = (agent.alert_level - if agent.alert_level > 20.0 { 2.5 } else { 1.0 } * dt).max(0.0);
+                }
+                agent.aggro_memory_secs = (agent.aggro_memory_secs - dt).max(0.);
+                let position = agent.last_known?;
+                let distance_sq = (position[0] - agent.position[0]).powi(2) + (position[2] - agent.position[2]).powi(2);
+                if agent.aggro_memory_secs <= 0. || distance_sq < 0.36 {
+                    agent.last_known = None;
+                    return None;
+                }
+                return Some((None, position, distance_sq));
+            }
+            let base = agent.kind.awareness_radius();
+            let mut best: Option<(Option<u64>, [f32; 3], f32)> = None;
             for p in players {
                 let [x, y, z] = agent.position;
                 let [px, py, pz] = p.position;
@@ -4207,25 +4404,15 @@ mod tests {
                     continue;
                 }
                 let distance = d2.sqrt();
-                let forward = (dx * fx + dz * fz) / distance.max(0.001);
-                let hearing = if infected && forward < -0.5 {
-                    noise * 0.65
-                } else {
-                    noise
-                };
-                let audible = d2 + (py - y).powi(2) <= hearing * hearing;
+                let audible = d2 + (py - y).powi(2) <= noise * noise;
                 let visibility = vis
                     .iter()
                     .find(|(id, _)| *id == p.player_id)
                     .map(|(_, v)| *v)
                     .unwrap_or(1.);
                 let contact = distance <= 2.;
-                let in_cone =
-                    !infected || contact || forward >= if remembered { -0.5 } else { 0.342 };
-                let visible = in_cone
-                    && (contact || distance <= (base + noise) * visibility)
-                    && (py - y).abs() <= 3. + distance * 0.6
-                    && (!infected || contact || !obscured(agent.position, p.position));
+                let visible = (contact || distance <= (base + noise) * visibility)
+                    && (py - y).abs() <= 3. + distance * 0.6;
                 if fresh_hit || audible || visible {
                     best = Some((Some(p.player_id), p.position, d2));
                 }
@@ -4300,6 +4487,12 @@ mod tests {
             })
             .collect();
 
+        for a in &mut seq.agents {
+            a.alert_level = 100.0;
+        }
+        for a in &mut par.agents {
+            a.alert_level = 100.0;
+        }
         let mut seq_out = AiTickOutcome::default();
         let mut par_out = AiTickOutcome::default();
         for _ in 0..3 {
@@ -4385,25 +4578,65 @@ mod tests {
                 .unwrap();
         }
         world.player_index.build(&players, &world.perception);
+        for a in &mut world.agents {
+            a.alert_level = 85.0;
+        }
         for idx in 0..world.agents.len() {
             let mut got_a = world.agents[idx].clone();
             let got = got_a
                 .sense_indexed(&world.player_index, &world.perception, 0.05, None, None, &[], &[])
                 .map(|g| (g.player, g.position, g.distance_sq.to_bits()));
-            let mut best_linear: Option<(Option<u64>, [f32; 3], u32)> = None;
-            let mut best_d2 = f32::INFINITY;
-            for p in &players {
+            let (fx, fz) = world.agents[idx].yaw_radians.sin_cos();
+            let mut best_linear: Option<(u64, [f32; 3], f32, f32, usize)> = None;
+            for (orig_idx, p) in players.iter().enumerate() {
                 let dx = p.position[0] - world.agents[idx].position[0];
                 let dz = p.position[2] - world.agents[idx].position[2];
                 let d2 = dx * dx + dz * dz;
-                if d2 < best_d2 && d2 <= (12.0 * 0.65_f32).powi(2) {
-                    best_d2 = d2;
-                    best_linear = Some((Some(p.player_id), p.position, d2.to_bits()));
+                let max_r = 40.0_f32;
+                if d2 > max_r * max_r {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let mut gain = 0.0f32;
+                if p.noise_radius > 0.0 && d2 <= p.noise_radius * p.noise_radius {
+                    gain += (1.0 - dist / p.noise_radius).clamp(0.0, 1.0) * p.noise_radius * 4.5;
+                }
+                let mut raw_vis = 0.0f32;
+                if dist <= 2.5 {
+                    raw_vis = 2.0 * (1.0 - dist / 5.0).max(0.5);
+                } else {
+                    let forward = (dx * fx + dz * fz) / dist.max(0.001);
+                    if forward >= 0.85 {
+                        raw_vis = if dist <= 10.0 {
+                            1.5
+                        } else {
+                            0.15 + 0.85 * ((40.0 - dist) / 30.0).clamp(0.0, 1.0)
+                        };
+                    } else if forward >= 0.40 && dist <= 20.0 {
+                        raw_vis = 0.55 * (0.15 + 0.85 * ((20.0 - dist) / 20.0).clamp(0.0, 1.0));
+                    }
+                }
+                if raw_vis > 0.0 {
+                    gain += raw_vis * 20.0 * if p.noise_radius >= 12.0 { 1.4 } else { 1.0 };
+                }
+                if gain <= 0.0 {
+                    continue;
+                }
+                let better = match best_linear {
+                    None => true,
+                    Some((_, _, bd2, bgain, bidx)) => {
+                        gain > bgain + 1e-4
+                            || ((gain - bgain).abs() <= 1e-4
+                                && (d2 < bd2 - 1e-4
+                                    || ((d2 - bd2).abs() <= 1e-4 && orig_idx < bidx)))
+                    }
+                };
+                if better {
+                    best_linear = Some((p.player_id, p.position, d2, gain, orig_idx));
                 }
             }
-            if best_linear.is_some() {
-                assert_eq!(got, best_linear, "5km hash fallback mismatch on agent #{idx}");
-            }
+            let want = best_linear.map(|(pid, pos, d2, _, _)| (Some(pid), pos, d2.to_bits()));
+            assert_eq!(got, want, "5km hash fallback mismatch on agent #{idx}");
         }
 
         // 2) Vertical Z-dominant line with exact zero-distance overlaps and >=5 colliding neighbors per

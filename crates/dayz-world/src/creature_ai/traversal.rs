@@ -10,7 +10,23 @@ pub(super) struct Vault {
 }
 
 impl Vault {
-    const DURATION: f32 = 0.65;
+    /// Retail `ZombieBase.c:GetVaultType(height)`.
+    pub(super) fn vault_type(&self) -> i32 {
+        let h = self.span.height;
+        if h <= 0.6 {
+            0
+        } else if h <= 1.1 {
+            1
+        } else if h <= 1.6 {
+            2
+        } else {
+            3
+        }
+    }
+
+    pub(super) fn duration(&self) -> f32 {
+        if self.vault_type() <= 1 { 0.65 } else { 0.90 }
+    }
 
     fn position_at(&self, t: f32) -> [f32; 3] {
         if t >= 1. {
@@ -117,7 +133,7 @@ impl CreatureAgent {
 
     pub(super) fn advance_vault(&mut self, mut v: Box<Vault>, dt: f32, rev: u64) {
         v.elapsed += dt;
-        let t = (v.elapsed / Vault::DURATION).min(1.);
+        let t = (v.elapsed / v.duration()).min(1.);
         self.velocity = [0.; 3];
         self.last_turn_delta_deg = 0.;
         self.position = v.position_at(t);
@@ -128,7 +144,7 @@ impl CreatureAgent {
     pub(super) fn cancel_vault(&mut self) {
         if let Some(v) = self.vault.take() {
             let crossing = (v.span.enter + v.span.exit) * 0.5;
-            self.position = if v.elapsed < crossing * Vault::DURATION {
+            self.position = if v.elapsed < crossing * v.duration() {
                 v.start
             } else {
                 v.landing

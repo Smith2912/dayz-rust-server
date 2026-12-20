@@ -210,6 +210,12 @@ impl StaticBuildingColliderIndex {
         self.cast(origin, target, [0.; 3], false, false)
     }
 
+    /// Closest intersection against precise building geometry triangles only (ignores coarse AABBs).
+    #[inline]
+    pub fn raycast_mesh(&self, origin: Point, target: Point) -> Option<(u64, f32)> {
+        self.cast(origin, target, [0.; 3], true, false)
+    }
+
     #[inline]
     pub fn mesh_occludes(&self, origin: Point, target: Point) -> bool {
         self.cast(origin, target, [0.; 3], true, true).is_some()

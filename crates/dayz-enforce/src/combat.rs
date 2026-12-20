@@ -220,7 +220,7 @@ impl MeleeWeaponSpec {
             return Self::unarmed_fists();
         };
         with_lower_ascii(name, |lower| {
-            if lower.contains("axe") || lower.contains("hatchet") {
+            if lower.contains("axe") || lower.contains("hatchet") || lower.contains("pickaxe") {
                 Self {
                     is_sharp: true,
                     reach_m: 3.5,
@@ -253,6 +253,21 @@ impl MeleeWeaponSpec {
                 || lower.contains("bayonet")
                 || lower.contains("sickle")
                 || lower.contains("scythe")
+                || lower.contains("jambiya")
+                || lower.contains("akinaka")
+                || lower.contains("scimitar")
+                || lower.contains("fange")
+                || lower.contains("doner")
+                || lower.contains("screwdriver")
+                || lower.contains("hayhook")
+                || lower.contains("pitchfork")
+                || lower.contains("spear")
+                || lower.contains("farminghoe")
+                || lower.contains("handsaw")
+                || lower.contains("hacksaw")
+                || lower.contains("canopener")
+                || lower.contains("barbedbaseballbat")
+                || lower.contains("nailedbaseballbat")
             {
                 Self {
                     is_sharp: true,
@@ -280,7 +295,6 @@ impl MeleeWeaponSpec {
                 || lower.contains("hammer")
                 || lower.contains("wrench")
                 || lower.contains("shovel")
-                || lower.contains("pickaxe")
             {
                 Self {
                     is_sharp: false,
@@ -3131,5 +3145,32 @@ mod tests {
         assert!(!live_rifle.apply_weapon_action(AT_WPN_EJECT_BULLET, None, Some(&mut rifle_mag)).accepted);
         assert_eq!(rifle_mag, 4, "live chamber must not burn magazine ammo on AT_WPN_EJECT_BULLET");
         assert!(live_rifle.has_live_round());
+    }
+
+    #[test]
+    fn sharp_melee_tools_cause_high_bleed_probability() {
+        for name in [
+            "Pickaxe",
+            "Screwdriver",
+            "Jambiya",
+            "KitchenKnife",
+            "Hacksaw",
+            "Pitchfork",
+            "BarbedBaseballBat",
+            "NailedBaseballBat",
+        ] {
+            let spec = MeleeWeaponSpec::from_weapon_classname(Some(name));
+            assert!(spec.is_sharp, "{name} must be classified as sharp");
+            assert!(
+                spec.light_profile.bleed_probability >= 0.50,
+                "{name} light bleed probability too low: {}",
+                spec.light_profile.bleed_probability
+            );
+            assert!(
+                spec.heavy_profile.bleed_probability >= 0.80,
+                "{name} heavy bleed probability too low: {}",
+                spec.heavy_profile.bleed_probability
+            );
+        }
     }
 }

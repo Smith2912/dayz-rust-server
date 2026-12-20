@@ -41,54 +41,142 @@ mod catalog;
 pub use catalog::RecipeCatalog;
 
 const KNIFE_OR_BLADE_TOKENS: &[&str] = &[
+    "sickle",
+    "hacksaw",
+    "handsaw",
     "kitchenknife",
-    "huntingknife",
-    "combatknife",
     "steakknife",
+    "hayhook",
     "stoneknife",
-    "boneknife",
-    "crudemachete",
-    "orientalmachete",
-    "machete",
+    "cleaver",
+    "combatknife",
+    "jambiya",
+    "huntingknife",
+    "kukriknife",
     "kukri",
     "fangeknife",
-    "cleaver",
-    "sickle",
+    "machete",
+    "crudemachete",
+    "orientalmachete",
     "screwdriver",
-    "firefighteraxe",
+    "crowbar",
+    "pickaxe",
     "woodaxe",
     "hatchet",
+    "firefighteraxe",
+    "sword",
+    "ak_bayonet",
+    "m9a1_bayonet",
+    "mosin_bayonet",
+    "sks_bayonet",
+    "farminghoe",
+    "shovel",
+    "fieldshovel",
+    "boneknife",
+    "iceaxe",
+    "bricktrowel",
+    "scimitar",
+    "donerknife",
+    "akinaka",
     "knife",
 ];
 
 const CLOTHING_FOR_RAGS_TOKENS: &[&str] = &[
-    "tshirt",
-    "shirt",
-    "hoodie",
-    "jacket",
-    "raincoat",
-    "tracksuitjacket",
-    "fieldjacket",
-    "huntingjacket",
-    "sweater",
-    "blouse",
-    "dress",
-    "skirt",
-    "jeans",
-    "pants",
-    "cargopants",
-    "tracksuitpants",
-    "hunterpants",
-    "shorts",
-    "bandana",
     "armband",
+    "bdujacket",
+    "bdupants",
+    "balaclava3holes",
+    "balaclavamask",
+    "balaclava",
+    "bandana",
+    "blouse",
+    "breeches",
+    "canvaspantsmidi",
+    "canvaspants",
+    "cargopants",
+    "chernarussportshirt",
+    "denimjacket",
+    "dress",
+    "eyepatch",
+    "firefighterjacket",
+    "firefighterspants",
+    "flag",
+    "gorkaejacket",
+    "gorkapants",
+    "gulagjacket",
+    "hikingjacket",
+    "hoodie",
+    "hunterpants",
+    "huntingjacket",
+    "jacket",
+    "jeans",
+    "jumpsuitjacket",
+    "jumpsuitpants",
+    "labcoat",
+    "legscover",
+    "m65jacket",
+    "mansuit",
+    "medicalscrubspants",
+    "medicalscrubsshirt",
+    "militarysweater",
+    "minidress",
+    "mouthrag",
+    "nursedress",
+    "omkjacket",
+    "omkpants",
+    "pants",
+    "paramedicjacket",
+    "paramedicpants",
+    "policejacket",
+    "policejacketorel",
+    "policepants",
+    "policepantsorel",
+    "prisonuniformjacket",
+    "prisonuniformpants",
+    "raincoat",
+    "santasbeard",
+    "shemag",
+    "shemagh",
+    "shirt",
+    "shortjeans",
+    "shorts",
+    "skirt",
+    "slackspants",
+    "sweater",
+    "tshirt",
+    "ttskopants",
+    "ttskojacket",
+    "tacticalshirt",
+    "telnyashkashirt",
+    "torsocover",
+    "tracksuitjacket",
+    "tracksuitpants",
+    "usmcjacket",
+    "usmcpants",
     "ushanka",
     "baseballcap",
     "beaniehat",
-    "balaclava",
-    "balaclava3holes",
+    "womansuit",
     "woolcoat",
+    "woolglovesfingerless",
+    "woolgloves",
 ];
+
+fn retail_rag_quantity(classname: &str) -> f32 {
+    let low = classname.trim().to_ascii_lowercase();
+    let base = low.split_once('_').map_or(low.as_str(), |(b, _)| b);
+    match base {
+        "armband" | "bandana" | "balaclavamask" | "eyepatch" | "mouthrag" | "santasbeard"
+        | "woolgloves" | "woolglovesfingerless" => 1.0,
+        "tshirt" | "blouse" | "breeches" | "shortjeans" | "skirt" | "balaclava3holes"
+        | "balaclava" => 2.0,
+        "flag" | "minidress" => 6.0,
+        "raincoat" => 5.0,
+        "hoodie" | "shirt" | "sweater" | "hikingjacket" | "jumpsuitjacket" | "labcoat"
+        | "mansuit" | "shemag" | "shemagh" | "tacticalshirt" | "torsocover" | "legscover" => 4.0,
+        _ => 3.0,
+    }
+}
 
 const KINDLING: &[&str] = &[
     "oakbark",
@@ -363,17 +451,34 @@ pub const CRAFTING_RECIPES: &[CraftingRecipe] = &[
             "steakknife",
             "stoneknife",
             "boneknife",
+            "fangeknife",
+            "kukri",
+            "cleaver",
+            "sickle",
+            "jambiya",
             "hatchet",
             "machete",
             "bayonet",
+            "hacksaw",
+            "handsaw",
             "screwdriver",
             "axe",
             "pickaxe",
+            "iceaxe",
+            "farminghoe",
             "shovel",
             "crowbar",
             "hammer",
+            "mace",
             "pipe",
             "wrench",
+            "pliers",
+            "baseballbat",
+            "spear",
+            "pitchfork",
+            "meattenderizer",
+            "sword",
+            "bricktrowel",
             "smallstone",
         ],
         input_b_tokens: &[
@@ -667,6 +772,10 @@ pub fn execute_crafting(
             _ => 200.,
         });
     }
+    if r.name == "CraftRag" {
+        let cloth = if swapped { a } else { b };
+        output_quantity = Some(retail_rag_quantity(&cloth.classname));
+    }
     let whole = matches!(
         r.name,
         "CraftSalineBagIV"
@@ -744,7 +853,7 @@ mod tests {
         };
         let out = execute_crafting(Some(109), Some(&knife), Some(&tshirt)).expect("CraftRag");
         assert_eq!(out.output_classname, "Rag");
-        assert_eq!(out.output_quantity, Some(4.0));
+        assert_eq!(out.output_quantity, Some(2.0));
         assert!(out.damage_a_hp > 0.0);
         assert!(out.consume_all_b);
 
@@ -857,6 +966,29 @@ mod tests {
             assert_eq!(forward.output_classname, reverse.output_classname);
             assert_eq!(forward.consume_a_qty, reverse.consume_b_qty);
             assert_eq!(forward.damage_a_hp, reverse.damage_b_hp);
+        }
+    }
+
+    #[test]
+    fn craft_rag_covers_retail_tools_clothing_and_quantities() {
+        let mk = |name: &str| CraftIngredientInput {
+            classname: name.to_owned(),
+            quantity: None,
+            health_hp: 100.0,
+        };
+        for (tool, cloth, want_qty) in [
+            ("KukriKnife", "TrackSuitPants_Red", 3.0),
+            ("KitchenKnife", "TShirt_Black", 2.0),
+            ("Hacksaw", "Hoodie_Green", 4.0),
+            ("BrickTrowel", "Raincoat_Yellow", 5.0),
+            ("BoneKnife", "Bandana_Blackpattern", 1.0),
+            ("Crowbar", "MiniDress_Pink", 6.0),
+            ("Jambiya", "CargoPants_Black", 3.0),
+        ] {
+            let out = execute_crafting(Some(109), Some(&mk(tool)), Some(&mk(cloth)))
+                .unwrap_or_else(|| panic!("{tool} + {cloth} must craft rags"));
+            assert_eq!(out.output_classname, "Rag");
+            assert_eq!(out.output_quantity, Some(want_qty), "{tool} + {cloth}");
         }
     }
 }

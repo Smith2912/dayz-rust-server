@@ -184,7 +184,7 @@ use dayz_world::{
     },
     wire_codec::{
         AnimalUpdateState, CreateLocation, INFECTED_CMD_ATTACK, INFECTED_CMD_DEATH,
-        INFECTED_CMD_HIT_HEAVY, INFECTED_CMD_HIT_LIGHT, InfectedAnimCommand,
+        INFECTED_CMD_HIT_HEAVY, INFECTED_CMD_HIT_LIGHT, INFECTED_CMD_TURN, InfectedAnimCommand,
         InfectedUpdateState, ParamsWriter, QStreamReader, QStreamWriter, WireReader,
         ZOMBIE_MIND_STATE_CALM, ZOMBIE_MIND_STATE_CHASE, ZOMBIE_MIND_STATE_DEAD,
         ZOMBIE_MIND_STATE_DISTURBED, ZOMBIE_MIND_STATE_FIGHT, decode_dayz_player_update_state,
@@ -1630,10 +1630,37 @@ impl Stage4Coordinator {
         for id in ground_items {
             if !restored.contains(&id) {
                 coord.initialize_ce_item(id, 0);
-            } else if let Some(&saved_id) = coord.ce_persisted_ids.get(&id) {
-                // Dynamic loot restores its root state separately. Recreate configured
-                // children with a stable seed, without re-rolling the root's condition.
-                coord.attach_ce_children(id, saved_id, 0);
+            } else {
+                if let Some(obj) = coord.world_runtime.registry().get(id)
+                    && dayz_world::replication_wire::is_magazine_item_class(&obj.shape)
+                    && !coord.magazine_ammo.contains_key(&id)
+                {
+                    let shape = obj.shape.clone();
+                    let is_ammo = shape.trim().to_ascii_lowercase().starts_with("ammo_");
+                    let count = if is_ammo {
+                        Self::default_ammo_or_mag_capacity(&shape)
+                    } else {
+                        0
+                    };
+                    let hp = coord.item_health.get(&id).copied().unwrap_or(100.0);
+                    coord.magazine_ammo.insert(id, count);
+                    if let Some(bullet) =
+                        dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(&shape)
+                    {
+                        let _ = coord.world_runtime.set_magazine_ammo_sync(
+                            id,
+                            count,
+                            bullet,
+                            ((100.0 - hp) / 100.0).clamp(0.0, 1.0),
+                            0,
+                        );
+                    }
+                }
+                if let Some(&saved_id) = coord.ce_persisted_ids.get(&id) {
+                    // Dynamic loot restores its root state separately. Recreate configured
+                    // children with a stable seed, without re-rolling the root's condition.
+                    coord.attach_ce_children(id, saved_id, 0);
+                }
             }
         }
         if !coord.spawnable_types.is_empty() {
@@ -2759,6 +2786,7 @@ impl Stage4Coordinator {
                 last_synced_hud_masks: [-1, -1],
                 last_synced_unconscious: false,
                 last_synced_broken_legs: 0,
+                last_synced_bleeding_bits: 0,
                 last_synced_modifier_mask: 0,
                 source_addr: None,
                 on_connect_sent: false,
@@ -3056,8 +3084,28 @@ impl Stage4Coordinator {
                                 ws.internal_ammo_count = cnt;
                             }
                             self.weapon_states.insert(item_net_id, ws);
-                        } else if let Some(cnt) = item.ammo_count {
+                        } else if is_mag_or_ammo || item.ammo_count.is_some() {
+                            let cnt = item.ammo_count.unwrap_or_else(|| {
+                                if low.starts_with("ammo_") {
+                                    Self::default_ammo_or_mag_capacity(&item.classname)
+                                } else {
+                                    0
+                                }
+                            });
                             self.magazine_ammo.insert(item_net_id, cnt);
+                            if let Some(bullet) =
+                                dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(
+                                    &item.classname,
+                                )
+                            {
+                                let _ = self.world_runtime.set_magazine_ammo_sync(
+                                    item_net_id,
+                                    cnt,
+                                    bullet,
+                                    ((100.0 - hp100) / 100.0).clamp(0.0, 1.0),
+                                    self.elapsed_ms(),
+                                );
+                            }
                             if let Some(parent_ws) = self.weapon_states.get_mut(&parent_nid)
                                 && low.starts_with("mag_")
                                 && live_oid != 0
@@ -4082,6 +4130,23 @@ impl Stage4Coordinator {
             &mut sess.last_synced_hud_masks,
             &mut self.vitals_sync_scratch,
         );
+        let bleed_cnt = sim.vitals.bleeding_sources.min(8);
+        let bleeding_bits = if bleed_cnt == 0 {
+            0i32
+        } else {
+            (((1u32 << bleed_cnt) - 1) << 3) as i32
+        };
+        let bleeding_sync_pkt = (bleeding_bits != sess.last_synced_bleeding_bits).then(|| {
+            sess.last_synced_bleeding_bits = bleeding_bits;
+            let sync =
+                dayz_world::wire_codec::encode_player_bleeding_bits_script_sync(bleeding_bits);
+            ReplicationMessage::UpdateEntityAiIncremental(
+                UpdateEntityAiIncrementalMsg::script_sync(oid, sync),
+            )
+            .encode_framed()
+            .ok()
+        }).flatten();
+        let target_net_id_for_bleed = sess.world_net_id;
         if !self.vitals_sync_scratch.is_empty() {
             Self::send_coalesced_stream_into(
                 &mut self.coalesce_scratch,
@@ -4092,6 +4157,13 @@ impl Stage4Coordinator {
                 RELIABLE_COALESCE_MTU_BYTES,
                 true,
             );
+        }
+        if let Some(pkt) = bleeding_sync_pkt {
+            if let Some(nid) = target_net_id_for_bleed {
+                self.broadcast_bubble_reliable_for_net_id(server, nid, Some(session), &pkt);
+            } else {
+                let _ = server.send_reliable_game_message(session, &pkt);
+            }
         }
     }
 
@@ -6322,6 +6394,19 @@ impl Stage4Coordinator {
                             self.weapon_states.insert(net_id, w);
                         } else if Self::is_ammo_source(&persisted.classname) {
                             self.magazine_ammo.insert(net_id, ammo);
+                            if let Some(bullet) =
+                                dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(
+                                    &persisted.classname,
+                                )
+                            {
+                                let _ = self.world_runtime.set_magazine_ammo_sync(
+                                    net_id,
+                                    ammo,
+                                    bullet,
+                                    ((100.0 - hp) / 100.0).clamp(0.0, 1.0),
+                                    self.elapsed_ms(),
+                                );
+                            }
                         }
                         self.item_health.insert(net_id, hp);
                     }
@@ -6794,6 +6879,20 @@ impl Stage4Coordinator {
             }
             if let Some(ammo) = node.ammo_count {
                 self.magazine_ammo.insert(child_nid, ammo);
+                if let Some(bullet) =
+                    dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(
+                        &node.item.classname,
+                    )
+                {
+                    let hp = self.item_health.get(&child_nid).copied().unwrap_or(100.0);
+                    let _ = self.world_runtime.set_magazine_ammo_sync(
+                        child_nid,
+                        ammo,
+                        bullet,
+                        ((100.0 - hp) / 100.0).clamp(0.0, 1.0),
+                        self.elapsed_ms(),
+                    );
+                }
             }
             if buried || parent_oid != 0 {
                 self.gameplay_rpc.unregister_ground_item(child_nid.raw());
@@ -6853,13 +6952,20 @@ impl Stage4Coordinator {
         self.world_store_dirty = true;
     }
 
-    fn is_persistable_world_container(&self, net_id: NetId) -> bool {
+    pub(crate) fn is_persistable_world_container(&self, net_id: NetId) -> bool {
         let Some(obj) = self.world_runtime.registry().get(net_id) else {
             return false;
         };
         if !obj.is_active()
             || obj.parent_net_id.is_some()
-            || matches!(obj.kind, EntityKind::DayZPlayer | EntityKind::Vehicle)
+            || matches!(
+                obj.kind,
+                EntityKind::DayZPlayer
+                    | EntityKind::Vehicle
+                    | EntityKind::DayZCreature
+                    | EntityKind::Building
+            )
+            || super::stage5::is_creature_classname(&obj.shape)
             || self.fireplaces.contains_key(&net_id)
             || self.base_structures.contains_key(&net_id)
         {
@@ -7062,6 +7168,19 @@ impl Stage4Coordinator {
 
     fn default_magazine_capacity_for_classname(classname: &str) -> u16 {
         let low = classname.trim().to_ascii_lowercase();
+        // Retail `addons\weapon_magazines.pbo` overrides where `CfgMagazines::count` differs from `*rnd`.
+        if low.contains("ij70") {
+            return 12;
+        }
+        if low.contains("stanagcoupled") {
+            return 60;
+        }
+        if low.contains("arrows_quiver") || low.contains("bolts_quiver") {
+            return 5;
+        }
+        if low.contains("shockcartridge") {
+            return 1;
+        }
         if let Some((prefix, _)) = low.split_once("rnd")
             && let Ok(count) = prefix
                 .rsplit(|c: char| !c.is_ascii_digit())
@@ -7155,6 +7274,24 @@ impl Stage4Coordinator {
         new_ammo: u16,
         now_ms: u64,
     ) {
+        if let Some(shape) = self
+            .world_runtime
+            .registry()
+            .get(mag_net_id)
+            .map(|o| o.shape.clone())
+            && dayz_world::replication_wire::is_magazine_item_class(&shape)
+            && let Some(bullet) =
+                dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(&shape)
+        {
+            let hp = self.item_health.get(&mag_net_id).copied().unwrap_or(100.0);
+            let damage = ((100.0 - hp) / 100.0).clamp(0.0, 1.0);
+            if let Ok(pkt) =
+                self.world_runtime
+                    .set_magazine_ammo_sync(mag_net_id, new_ammo, bullet, damage, now_ms)
+            {
+                self.broadcast_bubble_reliable_for_net_id(server, mag_net_id, Some(session), &pkt);
+            }
+        }
         if self.world_runtime.item_quantity(mag_net_id).is_some()
             && let Ok(Some(pkt)) =
                 self.world_runtime
@@ -7755,6 +7892,30 @@ impl Stage4Coordinator {
         }
     }
 
+    fn broadcast_impact_effects<
+        I: DatagramIo,
+        N: ControlNotifier,
+        A: MissAdmissionPolicy,
+        C: ProcessedServices,
+    >(
+        &self,
+        server: &mut ServerInputRuntime<I, N, A, C>,
+        imp: &ImpactEffectsMsg,
+        hit_pos: [f32; 3],
+    ) {
+        if let Ok(pkt) = ReplicationMessage::ImpactEffects(imp.clone()).encode_framed() {
+            for sess in self.sessions.values() {
+                if sess.client_state >= 9 {
+                    let dx = sess.spawn_pos[0] - hit_pos[0];
+                    let dz = sess.spawn_pos[2] - hit_pos[2];
+                    if dx * dx + dz * dz <= 150.0 * 150.0 {
+                        let _ = server.send_reliable_game_message(sess.session, &pkt);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn finalize_player_death<
         I: DatagramIo,
         N: ControlNotifier,
@@ -8250,15 +8411,19 @@ impl Stage4Coordinator {
             if let Some(sim) = self.enforce_mission.player_sim(&sess.uid)
                 && sim.vitals.is_alive()
             {
-                let base_noise = match sess.activity {
-                    ActivityLevel::Sprint => 10.0,
-                    ActivityLevel::Walk => 4.0,
-                    ActivityLevel::Idle => 0.8,
-                };
                 let stance_scale = match sim.stance {
-                    PlayerStance::Erect | PlayerStance::ErectRaised => 0.65,
-                    PlayerStance::Crouch | PlayerStance::CrouchRaised => 0.35,
-                    PlayerStance::Prone | PlayerStance::ProneRaised => 0.15,
+                    PlayerStance::Erect | PlayerStance::ErectRaised => 1.0,
+                    PlayerStance::Crouch | PlayerStance::CrouchRaised => 0.45,
+                    PlayerStance::Prone | PlayerStance::ProneRaised => 0.20,
+                };
+                let noise_radius = match (sess.activity, sim.stance) {
+                    (ActivityLevel::Idle, _) => 0.0,
+                    (ActivityLevel::Walk, PlayerStance::Erect | PlayerStance::ErectRaised) => 8.5,
+                    (ActivityLevel::Walk, PlayerStance::Crouch | PlayerStance::CrouchRaised) => 2.5,
+                    (ActivityLevel::Walk, PlayerStance::Prone | PlayerStance::ProneRaised) => 1.0,
+                    (ActivityLevel::Sprint, PlayerStance::Erect | PlayerStance::ErectRaised) => 22.0,
+                    (ActivityLevel::Sprint, PlayerStance::Crouch | PlayerStance::CrouchRaised) => 9.0,
+                    (ActivityLevel::Sprint, PlayerStance::Prone | PlayerStance::ProneRaised) => 3.5,
                 };
                 scratch
                     .visibility
@@ -8266,7 +8431,7 @@ impl Stage4Coordinator {
                 self.ai_targets_buf.push(AiPlayerTarget {
                     player_id: sess.dpnid.max(1) as u64,
                     position: [sim.position.x, sim.position.y, sim.position.z],
-                    noise_radius: base_noise * stance_scale,
+                    noise_radius,
                 });
             }
         }
@@ -8468,10 +8633,41 @@ impl Stage4Coordinator {
                 } else {
                     (atk_seq & 1) as i32
                 };
+                // Mirror retail `DayZInfectedType.c:RegisterAttacks()` pitch subtype (`0=up, 1=center, 2=down`).
+                let mut best_d2 = f32::MAX;
+                let mut attack_pitch = 1.0f32;
+                for s in self.sessions.values() {
+                    if s.client_state < 9 {
+                        continue;
+                    }
+                    if let Some(sim) = self.enforce_mission.player_sim(&s.uid) {
+                        let dx = sim.position.x - pos[0];
+                        let dy = sim.position.y - pos[1];
+                        let dz = sim.position.z - pos[2];
+                        let d2 = dx * dx + dz * dz;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            attack_pitch = if matches!(
+                                sim.stance,
+                                PlayerStance::Crouch
+                                    | PlayerStance::CrouchRaised
+                                    | PlayerStance::Prone
+                                    | PlayerStance::ProneRaised
+                            ) || dy < -0.35
+                            {
+                                2.0
+                            } else if dy > 0.45 {
+                                0.0
+                            } else {
+                                1.0
+                            };
+                        }
+                    }
+                }
                 commands.push(InfectedAnimCommand {
                     command_id: INFECTED_CMD_ATTACK,
                     int_param,
-                    float_param: 1.0,
+                    float_param: attack_pitch,
                 });
             }
             if let Some(hit_react) = self.creature_ai.take_pending_hit_react(cid) {
@@ -8485,6 +8681,17 @@ impl Stage4Coordinator {
                     },
                     int_param: 1,
                     float_param: 0.0,
+                });
+            }
+            if commands.is_empty()
+                && ((turn_delta_deg.abs() >= 45.0 && agr_speed < 1.2)
+                    || turn_delta_deg.abs() >= 70.0)
+                && self.creature_ai.try_consume_turn_cmd_cooldown(cid, 0.70)
+            {
+                commands.push(InfectedAnimCommand {
+                    command_id: INFECTED_CMD_TURN,
+                    int_param: i32::from(agr_speed > 0.25),
+                    float_param: turn_delta_deg.clamp(-180.0, 180.0),
                 });
             }
             let turning_in_place = turn_delta_deg.abs() > 5.0;
@@ -8534,7 +8741,7 @@ impl Stage4Coordinator {
                         lod_override,
                         movement_speed: agr_speed,
                         movement_direction_deg: if agr_speed > 0.1 {
-                            (turn_delta_deg * 0.35).clamp(-35.0, 35.0)
+                            (turn_delta_deg * 0.75).clamp(-90.0, 90.0)
                         } else {
                             0.0
                         },
@@ -9716,7 +9923,57 @@ impl Stage4Coordinator {
         }
     }
 
-    fn initialize_ce_item(&mut self, id: NetId, now_ms: u64) {
+    fn initialize_ce_magazine_or_ammo(
+        &mut self,
+        id: NetId,
+        classname: &str,
+        health01: f32,
+        now_ms: u64,
+    ) {
+        if !dayz_world::replication_wire::is_magazine_item_class(classname)
+            || self.magazine_ammo.contains_key(&id)
+        {
+            return;
+        }
+        let cap = Self::default_ammo_or_mag_capacity(classname);
+        let is_ammo = classname.trim().to_ascii_lowercase().starts_with("ammo_");
+        let count = if let Some(&(min, max)) = self.ce_quantity_ranges.get(classname)
+            && min >= 0
+            && max >= min
+        {
+            let mut z = id.raw().wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let span = (max - min) as u64 + 1;
+            let pct = (min as u64 + (z % span)) as f32;
+            let rolled = ((f32::from(cap) * pct) / 100.0).round() as u16;
+            let clamped = rolled.min(cap);
+            if is_ammo && cap > 0 {
+                clamped.max(1)
+            } else {
+                clamped
+            }
+        } else if is_ammo {
+            cap
+        } else {
+            0
+        };
+        self.magazine_ammo.insert(id, count);
+        if let Some(bullet) =
+            dayz_world::replication_wire::bullet_classname_for_magazine_or_ammo(classname)
+        {
+            let _ = self.world_runtime.set_magazine_ammo_sync(
+                id,
+                count,
+                bullet,
+                (1.0 - health01).clamp(0.0, 1.0),
+                now_ms,
+            );
+        }
+    }
+
+    pub(crate) fn initialize_ce_item(&mut self, id: NetId, now_ms: u64) {
         let Some(obj) = self.world_runtime.registry().get(id) else {
             return;
         };
@@ -9730,6 +9987,7 @@ impl Stage4Coordinator {
         )
         .unwrap_or(1.0);
         self.item_health.insert(id, health * 100.0);
+        self.initialize_ce_magazine_or_ammo(id, &class, health, now_ms);
         self.gameplay_rpc.register_ground_item(GroundItemEntry {
             object_net_id: id.raw(),
             classname: class,
@@ -9784,6 +10042,15 @@ impl Stage4Coordinator {
                 now_ms,
             ) {
                 self.item_health.insert(child, health * 100.0);
+            }
+            if let Some(shape) = self
+                .world_runtime
+                .registry()
+                .get(child)
+                .map(|o| o.shape.clone())
+            {
+                let hp01 = self.item_health.get(&child).copied().unwrap_or(100.0) / 100.0;
+                self.initialize_ce_magazine_or_ammo(child, &shape, hp01, now_ms);
             }
         }
     }
@@ -12317,14 +12584,42 @@ impl Stage4Coordinator {
                 ResolvedActionKind::ArmExplosive if finished_by_time => {
                     self.execute_arm_explosive(sid, main_item_oid, target_oid, now_ms);
                 }
-                ResolvedActionKind::LoadMagazine if finished_by_time => {
-                    let _ = self.execute_load_magazine(
-                        server,
-                        sid,
-                        main_item_oid,
-                        target_oid,
-                        now_ms,
-                    );
+                ResolvedActionKind::LoadMagazine => {
+                    const MAG_LOAD_REPEAT_MS: u64 = 450;
+                    if finished_by_time {
+                        let _ = self.execute_load_magazine_rounds(
+                            server,
+                            sid,
+                            main_item_oid,
+                            target_oid,
+                            None,
+                            now_ms,
+                        );
+                    } else {
+                        let elapsed_ms = now_ms.saturating_sub(active.started_ms);
+                        let dt_ms = (dt_secs * 1000.0).round() as u64;
+                        let prev_elapsed_ms = elapsed_ms.saturating_sub(dt_ms);
+                        let steps =
+                            (elapsed_ms / MAG_LOAD_REPEAT_MS).saturating_sub(prev_elapsed_ms / MAG_LOAD_REPEAT_MS);
+                        if steps > 0 {
+                            let res = self.execute_load_magazine_rounds(
+                                server,
+                                sid,
+                                main_item_oid,
+                                target_oid,
+                                Some(steps.min(u16::MAX as u64) as u16),
+                                now_ms,
+                            );
+                            if (res == "load_magazine_rejected"
+                                || self
+                                    .resolve_load_magazine_pair(sid, main_item_oid, target_oid)
+                                    .is_none())
+                                && let Some(s) = self.sessions.get_mut(&sid)
+                            {
+                                s.action_state = PlayerActionState::Idle;
+                            }
+                        }
+                    }
                 }
                 ResolvedActionKind::EmptyMagazine if finished_by_time => {
                     let _ = self.execute_empty_magazine(server, sid, main_item_oid, now_ms);
@@ -12397,6 +12692,92 @@ impl Stage4Coordinator {
             .unwrap_or(0);
         let mat = dayz_world::loot_orientation_matrix(yaw_rad, flags, seed);
         (mat, dayz_world::wire_codec::quat_from_matrix3(&mat))
+    }
+
+    pub(super) fn resolve_drop_surface_pos(
+        &self,
+        player_pos: [f32; 3],
+        player_yaw: f32,
+        forward_offset_m: f32,
+    ) -> [f32; 3] {
+        let mut x = player_pos[0] + forward_offset_m * player_yaw.sin();
+        let mut z = player_pos[2] + forward_offset_m * player_yaw.cos();
+        if forward_offset_m > 0.0
+            && self.static_building_colliders.segment_intersects_static(
+                [player_pos[0], player_pos[1] + 0.5, player_pos[2]],
+                [x, player_pos[1] + 0.5, z],
+            )
+        {
+            x = player_pos[0];
+            z = player_pos[2];
+        }
+        let mesh_y = self
+            .static_building_colliders
+            .raycast_mesh(
+                [x, player_pos[1] + 0.65, z],
+                [x, player_pos[1] - 1.5, z],
+            )
+            .map(|(_, t)| (player_pos[1] + 0.65) - t * 2.15);
+        let nav_y = self
+            .creature_ai
+            .navmesh()
+            .and_then(|nm| nm.sample_walkable_height([x, player_pos[1], z]));
+        let terrain_y = self
+            .terrain
+            .as_ref()
+            .and_then(|t| t.height_at(x, z).ok());
+        let y = if let Some(my) = mesh_y.filter(|&my| (my - player_pos[1]).abs() <= 0.65) {
+            my
+        } else if let Some(ny) = nav_y.filter(|&ny| {
+            (ny - player_pos[1]).abs() <= 0.65 && terrain_y.is_none_or(|ty| ny > ty + 0.08)
+        }) {
+            ny
+        } else if let Some(ty) = terrain_y.filter(|&ty| (player_pos[1] - ty).abs() <= 0.12) {
+            ty
+        } else {
+            player_pos[1]
+        };
+        [x, y + 0.03, z]
+    }
+
+    pub(super) fn sanitize_ground_drop_pos(
+        &self,
+        player_pos: [f32; 3],
+        mut pos: [f32; 3],
+    ) -> [f32; 3] {
+        let mesh_y = self
+            .static_building_colliders
+            .raycast_mesh(
+                [pos[0], player_pos[1] + 0.65, pos[2]],
+                [pos[0], player_pos[1] - 1.5, pos[2]],
+            )
+            .map(|(_, t)| (player_pos[1] + 0.65) - t * 2.15);
+        let nav_y = self
+            .creature_ai
+            .navmesh()
+            .and_then(|nm| nm.sample_walkable_height([pos[0], player_pos[1], pos[2]]));
+        let terrain_y = self
+            .terrain
+            .as_ref()
+            .and_then(|t| t.height_at(pos[0], pos[2]).ok());
+        let floor_y = mesh_y
+            .filter(|&my| (my - player_pos[1]).abs() <= 0.65)
+            .or_else(|| {
+                nav_y.filter(|&ny| {
+                    (ny - player_pos[1]).abs() <= 0.65
+                        && terrain_y.is_none_or(|ty| ny > ty + 0.08)
+                })
+            });
+        if let Some(fy) = floor_y {
+            if pos[1] < fy + 0.02 {
+                pos[1] = fy + 0.03;
+            }
+        } else if pos[1] < player_pos[1] - 0.12
+            && terrain_y.is_some_and(|ty| player_pos[1] > ty + 0.15)
+        {
+            pos[1] = player_pos[1] + 0.03;
+        }
+        pos
     }
 
     pub(super) fn wire_location_to_create_location(
@@ -12596,15 +12977,40 @@ impl Stage4Coordinator {
                         "[stage4] melee_vs_creature oid=0x{target_oid:x} cid={creature_id} accepted=true reason=None dist={:.2} dmg={:.1} hp={hp_after:.1} killed={}",
                         res.distance_m, dmg.health_damage_applied, dmg.killed
                     );
+                    let ammo_name = melee_ammo_type(weapon_classname.as_deref(), attack_kind);
                     self.broadcast_close_combat_effects(
                         server,
                         target_oid,
                         hit_zone_idx,
-                        melee_ammo_type(weapon_classname.as_deref(), attack_kind),
+                        ammo_name,
                         "Hit_MeatBones",
                         input.hit_pos,
                         sess.spawn_pos,
                     );
+                    if spec.is_sharp && dmg.bleeding_added > 0 {
+                        self.creature_ai.apply_bleed(creature_id, 6.0, 4.5);
+                        let dx = input.hit_pos[0] - sess.spawn_pos[0];
+                        let dy = input.hit_pos[1] - (sess.spawn_pos[1] + 1.3);
+                        let dz = input.hit_pos[2] - sess.spawn_pos[2];
+                        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+                        let blood_splat = ImpactEffectsMsg {
+                            msg_type: MSG_IMPACT_EFFECTS_SOURCES,
+                            sources: Vec::new(),
+                            direct_hit_oid: target_oid,
+                            component_index: hit_zone_idx,
+                            ammo_type: ammo_name.to_owned(),
+                            surface: "Hit_MeatBones".to_owned(),
+                            is_water: false,
+                            pos: Some(input.hit_pos),
+                            surf_normal: Some([-dx / len, -dy / len, -dz / len]),
+                            in_speed: Some([dx / len * 300.0, dy / len * 300.0, dz / len * 300.0]),
+                            energy_factor: 1.0,
+                            explosion_factor: 0.0,
+                            surface_noise_multiplier: 1.0,
+                            ..Default::default()
+                        };
+                        self.broadcast_impact_effects(server, &blood_splat, input.hit_pos);
+                    }
                     let hit_dir_deg =
                         relative_hit_dir_deg(sess.spawn_pos, agent.position, agent.yaw_radians);
                     if dmg.killed {
@@ -12768,15 +13174,49 @@ impl Stage4Coordinator {
                         self.combat_hits_validated += 1;
                         self.combat_events += 1;
                         self.db_dirty = true;
+                        let ammo_name = melee_ammo_type(weapon_classname.as_deref(), attack_kind);
                         self.broadcast_close_combat_effects(
                             server,
                             target_oid,
                             hit_zone_idx,
-                            melee_ammo_type(weapon_classname.as_deref(), attack_kind),
+                            ammo_name,
                             "Hit_MeatBones",
                             input.hit_pos,
                             sess.spawn_pos,
                         );
+                        if spec.is_sharp && dmg.bleeding_added > 0 {
+                            let dx = input.hit_pos[0] - sess.spawn_pos[0];
+                            let dy = input.hit_pos[1] - (sess.spawn_pos[1] + 1.3);
+                            let dz = input.hit_pos[2] - sess.spawn_pos[2];
+                            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+                            let blood_splat = ImpactEffectsMsg {
+                                msg_type: MSG_IMPACT_EFFECTS_SOURCES,
+                                sources: Vec::new(),
+                                direct_hit_oid: target_oid,
+                                component_index: hit_zone_idx,
+                                ammo_type: ammo_name.to_owned(),
+                                surface: "Hit_MeatBones".to_owned(),
+                                is_water: false,
+                                pos: Some(input.hit_pos),
+                                surf_normal: Some([-dx / len, -dy / len, -dz / len]),
+                                in_speed: Some([dx / len * 300.0, dy / len * 300.0, dz / len * 300.0]),
+                                energy_factor: 1.0,
+                                explosion_factor: 0.0,
+                                surface_noise_multiplier: 1.0,
+                                ..Default::default()
+                            };
+                            self.broadcast_impact_effects(server, &blood_splat, input.hit_pos);
+                        }
+                        if let Ok(dh) = SyncJunctureMsg::damage_hit(
+                            1,
+                            0.0,
+                            dmg.health_damage_applied,
+                            false,
+                            dmg.unconscious,
+                        ) && let Ok(pkt) = ReplicationMessage::SyncJuncture(dh).encode_framed()
+                        {
+                            let _ = server.send_reliable_game_message(target_session, &pkt);
+                        }
                         let _ = self.world_runtime.set_entity_health(
                             target_net_id,
                             dmg.global_health_level,
@@ -13248,19 +13688,7 @@ impl Stage4Coordinator {
                                 .get_by_object_id(item_oid)
                                 .map(|o| (o.net_id, o.shape.clone()))
                         {
-                            let mut drop_pos = [
-                                    ppos[0] + 0.35 * pyaw.sin(),
-                                    ppos[1],
-                                    ppos[2] + 0.35 * pyaw.cos(),
-                                ];
-                            if let Some(terrain_y) = self
-                                .terrain
-                                .as_ref()
-                                .and_then(|t| t.height_at(drop_pos[0], drop_pos[2]).ok())
-                                && (terrain_y - ppos[1]).abs() <= 0.5
-                            {
-                                drop_pos[1] = terrain_y;
-                            }
+                            let drop_pos = self.resolve_drop_surface_pos(ppos, pyaw, 0.35);
                             let (_, drop_quat) = self.ground_drop_orientation(
                                 &item_shape,
                                 pyaw,
@@ -13953,11 +14381,7 @@ impl Stage4Coordinator {
                                 }
                             }
                         }
-                        let drop_pos = [
-                            player_pos[0] + 0.35 * player_yaw.sin(),
-                            player_pos[1],
-                            player_pos[2] + 0.35 * player_yaw.cos(),
-                        ];
+                        let drop_pos = self.resolve_drop_surface_pos(player_pos, player_yaw, 0.35);
                         let (_, drop_quat) = self.ground_drop_orientation(
                             item_shape_opt.as_deref().unwrap_or(""),
                             player_yaw,
@@ -13966,9 +14390,10 @@ impl Stage4Coordinator {
                         let fallback_pos = if inv_payload.hand_event_id == Some(3) {
                             drop_pos
                         } else {
-                            player_pos
+                            self.resolve_drop_surface_pos(player_pos, player_yaw, 0.0)
                         };
                         let mut resolved_drop_ground: Option<([f32; 3], [f32; 4])> = None;
+                        let mut lifted_sync_move_dst: Option<([f32; 3], [f32; 4])> = None;
                         if let Some(item_net_id) = self
                             .world_runtime
                             .registry()
@@ -13980,10 +14405,22 @@ impl Stage4Coordinator {
                                 drop_quat,
                             )
                         {
-                            if inv_payload.hand_event_id == Some(3)
-                                && let CreateLocation::Ground { position, quat } = loc
+                            if inv_payload.hand_event_id != Some(4)
+                                && let CreateLocation::Ground {
+                                    ref mut position,
+                                    quat,
+                                } = loc
                             {
-                                resolved_drop_ground = Some((position, quat));
+                                let orig_pos = *position;
+                                *position = self.sanitize_ground_drop_pos(player_pos, orig_pos);
+                                if inv_payload.hand_event_id == Some(3) {
+                                    resolved_drop_ground = Some((*position, quat));
+                                } else if (inv_payload.command_type == 0
+                                    || inv_payload.command_type == 1)
+                                    && *position != orig_pos
+                                {
+                                    lifted_sync_move_dst = Some((*position, quat));
+                                }
                             }
                             if inv_payload.hand_event_id == Some(4) {
                                 let flight = if let Some(force) = inv_payload.throw_force {
@@ -14194,6 +14631,23 @@ impl Stage4Coordinator {
                                     inv_payload.anim_id,
                                     drop_g_pos,
                                     drop_g_quat,
+                                )
+                                .unwrap_or_else(|_| raw.clone()),
+                            );
+                        } else if let Some((lifted_pos, lifted_quat)) = lifted_sync_move_dst
+                            && completed_drop_echo.is_none()
+                            && let Some(src_loc) = mv.src.as_ref()
+                        {
+                            let lifted_dst = WireInventoryLocation::Ground {
+                                item_oid: mv.item_oid,
+                                position: lifted_pos,
+                                dir: lifted_quat,
+                            };
+                            completed_drop_echo = Some(
+                                super::action_manager::encode_sync_move_udt(
+                                    inv_payload.command_type,
+                                    src_loc,
+                                    &lifted_dst,
                                 )
                                 .unwrap_or_else(|_| raw.clone()),
                             );
@@ -15648,21 +16102,21 @@ impl Stage4Coordinator {
         let src_rem = (src_qty.quantity - split_amt).max(1.0);
         let (_, drop_quat) =
             self.ground_drop_orientation(&src_obj.shape, player_yaw, src_obj.object_id ^ now_ms);
+        let fallback_split_pos = self.resolve_drop_surface_pos(player_pos, player_yaw, 0.35);
         let mut dest_loc = match dst_loc {
             Some(wloc) => {
-                let Some(loc) =
-                    Self::wire_location_to_create_location(wloc, player_pos, drop_quat)
+                let Some(mut loc) =
+                    Self::wire_location_to_create_location(wloc, fallback_split_pos, drop_quat)
                 else {
                     return false;
                 };
+                if let CreateLocation::Ground { ref mut position, .. } = loc {
+                    *position = self.sanitize_ground_drop_pos(player_pos, *position);
+                }
                 loc
             }
             None => CreateLocation::Ground {
-                position: [
-                    player_pos[0] + 0.35 * player_yaw.sin(),
-                    player_pos[1],
-                    player_pos[2] + 0.35 * player_yaw.cos(),
-                ],
+                position: fallback_split_pos,
                 quat: drop_quat,
             },
         };
@@ -19769,21 +20223,44 @@ fn melee_ammo_type(weapon_classname: Option<&str>, attack_kind: MeleeAttackKind)
     let Some(name) = weapon_classname.filter(|s| !s.is_empty()) else {
         return if heavy { "MeleeFist_Heavy" } else { "MeleeFist" };
     };
-    if contains_ascii_ignore_case(name, b"knife")
+    if contains_ascii_ignore_case(name, b"sword")
+        || contains_ascii_ignore_case(name, b"akinaka")
+        || contains_ascii_ignore_case(name, b"scimitar")
+    {
+        if heavy { "MeleeSword_Heavy" } else { "MeleeSword" }
+    } else if contains_ascii_ignore_case(name, b"machete") {
+        if heavy { "MeleeMachete_Heavy" } else { "MeleeMachete" }
+    } else if contains_ascii_ignore_case(name, b"hatchet") {
+        if heavy { "MeleeHatchet_Heavy" } else { "MeleeHatchet" }
+    } else if contains_ascii_ignore_case(name, b"pickaxe") {
+        if heavy { "MeleePickaxe_Heavy" } else { "MeleePickaxe" }
+    } else if contains_ascii_ignore_case(name, b"farminghoe") {
+        "MeleeFarmingHoe"
+    } else if contains_ascii_ignore_case(name, b"barbedbaseballbat")
+        || contains_ascii_ignore_case(name, b"nailedbaseballbat")
+    {
+        if heavy { "MeleeBatNails_Heavy" } else { "MeleeBatNails" }
+    } else if contains_ascii_ignore_case(name, b"knife")
         || contains_ascii_ignore_case(name, b"bayonet")
-        || contains_ascii_ignore_case(name, b"machete")
         || contains_ascii_ignore_case(name, b"kukri")
         || contains_ascii_ignore_case(name, b"sickle")
         || contains_ascii_ignore_case(name, b"cleaver")
+        || contains_ascii_ignore_case(name, b"jambiya")
+        || contains_ascii_ignore_case(name, b"fange")
+        || contains_ascii_ignore_case(name, b"doner")
+        || contains_ascii_ignore_case(name, b"screwdriver")
+        || contains_ascii_ignore_case(name, b"hayhook")
+        || contains_ascii_ignore_case(name, b"pitchfork")
+        || contains_ascii_ignore_case(name, b"spear")
+        || contains_ascii_ignore_case(name, b"handsaw")
+        || contains_ascii_ignore_case(name, b"hacksaw")
+        || contains_ascii_ignore_case(name, b"canopener")
     {
         if heavy { "MeleeKnife_Heavy" } else { "MeleeKnife" }
-    } else if contains_ascii_ignore_case(name, b"axe")
-        || contains_ascii_ignore_case(name, b"hatchet")
-    {
+    } else if contains_ascii_ignore_case(name, b"axe") {
         if heavy { "MeleeAxe_Heavy" } else { "MeleeAxe" }
     } else if contains_ascii_ignore_case(name, b"shovel")
         || contains_ascii_ignore_case(name, b"sledge")
-        || contains_ascii_ignore_case(name, b"pickaxe")
         || contains_ascii_ignore_case(name, b"crowbar")
         || contains_ascii_ignore_case(name, b"pipe")
         || contains_ascii_ignore_case(name, b"bat")

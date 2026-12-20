@@ -120,7 +120,7 @@ fn creature_ai_close_range_hostile_emits_attack_hits_with_cooldown() {
     let players = [AiPlayerTarget {
         player_id: 42,
         position: [101.0, 0.0, 100.0],
-        noise_radius: 0.0,
+        noise_radius: 35.0, // loud stimulus triggers instant aggro to isolate windup/cooldown timing
     }];
 
     // Tick 1: enters Attack with 0.45s windup -> 0 hits; Tick 1b after windup -> deals 8.0 dmg

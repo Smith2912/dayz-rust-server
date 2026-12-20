@@ -2712,6 +2712,40 @@ pub const ENERGY_ITEM_NO_QTY_NET_SYNC_VAR_COUNT: usize = 21;
 /// - Bools (`0..=2`): `0 = m_RefresherViable`, `1 = m_IsFrozen`, `2 = m_IsCrawling`
 /// - Ints (`3..=5`): `3 = m_ViewIndex (0..99, 7b)`, `4 = m_MindState (-1..5, 3b)`, `5 = m_OrientationSynced (0..359, 9b)`
 /// - Floats (`6..=7`): `6 = m_VarTemperature (-100..1000, 14b)`, `7 = m_MovementSpeed (-1..3, 6b)`
+/// Total `RegisterNetSyncVariable*` count on retail DayZ `1.30` `PlayerBase`
+/// (`EntityAI` 10 + `DayZPlayerImplement` 1 + `PlayerBase` 26 = 37: 12 Bools, 22 Ints, 3 Floats).
+/// In `[Bools | Ints | Floats]` wire order, `m_BleedingBits` is at slot `20` (`12 + 8`).
+pub const PLAYER_NET_SYNC_VAR_COUNT: usize = 37;
+pub const PLAYER_BLEEDING_BITS_SYNC_SLOT: usize = 20;
+
+/// Encode `PlayerBase::m_BleedingBits` into `EntityAI::scriptSynchronization` (`AutoArray<u8>` bytes).
+pub fn encode_player_bleeding_bits_script_sync(bleeding_bits: i32) -> Vec<u8> {
+    let mut w = MsbBitWriter::with_capacity_bytes(10);
+    for bit_idx in 0..PLAYER_NET_SYNC_VAR_COUNT {
+        w.write_bits_msb(u32::from(bit_idx == PLAYER_BLEEDING_BITS_SYNC_SLOT), 1);
+    }
+    w.write_bits_msb(bleeding_bits as u32, 32);
+    w.finish()
+}
+
+/// Decode `PlayerBase::m_BleedingBits` from a `scriptSynchronization` payload when only bit `20` is set.
+pub fn decode_player_bleeding_bits_script_sync(bytes: &[u8]) -> Result<Option<i32>, WireError> {
+    let mut r = MsbBitReader::new(bytes);
+    let mut dirty = [false; PLAYER_NET_SYNC_VAR_COUNT];
+    for slot in &mut dirty {
+        *slot = r.read_bits_msb(1)? != 0;
+    }
+    if !dirty[PLAYER_BLEEDING_BITS_SYNC_SLOT] {
+        return Ok(None);
+    }
+    for (idx, &flag) in dirty.iter().enumerate() {
+        if flag && idx != PLAYER_BLEEDING_BITS_SYNC_SLOT {
+            return Err(WireError::InvalidPresenceMask);
+        }
+    }
+    Ok(Some(r.read_bits_msb(32)? as i32))
+}
+
 pub const ZOMBIE_NET_SYNC_VAR_COUNT: usize = 8;
 pub const ZOMBIE_MIND_STATE_DEAD: i32 = -1;
 pub const ZOMBIE_MIND_STATE_CALM: i32 = 0;
@@ -5211,6 +5245,17 @@ mod tests {
         assert_eq!(dec_pos, pos);
         for (i, (&got, &want)) in dec_quat.iter().zip(quat.iter()).enumerate() {
             assert!((got - want).abs() < 1e-6, "quat[{i}]={got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn player_bleeding_bits_script_sync_roundtrip() {
+        for bits in [0i32, 0x08, 0x18, 0x07F8] {
+            let encoded = encode_player_bleeding_bits_script_sync(bits);
+            assert_eq!(
+                decode_player_bleeding_bits_script_sync(&encoded).unwrap(),
+                Some(bits)
+            );
         }
     }
 }

@@ -2189,8 +2189,153 @@ impl UpdateEntityAiIncrementalMsg {
     }
 }
 
+/// Single cartridge entry in `UpdateMagazine(96)` bit `18` (`(32, 0)` `AutoArray<(i32, f32)>`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MagazineCartridge {
+    pub ammo_type_id: i32,
+    pub damage: f32,
+}
+
+/// Exact DayZ `1.30` `AmmoTypes::HashName` (`DayZServer_x64.exe!0x14091A3E2..0x14091A423`).
+#[inline]
+pub fn ammo_type_net_id(bullet_classname: &str) -> i32 {
+    let mut h: i32 = 0;
+    for b in bullet_classname.bytes() {
+        h = h
+            .wrapping_mul(37)
+            .wrapping_add(i32::from(b.to_ascii_lowercase() as i8));
+    }
+    h
+}
+
+/// Map a DayZ `Ammo_*`, `Mag_*`, or `Clip_*` classname to its `addons\dz.pbo` `cfgAmmoTypes` `Bullet_*` name.
+pub fn bullet_classname_for_magazine_or_ammo(classname: &str) -> Option<&'static str> {
+    let low = classname.trim().to_ascii_lowercase();
+    if low.contains("556x45tracer") {
+        Some("Bullet_556x45Tracer")
+    } else if low.contains("545x39tracer") {
+        Some("Bullet_545x39Tracer")
+    } else if low.contains("762x39tracer") {
+        Some("Bullet_762x39Tracer")
+    } else if low.contains("762x54tracer") {
+        Some("Bullet_762x54Tracer")
+    } else if low.contains("308wintracer") {
+        Some("Bullet_308WinTracer")
+    } else if low.contains("9x39ap") {
+        Some("Bullet_9x39AP")
+    } else if low.contains("380")
+        || low.contains("ij70")
+        || low.contains("makarov")
+        || low.contains("cz61")
+        || low.contains("pm73")
+    {
+        Some("Bullet_380")
+    } else if low.contains("9x19")
+        || low.contains("glock")
+        || low.contains("cz75")
+        || low.contains("cr75")
+        || low.contains("mp5")
+        || low.contains("pp19")
+        || low.contains("bizon")
+        || low.contains("mag_p1_")
+        || low.contains("luger")
+    {
+        Some("Bullet_9x19")
+    } else if low.contains("45acp")
+        || low.contains("fnx45")
+        || low.contains("1911")
+        || low.contains("ump")
+    {
+        Some("Bullet_45ACP")
+    } else if low.contains("ammo_22")
+        || low.contains("mkii")
+        || low.contains("ruger1022")
+        || low.contains("sporter")
+    {
+        Some("Bullet_22")
+    } else if low.contains("357") || low.contains("deagle") {
+        Some("Bullet_357")
+    } else if low.contains("556x45")
+        || low.contains("stanag")
+        || low.contains("cmag")
+        || low.contains("ak101")
+        || low.contains("famas")
+        || low.contains("aug")
+        || low.contains("scout")
+        || low.contains("pioneer")
+        || low.contains("scarl")
+        || low.contains("m249")
+    {
+        Some("Bullet_556x45")
+    } else if low.contains("545x39") || low.contains("ak74") || low.contains("ssg82") {
+        Some("Bullet_545x39")
+    } else if low.contains("762x39")
+        || low.contains("akm")
+        || low.contains("cz527")
+        || low.contains("cr527")
+    {
+        Some("Bullet_762x39")
+    } else if low.contains("762x54")
+        || low.contains("svd")
+        || low.contains("sv98")
+        || low.contains("snaploader") && low.contains("762")
+    {
+        Some("Bullet_762x54")
+    } else if low.contains("308win")
+        || low.contains("fal")
+        || low.contains("cz550")
+        || low.contains("savannah")
+        || low.contains("m14")
+        || low.contains("scarh")
+        || low.contains("snaploader") && low.contains("308")
+    {
+        Some("Bullet_308Win")
+    } else if low.contains("9x39")
+        || low.contains("vss")
+        || low.contains("val")
+        || low.contains("vikhr")
+    {
+        Some("Bullet_9x39")
+    } else if low.contains("12garubberslug") {
+        Some("Bullet_12GaugeRubberSlug")
+    } else if low.contains("12gabeanbag") {
+        Some("Bullet_12GaugeBeanbag")
+    } else if low.contains("12gaslug") {
+        Some("Bullet_12GaugeSlug")
+    } else if low.contains("12ga") || low.contains("saiga") {
+        Some("Bullet_12GaugePellets")
+    } else if low.contains("huntingbolt") {
+        Some("Bullet_HuntingBolt")
+    } else if low.contains("improvisedbolt") {
+        Some("Bullet_ImprovisedBolt_1")
+    } else if low.contains("flarered") {
+        Some("Bullet_FlareRed")
+    } else if low.contains("flaregreen") {
+        Some("Bullet_FlareGreen")
+    } else if low.contains("flareblue") {
+        Some("Bullet_FlareBlue")
+    } else if low.contains("flare") {
+        Some("Bullet_Flare")
+    } else if low.contains("40mm_explosive") {
+        Some("Bullet_40mm_Explosive")
+    } else if low.contains("40mm_chemgas") {
+        Some("Bullet_40mm_ChemGas")
+    } else if low.contains("40mm_smoke_red") {
+        Some("Bullet_40mm_Smoke_Red")
+    } else if low.contains("40mm_smoke_green") {
+        Some("Bullet_40mm_Smoke_Green")
+    } else if low.contains("40mm_smoke_white") {
+        Some("Bullet_40mm_Smoke_White")
+    } else if low.contains("40mm_smoke_black") {
+        Some("Bullet_40mm_Smoke_Black")
+    } else {
+        None
+    }
+}
+
 /// `UpdateInventoryItem(97)` (`InventoryItem`, `op = 0`, `StreamRoute = 0`):
 /// 1 mandatory (`objectId`) + 18 optional (`bit 0..17`, 3-byte presence mask).
+/// `UpdateMagazine(96)` adds optional bit `18` (`ammo` cartridge array, 19-bit mask).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UpdateInventoryItemMsg {
     /// `objectId` + optional `Object(0)` / `Vehicle(0)` bits `0..8`.
@@ -2213,6 +2358,8 @@ pub struct UpdateInventoryItemMsg {
     pub materials: Option<Vec<String>>,
     /// bit 17 (`InventoryItem(0)`): `(0, 0)`
     pub is_on: Option<bool>,
+    /// bit 18 (`UpdateMagazine(96)` only): `(32, 0)` `AutoArray<(ammo_type_id: i32, damage: f32)>`
+    pub ammo: Option<Vec<MagazineCartridge>>,
 }
 
 impl UpdateInventoryItemMsg {
@@ -2232,21 +2379,51 @@ impl UpdateInventoryItemMsg {
 
     #[inline]
     fn opt_mask(&self) -> u64 {
+        self.opt_mask_with_ammo(false)
+    }
+
+    #[inline]
+    fn opt_mask_with_ammo(&self, include_ammo: bool) -> u64 {
         self.vehicle.opt_mask()
             | entity_ai_update_mask(&self.ai_fields())
             | (u64::from(self.is_on.is_some()) << 17)
+            | (u64::from(include_ammo && self.ammo.is_some()) << 18)
     }
 
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        write_presence_mask_u64(buf, self.opt_mask(), 18);
-        self.encode_fields_after_mask(buf)
+        write_presence_mask_u64(buf, self.opt_mask_with_ammo(false), 18);
+        self.encode_fields_after_mask_ex(buf, false)
+    }
+
+    fn encode_magazine(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        write_presence_mask_u64(buf, self.opt_mask_with_ammo(true), 19);
+        self.encode_fields_after_mask_ex(buf, true)
     }
 
     fn encode_fields_after_mask(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
+        self.encode_fields_after_mask_ex(buf, false)
+    }
+
+    fn encode_fields_after_mask_ex(
+        &self,
+        buf: &mut Vec<u8>,
+        include_ammo: bool,
+    ) -> Result<(), WireError> {
         self.vehicle.encode_fields_after_mask(buf)?;
         encode_entity_ai_update_fields(&self.ai_fields(), buf)?;
         if let Some(v) = self.is_on {
             buf.push(u8::from(v));
+        }
+        if include_ammo && let Some(ref cartridges) = self.ammo {
+            write_uleb128_u64(buf, cartridges.len() as u64);
+            if !cartridges.is_empty() {
+                let mut pw = ParamsWriter::with_capacity(cartridges.len() * 10);
+                for c in cartridges {
+                    pw.write_int(c.ammo_type_id);
+                    pw.write_float(c.damage)?;
+                }
+                buf.extend_from_slice(pw.as_bytes());
+            }
         }
         Ok(())
     }
@@ -2262,7 +2439,12 @@ impl UpdateInventoryItemMsg {
         msg_id: u32,
     ) -> Result<Self, WireError> {
         let mask = read_presence_mask_u64(rd, bit_count)?;
-        if (mask >> 18) != 0 {
+        let allowed_bits = if msg_id == MSG_UPDATE_MAGAZINE && bit_count >= 19 {
+            19
+        } else {
+            18
+        };
+        if (mask >> allowed_bits) != 0 {
             return Err(WireError::UnsupportedFormat(msg_id as u8));
         }
         Self::decode_fields_with_mask(mask, rd)
@@ -2271,6 +2453,32 @@ impl UpdateInventoryItemMsg {
     fn decode_fields_with_mask(mask: u64, rd: &mut WireReader<'_>) -> Result<Self, WireError> {
         let vehicle = UpdateVehicleMsg::decode_fields_with_mask(mask & 0x1FF, rd)?;
         let ai = decode_entity_ai_update_fields(mask, rd)?;
+        let is_on = if (mask & (1 << 17)) != 0 {
+            Some(rd.read_bool()?)
+        } else {
+            None
+        };
+        let ammo = if (mask & (1 << 18)) != 0 {
+            let count = rd.read_uleb128_usize()?;
+            rd.checked_array_len(count, 2)?;
+            let mut list = Vec::with_capacity(count.min(256));
+            if count > 0 {
+                let mut pr = ParamsReader::new(rd.remaining_slice());
+                for _ in 0..count {
+                    let ammo_type_id = pr.read_int()?;
+                    let damage = pr.read_float()?;
+                    list.push(MagazineCartridge {
+                        ammo_type_id,
+                        damage,
+                    });
+                }
+                let consumed = pr.position();
+                let _ = rd.read_bytes(consumed)?;
+            }
+            Some(list)
+        } else {
+            None
+        };
         Ok(Self {
             vehicle,
             pilot_light: ai.pilot_light,
@@ -2281,11 +2489,8 @@ impl UpdateInventoryItemMsg {
             attachment_locks: ai.attachment_locks,
             textures: ai.textures,
             materials: ai.materials,
-            is_on: if (mask & (1 << 17)) != 0 {
-                Some(rd.read_bool()?)
-            } else {
-                None
-            },
+            is_on,
+            ammo,
         })
     }
 }
@@ -2416,12 +2621,13 @@ pub fn is_firearm_weapon_class(classname: &str) -> bool {
     }
 }
 
-/// Returns `true` when `classname` represents a `Magazine` / loose ammo pile (`UpdateMagazine(96)`).
+/// Returns `true` when `classname` represents a `Magazine` / `Clip` / loose ammo pile (`UpdateMagazine(96)`).
 #[inline]
 pub fn is_magazine_item_class(classname: &str) -> bool {
     let trimmed = classname.trim();
     let bytes = trimmed.as_bytes();
     (bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"mag_"))
+        || (bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"clip_"))
         || (bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"ammo_"))
 }
 
@@ -4824,9 +5030,8 @@ impl ReplicationMessage {
             Self::CreateWeapon(m) => m.encode(buf),
             Self::UpdateWeapon(m) => m.encode(buf),
             Self::UpdatePositionWeapon(m) => m.encode(buf),
-            Self::UpdateMagazine(m)
-            | Self::UpdateItemRadio(m)
-            | Self::UpdateItemTransmitter(m) => m.encode(buf),
+            Self::UpdateMagazine(m) => m.encode_magazine(buf),
+            Self::UpdateItemRadio(m) | Self::UpdateItemTransmitter(m) => m.encode(buf),
             Self::CreateEntityAi(m) => m.encode(buf),
             Self::UpdateEntityAi(m) => m.encode(buf),
             Self::UpdateEntityAiIncremental(m) => m.encode(buf),
@@ -5940,6 +6145,71 @@ mod tests {
                 is_firearm_weapon_class(cls),
                 "expected {cls} to be classified as a firearm weapon class"
             );
+        }
+    }
+
+    #[test]
+    fn ammo_type_net_id_and_update_magazine_bit18_roundtrip() {
+        // Exact DayZ 1.30 AmmoTypes::HashName (`r13d = 0`, `h = h * 37 + tolower(c)`).
+        let bullet = bullet_classname_for_magazine_or_ammo("Mag_IJ70_8Rnd").unwrap();
+        assert_eq!(bullet, "Bullet_380");
+        assert_eq!(
+            bullet_classname_for_magazine_or_ammo("Ammo_380"),
+            Some("Bullet_380")
+        );
+        let expected_hash = "bullet_380"
+            .bytes()
+            .fold(0i32, |h, b| h.wrapping_mul(37).wrapping_add(i32::from(b as i8)));
+        let hash = ammo_type_net_id(bullet);
+        assert_eq!(hash, expected_hash);
+        assert_ne!(hash, 0);
+        assert!(is_magazine_item_class("Clip_762x39_10Rnd"));
+
+        let cartridges = vec![
+            MagazineCartridge {
+                ammo_type_id: hash,
+                damage: 0.0,
+            },
+            MagazineCartridge {
+                ammo_type_id: hash,
+                damage: 0.25,
+            },
+        ];
+        let msg = ReplicationMessage::UpdateMagazine(UpdateInventoryItemMsg {
+            vehicle: UpdateVehicleMsg {
+                object_id: 0x1234,
+                ..Default::default()
+            },
+            pilot_light: None,
+            collision_light: None,
+            is_pending_deletion: None,
+            inventory_lock_data: None,
+            inventory_script_lock_count: None,
+            attachment_locks: None,
+            textures: None,
+            materials: None,
+            is_on: None,
+            ammo: Some(cartridges.clone()),
+        });
+        let framed = msg.encode_framed().expect("encode UpdateMagazine bit 18");
+        let msgs = decode_message_packet(&framed).expect("decode UpdateMagazine bit 18");
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            ReplicationMessage::UpdateMagazine(decoded) => {
+                assert_eq!(decoded.vehicle.object_id, 0x1234);
+                let got = decoded.ammo.as_deref().expect("decoded bit 18 ammo");
+                assert_eq!(got.len(), cartridges.len());
+                for (g, w) in got.iter().zip(cartridges.iter()) {
+                    assert_eq!(g.ammo_type_id, w.ammo_type_id);
+                    assert!(
+                        (g.damage - w.damage).abs() < 1e-4,
+                        "quantized damage drift: got {}, want {}",
+                        g.damage,
+                        w.damage
+                    );
+                }
+            }
+            other => panic!("expected UpdateMagazine, got {other:?}"),
         }
     }
 }

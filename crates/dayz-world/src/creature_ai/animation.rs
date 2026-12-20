@@ -9,18 +9,21 @@ impl CreatureAgent {
         if !self.alive || self.kind != CreatureKind::Infected {
             return None;
         }
-        let command_id = if self.crawling {
-            INFECTED_CMD_CRAWL
-        } else if self.is_vaulting() {
-            INFECTED_CMD_VAULT
-        } else {
-            return None;
-        };
-        Some(InfectedAnimCommand {
-            command_id,
-            int_param: 0,
-            float_param: 1.0,
-        })
+        if self.crawling {
+            return Some(InfectedAnimCommand {
+                command_id: INFECTED_CMD_CRAWL,
+                int_param: 0,
+                float_param: 1.0,
+            });
+        }
+        if let Some(vault) = self.vault.as_deref() {
+            return Some(InfectedAnimCommand {
+                command_id: INFECTED_CMD_VAULT,
+                int_param: vault.vault_type(),
+                float_param: 0.0,
+            });
+        }
+        None
     }
 
     /// Map achieved velocity into each graph's speed range. The species-specific

@@ -18,9 +18,10 @@ use crate::replication_wire::{
     MSG_UPDATE_CAR, MSG_UPDATE_DAYZ_CREATURE, MSG_UPDATE_DAYZ_PLAYER, MSG_UPDATE_ENTITY_AI,
     MSG_UPDATE_ITEM_RADIO, MSG_UPDATE_ITEM_TRANSMITTER, MSG_UPDATE_MAGAZINE,
     MSG_UPDATE_POSITION_VEHICLE, MSG_UPDATE_POSITION_WEAPON, MSG_UPDATE_TRANSPORT,
-    MSG_UPDATE_VEHICLE, MSG_UPDATE_WEAPON, ReplicationMessage, UpdateBuildingMsg,
-    UpdateEntityAiIncrementalMsg, UpdateInventoryItemMsg, UpdatePersonMsg, UpdateVehicleMsg,
-    UpdateWeaponMsg, is_firearm_weapon_class, item_update_msg_id,
+    MSG_UPDATE_VEHICLE, MSG_UPDATE_WEAPON, MagazineCartridge, ReplicationMessage,
+    UpdateBuildingMsg, UpdateEntityAiIncrementalMsg, UpdateInventoryItemMsg, UpdatePersonMsg,
+    UpdateVehicleMsg, UpdateWeaponMsg, ammo_type_net_id, is_firearm_weapon_class,
+    item_update_msg_id,
 };
 use crate::terrain::{TerrainError, TerrainHeightfield};
 use crate::wire_codec::{
@@ -645,6 +646,8 @@ struct CreateCacheSlot {
     create_len: u32,
     extra_off: u32,
     extra_len: u32,
+    extra2_off: u32,
+    extra2_len: u32,
     kind: EntityKind,
 }
 
@@ -658,6 +661,8 @@ impl Default for CreateCacheSlot {
             create_len: 0,
             extra_off: 0,
             extra_len: 0,
+            extra2_off: 0,
+            extra2_len: 0,
             kind: EntityKind::StaticObject,
         }
     }
@@ -1285,6 +1290,70 @@ fn default_item_quantity_lower(low: &str) -> Option<ItemQuantityState> {
             ItemNetSyncLayout::EdibleNoFoodStage,
         ));
     }
+    if low == "achar" {
+        return Some(ItemQuantityState::with_layout(
+            300.0,
+            0.0,
+            300.0,
+            ItemNetSyncLayout::EdibleNoFoodStage,
+        ));
+    }
+    if low == "boxcerealcrunchin" {
+        return Some(ItemQuantityState::with_layout(
+            250.0,
+            0.0,
+            250.0,
+            ItemNetSyncLayout::EdibleNoFoodStage,
+        ));
+    }
+    if matches!(low, "spicycrackers" | "saltymix" | "figs") {
+        let layout = if low == "figs" {
+            ItemNetSyncLayout::EdibleFoodStage
+        } else {
+            ItemNetSyncLayout::EdibleNoFoodStage
+        };
+        return Some(ItemQuantityState::with_layout(50.0, 0.0, 50.0, layout));
+    }
+    if matches!(low, "lizardmeat" | "dogsteakmeat") {
+        return Some(ItemQuantityState::with_layout(
+            150.0,
+            0.0,
+            150.0,
+            ItemNetSyncLayout::EdibleFoodStage,
+        ));
+    }
+    if low == "roundgoby" {
+        return Some(ItemQuantityState::with_layout(
+            500.0,
+            0.0,
+            500.0,
+            ItemNetSyncLayout::EdibleFoodStage,
+        ));
+    }
+    if low == "ayran" || low.starts_with("lassi_") {
+        return Some(ItemQuantityState::with_layout(
+            250.0,
+            0.0,
+            250.0,
+            ItemNetSyncLayout::EdibleNoFoodStage,
+        ));
+    }
+    if low.starts_with("smallglassbottle_") {
+        return Some(ItemQuantityState::with_layout(
+            355.0,
+            0.0,
+            355.0,
+            ItemNetSyncLayout::EdibleNoFoodStage,
+        ));
+    }
+    if low == "winebottle" {
+        return Some(ItemQuantityState::with_layout(
+            750.0,
+            0.0,
+            750.0,
+            ItemNetSyncLayout::BottleBase,
+        ));
+    }
     if matches!(low, "marmalade" | "honey") {
         return Some(ItemQuantityState::with_layout(
             500.0,
@@ -1479,6 +1548,7 @@ pub struct WorldReplicationRuntime {
     building_doors: FxHashMap<NetId, Vec<BuildingDoorState>>,
     item_locations: FxHashMap<NetId, CreateLocation>,
     item_quantities: FxHashMap<NetId, ItemQuantityState>,
+    magazine_ammo_sync: FxHashMap<NetId, (u16, i32, f32)>,
     item_wetness: FxHashMap<NetId, f32>,
     sheltered_loot: FxHashSet<NetId>,
     dirty_entities: Vec<(NetId, u32)>,
@@ -1520,6 +1590,7 @@ impl WorldReplicationRuntime {
             building_doors: FxHashMap::default(),
             item_locations: FxHashMap::default(),
             item_quantities: FxHashMap::default(),
+            magazine_ammo_sync: FxHashMap::default(),
             item_wetness: FxHashMap::default(),
             sheltered_loot: FxHashSet::default(),
             dirty_entities: Vec::new(),
@@ -2029,6 +2100,9 @@ impl WorldReplicationRuntime {
                 if !self.item_quantities.is_empty() {
                     self.item_quantities.remove(&child_net_id);
                 }
+                if !self.magazine_ammo_sync.is_empty() {
+                    self.magazine_ammo_sync.remove(&child_net_id);
+                }
                 if !self.item_wetness.is_empty() {
                     self.item_wetness.remove(&child_net_id);
                 }
@@ -2130,6 +2204,9 @@ impl WorldReplicationRuntime {
             self.building_doors.remove(&net_id);
         } else if kind == EntityKind::Item && !self.item_quantities.is_empty() {
             self.item_quantities.remove(&net_id);
+        }
+        if kind == EntityKind::Item && !self.magazine_ammo_sync.is_empty() {
+            self.magazine_ammo_sync.remove(&net_id);
         }
         if !self.item_locations.is_empty() {
             self.item_locations.remove(&net_id);
@@ -2323,6 +2400,64 @@ impl WorldReplicationRuntime {
         let next_qty = (cur.quantity - safe_delta).clamp(cur.quantity_min, cur.quantity_max);
         let pkt = self.set_item_quantity(net_id, next_qty, now_ms)?;
         Ok((next_qty, pkt))
+    }
+
+    /// Build a framed `UpdateMagazine(96)` packet carrying the exact cartridge array (bit `18`)
+    /// and record the state so newly entered clients receive it immediately after `CreateEntityAI(44)`.
+    pub fn set_magazine_ammo_sync(
+        &mut self,
+        net_id: NetId,
+        ammo_count: u16,
+        bullet_classname: &str,
+        damage: f32,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, WorldRuntimeError> {
+        let obj = self
+            .registry
+            .get(net_id)
+            .ok_or(WorldRuntimeError::Entity(EntityError::NotFound))?;
+        if !obj.is_active() {
+            return Err(WorldRuntimeError::Entity(EntityError::ObjectDeletedOrPending));
+        }
+        let object_id = obj.object_id;
+        let ammo_type_id = ammo_type_net_id(bullet_classname);
+        let safe_dmg = if damage.is_finite() {
+            damage.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.magazine_ammo_sync
+            .insert(net_id, (ammo_count, ammo_type_id, safe_dmg));
+        if let Some(obj_mut) = self.registry.get_mut(net_id) {
+            obj_mut.last_update_ms = now_ms;
+        }
+        self.registry.bump_revision(net_id);
+        self.encode_magazine_ammo_update(object_id, ammo_count, ammo_type_id, safe_dmg)
+    }
+
+    pub fn encode_magazine_ammo_update(
+        &self,
+        object_id: u64,
+        ammo_count: u16,
+        ammo_type_id: i32,
+        damage: f32,
+    ) -> Result<Vec<u8>, WorldRuntimeError> {
+        let ammo = vec![
+            MagazineCartridge {
+                ammo_type_id,
+                damage,
+            };
+            usize::from(ammo_count)
+        ];
+        Ok(ReplicationMessage::UpdateMagazine(UpdateInventoryItemMsg {
+            vehicle: UpdateVehicleMsg {
+                object_id,
+                ..Default::default()
+            },
+            ammo: Some(ammo),
+            ..Default::default()
+        })
+        .encode_framed()?)
     }
 
     /// Borrow stored door states for a registered building entity.
@@ -2724,6 +2859,7 @@ impl WorldReplicationRuntime {
         let building_doors = &self.building_doors;
         let item_locations = &self.item_locations;
         let item_quantities = &self.item_quantities;
+        let magazine_ammo_sync = &self.magazine_ammo_sync;
         let dirty_slices = self.dirty_slices.as_slice();
         let dirty_kinds_mask = self.dirty_kinds_mask;
         let dirty_lookup = &self.dirty_lookup;
@@ -2756,6 +2892,7 @@ impl WorldReplicationRuntime {
                 building_doors,
                 item_locations,
                 item_quantities,
+                magazine_ammo_sync,
                 dirty_slices,
                 dirty_kinds_mask,
                 dirty_lookup,
@@ -2982,6 +3119,7 @@ impl WorldReplicationRuntime {
             building_doors: &'a FxHashMap<NetId, Vec<BuildingDoorState>>,
             item_locations: &'a FxHashMap<NetId, CreateLocation>,
             item_quantities: &'a FxHashMap<NetId, ItemQuantityState>,
+            magazine_ammo_sync: &'a FxHashMap<NetId, (u16, i32, f32)>,
             dirty_slices: &'a [DirtyEntitySlice],
             dirty_kinds_mask: u8,
             dirty_lookup: &'a DirtyLookupTable,
@@ -3045,6 +3183,7 @@ impl WorldReplicationRuntime {
                         ctx.building_doors,
                         ctx.item_locations,
                         ctx.item_quantities,
+                        ctx.magazine_ammo_sync,
                         ctx.dirty_slices,
                         ctx.dirty_kinds_mask,
                         ctx.dirty_lookup,
@@ -3104,6 +3243,7 @@ impl WorldReplicationRuntime {
             building_doors: &self.building_doors,
             item_locations: &self.item_locations,
             item_quantities: &self.item_quantities,
+            magazine_ammo_sync: &self.magazine_ammo_sync,
             dirty_slices: self.dirty_slices.as_slice(),
             dirty_kinds_mask: self.dirty_kinds_mask,
             dirty_lookup: &self.dirty_lookup,
@@ -3234,6 +3374,7 @@ fn process_single_client_into(
     building_doors: &FxHashMap<NetId, Vec<BuildingDoorState>>,
     item_locations: &FxHashMap<NetId, CreateLocation>,
     item_quantities: &FxHashMap<NetId, ItemQuantityState>,
+    magazine_ammo_sync: &FxHashMap<NetId, (u16, i32, f32)>,
     dirty_slices: &[DirtyEntitySlice],
     dirty_kinds_mask: u8,
     dirty_lookup: &DirtyLookupTable,
@@ -3308,6 +3449,10 @@ fn process_single_client_into(
                             let e0 = entry.extra_off as usize;
                             reliable.push_slice(&slab[e0..e0 + entry.extra_len as usize]);
                         }
+                        if entry.extra2_len > 0 {
+                            let e2 = entry.extra2_off as usize;
+                            reliable.push_slice(&slab[e2..e2 + entry.extra2_len as usize]);
+                        }
                         client.seen.insert(entry.kind, item.net_id, entry.revision);
                         flushed_creates += 1;
                     }
@@ -3369,6 +3514,20 @@ fn process_single_client_into(
                     )?;
                 }
                 let extra_len = scratch.create_cache.slab.len() - extra_off;
+                let extra2_off = scratch.create_cache.slab.len();
+                if obj.kind == EntityKind::Item
+                    && !magazine_ammo_sync.is_empty()
+                    && let Some(&(cnt, ammo_type_id, dmg)) = magazine_ammo_sync.get(&obj.net_id)
+                {
+                    encode_magazine_ammo_update_into(
+                        obj.object_id,
+                        cnt,
+                        ammo_type_id,
+                        dmg,
+                        &mut scratch.create_cache.slab,
+                    )?;
+                }
+                let extra2_len = scratch.create_cache.slab.len() - extra2_off;
                 scratch.create_cache.insert(CreateCacheSlot {
                     net_id_raw: obj.net_id.raw(),
                     revision: obj.revision,
@@ -3377,12 +3536,17 @@ fn process_single_client_into(
                     create_len: create_len as u32,
                     extra_off: extra_off as u32,
                     extra_len: extra_len as u32,
+                    extra2_off: extra2_off as u32,
+                    extra2_len: extra2_len as u32,
                     kind: obj.kind,
                 });
                 let slab = scratch.create_cache.slab.as_slice();
                 reliable.push_slice(&slab[create_off..create_off + create_len]);
                 if extra_len > 0 {
                     reliable.push_slice(&slab[extra_off..extra_off + extra_len]);
+                }
+                if extra2_len > 0 {
+                    reliable.push_slice(&slab[extra2_off..extra2_off + extra2_len]);
                 }
                 client.seen.insert(obj.kind, obj.net_id, obj.revision);
                 flushed_creates += 1;
@@ -3436,6 +3600,19 @@ fn process_single_client_into(
                     {
                         let health_buf = reliable.next_buf(24);
                         encode_health_update_into(obj, None, health_buf)?;
+                    }
+                    if obj.kind == EntityKind::Item
+                        && !magazine_ammo_sync.is_empty()
+                        && let Some(&(cnt, ammo_type_id, dmg)) = magazine_ammo_sync.get(&obj.net_id)
+                    {
+                        let mag_buf = reliable.next_buf(32 + usize::from(cnt) * 10);
+                        encode_magazine_ammo_update_into(
+                            obj.object_id,
+                            cnt,
+                            ammo_type_id,
+                            dmg,
+                            mag_buf,
+                        )?;
                     }
                     if obj.kind == EntityKind::DayZCreature {
                         let lod_buf = reliable.next_buf(24);
@@ -4085,6 +4262,32 @@ fn infer_creature_agr_kind(shape: &str) -> CreatureAgrKind {
     } else {
         CreatureAgrKind::Infected
     }
+}
+
+#[inline]
+fn encode_magazine_ammo_update_into(
+    object_id: u64,
+    ammo_count: u16,
+    ammo_type_id: i32,
+    damage: f32,
+    buf: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    if !damage.is_finite() {
+        return Err(WireError::NonFiniteFloat);
+    }
+    buf.push(MSG_UPDATE_MAGAZINE as u8);
+    write_presence_mask_u64(buf, 1u64 << 18, 19);
+    write_uleb128_u64(buf, object_id);
+    write_uleb128_u64(buf, u64::from(ammo_count));
+    if ammo_count > 0 {
+        let mut pw = crate::wire_codec::ParamsWriter::with_capacity(usize::from(ammo_count) * 10);
+        for _ in 0..ammo_count {
+            pw.write_int(ammo_type_id);
+            pw.write_float(damage)?;
+        }
+        buf.extend_from_slice(pw.as_bytes());
+    }
+    Ok(())
 }
 
 #[inline]
@@ -5576,6 +5779,77 @@ mod tests {
         assert!(matches!(
             decode_framed(&planks_pkt).unwrap(),
             ReplicationMessage::CreateEntityAi(_)
+        ));
+    }
+
+    #[test]
+    fn nasdara_130_foods_and_achar_have_retail_default_quantities() {
+        let achar = default_item_quantity_for_classname("Achar").expect("Achar qty");
+        assert_eq!(achar.quantity, 300.0);
+        assert_eq!(achar.quantity_max, 300.0);
+        assert_eq!(achar.layout, ItemNetSyncLayout::EdibleNoFoodStage);
+
+        let crackers = default_item_quantity_for_classname("SpicyCrackers").expect("SpicyCrackers");
+        assert_eq!(crackers.quantity_max, 50.0);
+        let salty = default_item_quantity_for_classname("SaltyMix").expect("SaltyMix");
+        assert_eq!(salty.quantity_max, 50.0);
+        let figs = default_item_quantity_for_classname("Figs").expect("Figs");
+        assert_eq!(figs.quantity_max, 50.0);
+        assert_eq!(figs.layout, ItemNetSyncLayout::EdibleFoodStage);
+        let ayran = default_item_quantity_for_classname("Ayran").expect("Ayran");
+        assert_eq!(ayran.quantity_max, 250.0);
+        let cereal = default_item_quantity_for_classname("BoxCerealCrunchin").expect("Cereal");
+        assert_eq!(cereal.quantity_max, 250.0);
+    }
+
+    #[test]
+    fn damaged_magazine_emits_three_separate_reliable_packets_via_create_cache() {
+        let mut rt = setup_runtime();
+        let mag = rt
+            .spawn_world_object(
+                NetworkObjectSpec {
+                    kind: EntityKind::Item,
+                    shape: "Mag_IJ70_8Rnd".to_owned(),
+                    position: [1005.0, 10.0, 1005.0],
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        let mag_oid = rt.registry().get(mag).unwrap().object_id;
+        rt.set_entity_health(mag, 2, false, 15).unwrap();
+        rt.set_magazine_ammo_sync(mag, 5, "Bullet_380", 0.5, 20)
+            .unwrap();
+
+        let mut reliable = Vec::new();
+        for step in 0..5 {
+            let batches = rt
+                .tick_replication(1.0 + f64::from(step) * 0.05, step == 0)
+                .unwrap();
+            reliable.extend(batches[0].reliable_packets.iter().cloned());
+        }
+        let mag_pkts: Vec<ReplicationMessage> = reliable
+            .iter()
+            .filter_map(|p| decode_framed(p).ok())
+            .filter(|m| match m {
+                ReplicationMessage::CreateEntityAi(c) => c.vehicle.object_id == mag_oid,
+                ReplicationMessage::UpdateMagazine(u) => u.vehicle.object_id == mag_oid,
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            mag_pkts.len(),
+            3,
+            "expected CreateEntityAI, UpdateMagazine(health), and UpdateMagazine(ammo) as 3 separate packets, got {mag_pkts:?}"
+        );
+        assert!(matches!(mag_pkts[0], ReplicationMessage::CreateEntityAi(_)));
+        assert!(matches!(
+            &mag_pkts[1],
+            ReplicationMessage::UpdateMagazine(u) if u.vehicle.global_health_level == Some(2) && u.ammo.is_none()
+        ));
+        assert!(matches!(
+            &mag_pkts[2],
+            ReplicationMessage::UpdateMagazine(u) if u.ammo.as_ref().is_some_and(|a| a.len() == 5)
         ));
     }
 }

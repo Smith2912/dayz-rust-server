@@ -47,7 +47,10 @@ impl Feature {
             Self::Barrier
         } else if has(&["bush", "shrubs", "\\b_", "/b_"]) {
             Self::Bush
-        } else if has(&["tree_", "trees\\"]) {
+        } else if has(&["tree_", "trees\\", "trees/", "tree\\", "tree/"])
+            || ((name.contains("plants") || name.contains("vegetation"))
+                && has(&["\\t_", "/t_"]))
+        {
             Self::Tree
         } else if has(&["rock_", "rocks\\", "boulder"]) {
             Self::Rock
@@ -437,6 +440,22 @@ mod tests {
             (11457.0..=11466.0).contains(&apple.position[0]),
             "apple settled at x={}, expected within 4.5 m of 11461.5",
             apple.position[0]
+        );
+    }
+
+    #[test]
+    fn classify_matches_retail_plants_tree_p3ds() {
+        assert_eq!(
+            Feature::classify("dz\\plants\\tree\\t_piceaabies_2s.p3d"),
+            Some(Feature::Tree)
+        );
+        assert_eq!(
+            Feature::classify("dz/plants_bliss/tree/t_betulapendula_2f.p3d"),
+            Some(Feature::Tree)
+        );
+        assert_eq!(
+            Feature::classify("dz\\structures\\residential\\houses\\housev_1i4.p3d"),
+            None
         );
     }
 }

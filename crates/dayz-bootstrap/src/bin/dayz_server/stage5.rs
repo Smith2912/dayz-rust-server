@@ -89,6 +89,7 @@ pub(super) struct ActivePlayerSession {
     pub last_synced_hud_masks: [i32; 2],
     pub last_synced_unconscious: bool,
     pub last_synced_broken_legs: u8,
+    pub last_synced_bleeding_bits: i32,
     pub last_synced_modifier_mask: i32,
     pub source_addr: Option<SocketAddr>,
     pub on_connect_sent: bool,
@@ -590,6 +591,16 @@ pub(super) fn spawn_ce_world_objects(
     (res.spawned_count, res.ce_spawner)
 }
 
+/// Returns `true` when `classname` represents a creature or player entity that must never be
+/// persisted or restored as a static container or loot item.
+pub(super) fn is_creature_classname(classname: &str) -> bool {
+    let low = classname.trim().to_ascii_lowercase();
+    low.starts_with("zmb")
+        || low.starts_with("animal_")
+        || low.starts_with("dayzinfected")
+        || low.starts_with("survivor")
+}
+
 /// Restores persisted `world_objects.bin` entities, static `DR01` door states, and runs initial
 /// Central Economy loot spawning without double-spawning occupied points or exceeding `nominal`.
 #[allow(clippy::too_many_arguments)]
@@ -628,7 +639,9 @@ pub(super) fn spawn_ce_world_objects_with_restore(
             }
             match obj.kind {
                 WorldObjectKind::DynamicLoot => {
-                    if !is_valid_persisted_loot_pos(obj.position, terrain, bounds) {
+                    if is_creature_classname(&obj.classname)
+                        || !is_valid_persisted_loot_pos(obj.position, terrain, bounds)
+                    {
                         quarantined_loot_ids.push(obj.object_id);
                         continue;
                     }
@@ -651,8 +664,13 @@ pub(super) fn spawn_ce_world_objects_with_restore(
                         continue;
                     }
                 }
-                WorldObjectKind::StashContainer
-                | WorldObjectKind::Vehicle
+                WorldObjectKind::StashContainer => {
+                    if is_creature_classname(&obj.classname) {
+                        quarantined_loot_ids.push(obj.object_id);
+                        continue;
+                    }
+                }
+                WorldObjectKind::Vehicle
                 | WorldObjectKind::Fireplace
                 | WorldObjectKind::BaseStructure => {}
             }
@@ -700,6 +718,9 @@ pub(super) fn spawn_ce_world_objects_with_restore(
             if store.remove(oid).is_some() {
                 store_dirty = true;
             }
+        }
+        if store_dirty {
+            let _ = store.flush_blocking();
         }
     }
 

@@ -4043,6 +4043,12 @@ fn wave8_survival_combat_ai_creature_wire_and_rate_limiter() {
     coord.creature_by_net_id.insert(close_net_id, close_zmb_id);
     coord.creature_by_object_id.insert(close_oid, close_zmb_id);
     coord.creature_bindings.insert(close_zmb_id, (close_net_id, close_oid));
+    // Prime infected aggro to isolate melee/wire/rate-limiter behavior under vanilla alertness.
+    coord.creature_ai.alert_noise(
+        [p0_pos.x, p0_pos.y, p0_pos.z],
+        5.0,
+        Some(peers[0].dpnid.max(1) as u64),
+    );
     coord.force_replication_refresh = true;
 
     let tx_before_combat = tx_log.borrow().len();
@@ -12860,8 +12866,8 @@ fn crafting_fireplace_cooking_and_base_building_with_combo_lock() {
     pw_craft.write_network_id(0);
     pw_craft.write_int(0);
     pw_craft.write_vec3(pos).unwrap();
+    pw_craft.write_int(109); // m_RecipeID = CraftRag (retail order)
     pw_craft.write_int(1); // ack_id
-    pw_craft.write_int(109); // m_RecipeID = CraftRag
     coord.dispatch_client_udt_entry(&mut input, sess, &pw_craft.into_bytes(), p0.source, &journal);
     advance_and_tick(&mut coord, &mut input, 3_000);
     assert!(
@@ -16734,6 +16740,7 @@ fn retail_9byte_latest_move_updates_player_pos_and_triggers_zombie_aggro() {
         sim_after.position
     );
 
+    coord.creature_ai.alert_noise([sim_after.position.x, sim_after.position.y, sim_after.position.z], 10.0, Some(peers[0].dpnid.max(1) as u64));
     coord.last_ai_tick_ms = 0;
     coord.tick_world(&mut input, 100, &journal);
     let agent = coord.creature_ai.agent(zmb_id).unwrap();
@@ -16861,6 +16868,7 @@ fn retail_25byte_dayz_player_latest_move_tracks_position_aggro_and_melee() {
         sess_after.spawn_pos
     );
 
+    coord.creature_ai.alert_noise([sim_after.position.x, sim_after.position.y, sim_after.position.z], 10.0, Some(peers[0].dpnid.max(1) as u64));
     coord.last_ai_tick_ms = 0;
     coord.tick_world(&mut input, 100, &journal);
     let agent = coord.creature_ai.agent(zmb_id).unwrap();
@@ -18054,6 +18062,8 @@ fn stage4_unreliable_creature_movement_first_sync_priming_and_created_gate() {
     coord.creature_by_object_id.insert(zmb_oid, zmb_id);
     coord.creature_by_net_id.insert(zmb_net, zmb_id);
     coord.creature_bindings.insert(zmb_id, (zmb_net, zmb_oid));
+    // Prime infected aggro to isolate unreliable movement stream & created gate.
+    coord.creature_ai.alert_noise(p0, 15.0, Some(peers[0].dpnid.max(1) as u64));
 
     // Also spawn an ambient invisible creature queued behind >15 ground items on an initial tick.
     for i in 0..20u64 {
@@ -18552,10 +18562,10 @@ fn water_and_treatment_actions_bind_source_item_and_patient() {
             w.write_int(0);
             w.write_vec3(pos).unwrap();
         }
-        w.write_int(1);
         if id == 64 {
-            w.write_int(78);
+            w.write_int(78); // m_RecipeID (retail order before ack_id)
         }
+        w.write_int(1);
         w.into_bytes()
     };
     let mut run = |c: &mut Stage4Coordinator, id, item, target, move_away| {
@@ -20846,6 +20856,7 @@ fn phase2_wiring_von_session_rpc_inventory_udts_shot_and_radio_sync() {
         textures: None,
         materials: None,
         is_on: Some(true),
+        ammo: None,
     })
     .encode_framed()
     .unwrap();
@@ -23049,6 +23060,813 @@ fn infected_los_09m_cover_blocks_prone_near_and_crouch_midpoint_while_open_flat_
             "{stance:?} hit on open flat ground must land"
         );
     }
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn house_floor_drop_keeps_items_above_static_floor_mesh() {
+    use dayz_world::replication_wire::{
+        INPUT_UDT_INVENTORY, INPUT_UDT_STANDARD_ACTION_START, NetworkInputChunk, NetworkInputData, ReplicationMessage,
+        UpdateNetworkInputActionsMsg,
+    };
+    use dayz_world::wrp_doors::{StaticBuildingCollider, StaticBuildingColliderIndex};
+    use dayz_world::wire_codec::CreateLocation;
+    use dayz_world::{EntityKind, NetworkObjectSpec, ParamsWriter};
+
+    let root = diagnostic_report_case();
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let mut coord = super::stage4::Stage4Coordinator::from_server_root(&root);
+    let (_server_addr, mut input, sp, _tx_log, peers) =
+        spawn_paired_multi_peers(1, 37810, &mut coord, &journal);
+    let sess0 = peers[0].session;
+    let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    let p_oid = coord.sessions.get(&sess0).unwrap().world_object_id.unwrap();
+    let now_ms = coord.elapsed_ms() + 100;
+
+    // Place a solid building floor slab 0.35m above the player's base terrain height,
+    // and move the player onto the house floor.
+    let floor_y = p_pos[1] + 0.35;
+    let on_floor_pos = [p_pos[0], floor_y, p_pos[2]];
+    coord.sessions.get_mut(&sess0).unwrap().spawn_pos = on_floor_pos;
+    coord.static_building_colliders = StaticBuildingColliderIndex::from_solid_boxes(vec![
+        StaticBuildingCollider {
+            building_oid: 777,
+            min: [p_pos[0] - 5.0, p_pos[1] - 0.1, p_pos[2] - 5.0],
+            max: [p_pos[0] + 5.0, floor_y, p_pos[2] + 5.0],
+        },
+    ]);
+
+    // Direct helper checks.
+    let resolved = coord.resolve_drop_surface_pos(on_floor_pos, 0.0, 0.35);
+    assert!(
+        resolved[1] >= floor_y + 0.02,
+        "resolve_drop_surface_pos must stay above house floor {floor_y}, got {resolved:?}"
+    );
+    let sanitized = coord.sanitize_ground_drop_pos(on_floor_pos, [p_pos[0], p_pos[1], p_pos[2]]);
+    assert!(
+        sanitized[1] >= floor_y + 0.02,
+        "sanitize_ground_drop_pos must lift terrain-y drop above house floor {floor_y}, got {sanitized:?}"
+    );
+
+    // Spawn an item in Hands and drop via ActionDropItem(49).
+    let item_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "Apple".to_owned(),
+                position: on_floor_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let item_oid = coord.world_runtime.registry().get(item_net).unwrap().object_id;
+    coord
+        .world_runtime
+        .move_inventory_item(item_net, CreateLocation::Hands { parent_net_id: p_oid }, now_ms)
+        .unwrap();
+    coord.session_hands_item.insert(sess0, item_oid);
+
+    let mut pw_drop = ParamsWriter::new();
+    pw_drop.write_int(INPUT_UDT_STANDARD_ACTION_START);
+    pw_drop.write_int(49); // ActionDropItem
+    pw_drop.write_bool(false);
+    pw_drop.write_bool(false);
+    let drop_pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
+        input_data: NetworkInputData {
+            frame_or_timestamp: 10,
+            chunks: vec![NetworkInputChunk {
+                chunk_id: 0,
+                bit_010: Some(vec![pw_drop.into_bytes()]),
+                ..Default::default()
+            }],
+        },
+        latest_move: Vec::new(),
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(&mut input, sess0, peers[0].source, &drop_pkt, &journal);
+    let pos_after_g = coord.world_runtime.registry().get(item_net).unwrap().position;
+    assert!(
+        pos_after_g[1] >= floor_y + 0.02,
+        "ActionDropItem(49) dropped below house floor {floor_y}: {pos_after_g:?}"
+    );
+
+    // Move to Cargo and drop via SYNC_MOVE Ground with a client-submitted terrain-level y.
+    coord
+        .world_runtime
+        .move_inventory_item(
+            item_net,
+            CreateLocation::Cargo {
+                parent_net_id: p_oid,
+                cargo_idx: 0,
+                row: 0,
+                col: 0,
+                flip: false,
+            },
+            now_ms + 10,
+        )
+        .unwrap();
+    let mut pw_sync = ParamsWriter::new();
+    pw_sync.write_int(INPUT_UDT_INVENTORY);
+    pw_sync.write_int(1); // SYNC_MOVE
+    pw_sync.write_int(3); // CARGO
+    pw_sync.write_network_id(p_oid);
+    pw_sync.write_network_id(item_oid);
+    pw_sync.write_int(0);
+    pw_sync.write_int(0);
+    pw_sync.write_int(0);
+    pw_sync.write_bool(false);
+    pw_sync.write_int(1); // GROUND
+    pw_sync.write_network_id(item_oid);
+    pw_sync
+        .write_script_vec3([p_pos[0] + 0.25, p_pos[1], p_pos[2] + 0.15])
+        .unwrap();
+    pw_sync.write_script_float4([0.0, 0.0, 0.0, 1.0]).unwrap();
+    let sync_pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
+        input_data: NetworkInputData {
+            frame_or_timestamp: 20,
+            chunks: vec![NetworkInputChunk {
+                chunk_id: 0,
+                bit_010: Some(vec![pw_sync.into_bytes()]),
+                ..Default::default()
+            }],
+        },
+        latest_move: Vec::new(),
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(&mut input, sess0, peers[0].source, &sync_pkt, &journal);
+    let pos_after_sync = coord.world_runtime.registry().get(item_net).unwrap().position;
+    assert!(
+        pos_after_sync[1] >= floor_y + 0.02,
+        "SYNC_MOVE Ground dropped below house floor {floor_y}: {pos_after_sync:?}"
+    );
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn baked_beans_can_with_kitchen_knife_replaces_in_hands_with_opened_can() {
+    use dayz_world::wire_codec::CreateLocation;
+    use dayz_world::{EntityKind, NetworkObjectSpec};
+
+    let root = diagnostic_report_case();
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let mut coord = super::stage4::Stage4Coordinator::from_server_root(&root);
+    let (_server_addr, mut input, sp, _tx_log, peers) =
+        spawn_paired_multi_peers(1, 37820, &mut coord, &journal);
+    let sess0 = peers[0].session;
+    let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    let p_oid = coord.sessions.get(&sess0).unwrap().world_object_id.unwrap();
+    let now_ms = coord.elapsed_ms() + 100;
+
+    let can_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "BakedBeansCan".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let can_oid = coord.world_runtime.registry().get(can_net).unwrap().object_id;
+    coord
+        .world_runtime
+        .move_inventory_item(can_net, CreateLocation::Hands { parent_net_id: p_oid }, now_ms)
+        .unwrap();
+    coord.session_hands_item.insert(sess0, can_oid);
+
+    let knife_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "KitchenKnife".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let knife_oid = coord.world_runtime.registry().get(knife_net).unwrap().object_id;
+    coord
+        .world_runtime
+        .move_inventory_item(
+            knife_net,
+            CreateLocation::Cargo {
+                parent_net_id: p_oid,
+                cargo_idx: 0,
+                row: 0,
+                col: 0,
+                flip: false,
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    coord.execute_craft_completion(
+        &mut input,
+        sess0,
+        64, // ActionWorldCraft
+        Some(74), // OpenCan
+        Some(knife_oid),
+        Some(can_oid),
+        now_ms + 50,
+    );
+
+    assert!(
+        coord.world_runtime.registry().get_by_object_id(can_oid).is_none(),
+        "unopened BakedBeansCan must be consumed"
+    );
+    assert!(
+        coord.world_runtime.registry().get_by_object_id(knife_oid).is_some(),
+        "KitchenKnife must remain intact"
+    );
+    let new_hands_oid = coord
+        .session_hands_item
+        .get(&sess0)
+        .copied()
+        .expect("opened can must replace unopened can in Hands");
+    let new_obj = coord
+        .world_runtime
+        .registry()
+        .get_by_object_id(new_hands_oid)
+        .expect("opened can entity must exist");
+    assert_eq!(new_obj.shape, "BakedBeansCan_Opened");
+    assert!(matches!(
+        coord.world_runtime.item_location(new_obj.net_id),
+        Some(CreateLocation::Hands { parent_net_id }) if *parent_net_id == p_oid
+    ));
+    let qty = coord
+        .world_runtime
+        .item_quantity(new_obj.net_id)
+        .expect("BakedBeansCan_Opened must have quantity");
+    assert_eq!(qty.quantity, 400.0);
+    assert_eq!(qty.quantity_max, 400.0);
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ij70_mag_load_and_quick_load_emit_update_magazine_bit18() {
+    use dayz_world::replication_wire::{
+        INPUT_UDT_STANDARD_ACTION_START, NetworkInputChunk, NetworkInputData, ReplicationMessage,
+        UpdateNetworkInputActionsMsg, ammo_type_net_id, decode_message_packet,
+    };
+    use dayz_world::wire_codec::CreateLocation;
+    use dayz_world::{EntityKind, NetworkObjectSpec, ParamsWriter};
+
+    let root = diagnostic_report_case();
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let mut coord = super::stage4::Stage4Coordinator::from_server_root(&root);
+    let (server_addr, mut input, sp, tx_log, mut peers) =
+        spawn_paired_multi_peers(1, 37830, &mut coord, &journal);
+    let sess0 = peers[0].session;
+    let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    let p_oid = coord.sessions.get(&sess0).unwrap().world_object_id.unwrap();
+    let now_ms = coord.elapsed_ms() + 100;
+
+    // Retail 1.30 `Mag_IJ70_8Rnd` has capacity 12.
+    assert_eq!(
+        super::stage4::Stage4Coordinator::default_ammo_or_mag_capacity("Mag_IJ70_8Rnd"),
+        12
+    );
+
+    let mag_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "Mag_IJ70_8Rnd".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    coord.initialize_ce_item(mag_net, now_ms);
+    let mag_oid = coord.world_runtime.registry().get(mag_net).unwrap().object_id;
+    assert_eq!(coord.magazine_ammo.get(&mag_net).copied(), Some(0));
+    coord
+        .world_runtime
+        .move_inventory_item(mag_net, CreateLocation::Hands { parent_net_id: p_oid }, now_ms)
+        .unwrap();
+    coord.session_hands_item.insert(sess0, mag_oid);
+
+    let ammo_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "Ammo_380".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let ammo_oid = coord.world_runtime.registry().get(ammo_net).unwrap().object_id;
+    coord.magazine_ammo.insert(ammo_net, 20);
+    coord
+        .world_runtime
+        .move_inventory_item(
+            ammo_net,
+            CreateLocation::Cargo {
+                parent_net_id: p_oid,
+                cargo_idx: 0,
+                row: 0,
+                col: 0,
+                flip: false,
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    // 1. Start ActionLoadMagazine(152) and step 450ms repeat interval -> loads 1 round & emits bit 18.
+    let mut pw_load = ParamsWriter::new();
+    pw_load.write_int(INPUT_UDT_STANDARD_ACTION_START);
+    pw_load.write_int(152); // ActionLoadMagazine
+    pw_load.write_network_id(mag_oid);
+    pw_load.write_network_id(ammo_oid);
+    pw_load.write_network_id(p_oid);
+    pw_load.write_int(0);
+    pw_load.write_vec3(p_pos).unwrap();
+    pw_load.write_int(1); // ack_id
+    let load_pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
+        input_data: NetworkInputData {
+            frame_or_timestamp: 10,
+            chunks: vec![NetworkInputChunk {
+                chunk_id: 0,
+                bit_010: Some(vec![pw_load.into_bytes()]),
+                ..Default::default()
+            }],
+        },
+        latest_move: Vec::new(),
+    })
+    .encode_framed()
+    .unwrap();
+    let tx_before = tx_log.borrow().len();
+    coord.handle_game_message(&mut input, sess0, peers[0].source, &load_pkt, &journal);
+    let started_ms = coord.elapsed_ms();
+    // Advance past 1st 450ms repeat boundary.
+    coord.tick_continuous_actions(&mut input, started_ms + 460);
+    assert_eq!(coord.magazine_ammo.get(&mag_net).copied(), Some(1));
+    assert_eq!(coord.magazine_ammo.get(&ammo_net).copied(), Some(19));
+
+    let expected_hash = ammo_type_net_id("Bullet_380");
+    let mut dec = vec![0u8; 65536];
+    let mut saw_mag_1 = false;
+    let mut saw_ammo_19 = false;
+    for (dest, wire) in &tx_log.borrow()[tx_before..] {
+        if *dest != peers[0].source {
+            continue;
+        }
+        let mut used = dec.len() as u64;
+        if peers[0]
+            .client
+            .receive_local(server_addr, wire, &mut dec, &mut used)
+            .is_ok()
+            && let Ok(msgs) = decode_message_packet(&dec[24..used as usize])
+        {
+            for msg in msgs {
+                if let ReplicationMessage::UpdateMagazine(m) = msg
+                    && let Some(ammo) = m.ammo
+                {
+                    if m.vehicle.object_id == mag_oid
+                        && ammo.len() == 1
+                        && ammo[0].ammo_type_id == expected_hash
+                    {
+                        saw_mag_1 = true;
+                    }
+                    if m.vehicle.object_id == ammo_oid
+                        && ammo.len() == 19
+                        && ammo[0].ammo_type_id == expected_hash
+                    {
+                        saw_ammo_19 = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_mag_1, "expected framed UpdateMagazine(96) bit 18 for mag (1 rnd)");
+    assert!(saw_ammo_19, "expected framed UpdateMagazine(96) bit 18 for ammo stack (19 rnds)");
+
+    // 2. Quick-load (ActionLoadMagazineQuick(314), HasTarget=false) auto-finds Ammo_380 in inventory
+    //    and loads remaining 11 rounds up to 12/12!
+    let mut pw_quick = ParamsWriter::new();
+    pw_quick.write_int(INPUT_UDT_STANDARD_ACTION_START);
+    pw_quick.write_int(314); // ActionLoadMagazineQuick
+    pw_quick.write_network_id(mag_oid);
+    pw_quick.write_int(2); // ack_id
+    let quick_pkt = ReplicationMessage::UpdateNetworkInputActions(UpdateNetworkInputActionsMsg {
+        input_data: NetworkInputData {
+            frame_or_timestamp: 20,
+            chunks: vec![NetworkInputChunk {
+                chunk_id: 0,
+                bit_010: Some(vec![pw_quick.into_bytes()]),
+                ..Default::default()
+            }],
+        },
+        latest_move: Vec::new(),
+    })
+    .encode_framed()
+    .unwrap();
+    coord.handle_game_message(&mut input, sess0, peers[0].source, &quick_pkt, &journal);
+    let q_started = coord.elapsed_ms();
+    // Tick until full (12/12).
+    for i in 1..=15 {
+        coord.tick_continuous_actions(&mut input, q_started + i * 460);
+    }
+    assert_eq!(coord.magazine_ammo.get(&mag_net).copied(), Some(12));
+    assert_eq!(coord.magazine_ammo.get(&ammo_net).copied(), Some(8));
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn zombie_corpse_with_loot_never_persists_as_stash_and_quarantines_legacy_record() {
+    use dayz_config::types_xml::TypesDatabase;
+    use dayz_enforce::world_storage::{AsyncWorldObjectStore, PersistedWorldObject, WorldObjectKind};
+    use dayz_world::{EntityKind, NetworkObjectSpec};
+
+    let root = diagnostic_report_case();
+    let persistence_dir = root.join("storage_1");
+    std::fs::create_dir_all(&persistence_dir).unwrap();
+    let mut coord = super::stage4::Stage4Coordinator::from_server_root(&root);
+    let now_ms = coord.elapsed_ms() + 100;
+
+    // 1. Spawn a zombie entity with a child item and verify is_persistable_world_container rejects it.
+    let zmb_nid = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::DayZCreature,
+                shape: "ZmbM_FishermanOld_Blue".to_owned(),
+                position: [12944.0, 12.8, 8168.0],
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let _loot_nid = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "RadarCap_Black".to_owned(),
+                position: [12944.0, 12.8, 8168.0],
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: Some(zmb_nid),
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    assert!(
+        !coord.is_persistable_world_container(zmb_nid),
+        "DayZCreature with loot must NEVER persist as StashContainer"
+    );
+
+    // 2. Legacy corrupted ZmbM_FishermanOld_Blue StashContainer record is auto-quarantined on restore.
+    let mut store = AsyncWorldObjectStore::open(&persistence_dir).unwrap();
+    let _ = store.upsert(PersistedWorldObject {
+        object_id: 0xDEAD_BEEF,
+        kind: WorldObjectKind::StashContainer,
+        classname: "ZmbM_FishermanOld_Blue".to_owned(),
+        position: [12944.0, 12.8, 8168.0],
+        yaw: 0.0,
+        health01: 0.0,
+        state_flags: 0,
+        payload: b"CT01\0\0\0\0\0\0\0\0\0".to_vec(),
+    });
+    let _ = store.upsert(PersistedWorldObject {
+        object_id: 0xCAFE_BABE,
+        kind: WorldObjectKind::DynamicLoot,
+        classname: "Apple".to_owned(),
+        position: [12945.0, 12.8, 8168.0],
+        yaw: 0.0,
+        health01: 1.0,
+        state_flags: 0,
+        payload: Vec::new(),
+    });
+    let mut world = dayz_world::world_runtime::WorldReplicationRuntime::new(1, 1000.0).unwrap();
+    let types = TypesDatabase::parse("<types/>").unwrap();
+    let bounds = dayz_world::terrain::WorldBounds {
+        min_x: 0.0,
+        max_x: 15360.0,
+        min_z: 0.0,
+        max_z: 15360.0,
+        cell_size: 10.0,
+        columns: 1536,
+        rows: 1536,
+    };
+    let _ = super::stage5::spawn_ce_world_objects_with_restore(
+        &types,
+        None,
+        None,
+        &mut world,
+        Some(&mut store),
+        None,
+        false,
+        true,
+        "ChernarusPlus",
+        bounds,
+        None,
+        0,
+    );
+    assert!(
+        store.get(0xDEAD_BEEF).is_none(),
+        "corrupted ZmbM_FishermanOld_Blue StashContainer must be quarantined"
+    );
+    assert!(
+        store.get(0xCAFE_BABE).is_some(),
+        "valid DynamicLoot record must be preserved"
+    );
+    assert!(
+        !world
+            .registry()
+            .iter_active()
+            .any(|o| o.shape == "ZmbM_FishermanOld_Blue"),
+        "corrupted zombie StashContainer must not spawn into world"
+    );
+
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn craft_rag_spills_pocket_items_and_uses_retail_rag_quantity() {
+    use dayz_world::wire_codec::CreateLocation;
+    use dayz_world::{EntityKind, NetworkObjectSpec};
+
+    let root = diagnostic_report_case();
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let mut coord = super::stage4::Stage4Coordinator::from_server_root(&root);
+    let (_server_addr, mut input, sp, _tx_log, peers) =
+        spawn_paired_multi_peers(1, 37840, &mut coord, &journal);
+    let sess0 = peers[0].session;
+    let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    let p_oid = coord.sessions.get(&sess0).unwrap().world_object_id.unwrap();
+    let now_ms = coord.elapsed_ms() + 100;
+
+    let pants_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "TrackSuitPants_Red".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let pants_oid = coord.world_runtime.registry().get(pants_net).unwrap().object_id;
+    let apple_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "Apple".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    coord
+        .world_runtime
+        .move_inventory_item(
+            apple_net,
+            CreateLocation::Cargo {
+                parent_net_id: pants_oid,
+                cargo_idx: 0,
+                row: 0,
+                col: 0,
+                flip: false,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let knife_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "KukriKnife".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let knife_oid = coord.world_runtime.registry().get(knife_net).unwrap().object_id;
+    coord
+        .world_runtime
+        .move_inventory_item(knife_net, CreateLocation::Hands { parent_net_id: p_oid }, now_ms)
+        .unwrap();
+    coord.session_hands_item.insert(sess0, knife_oid);
+
+    coord.execute_craft_completion(
+        &mut input,
+        sess0,
+        64,
+        Some(109), // CraftRag
+        Some(knife_oid),
+        Some(pants_oid),
+        now_ms + 50,
+    );
+
+    assert!(
+        coord.world_runtime.registry().get(pants_net).is_none(),
+        "TrackSuitPants_Red must be consumed"
+    );
+    let apple_obj = coord
+        .world_runtime
+        .registry()
+        .get(apple_net)
+        .expect("pocket item must survive CraftRag");
+    assert!(
+        apple_obj.parent_net_id.is_none(),
+        "pocket item must be spilled to the ground before consuming clothing"
+    );
+    let rag_obj = coord
+        .world_runtime
+        .registry()
+        .iter_active()
+        .find(|o| o.shape == "Rag" && o.parent_net_id.is_none())
+        .expect("CraftRag must spawn Rag");
+    let rag_qty = coord
+        .world_runtime
+        .item_quantity(rag_obj.net_id)
+        .expect("Rag must have quantity");
+    assert_eq!(rag_qty.quantity, 3.0);
+
+    drop(sp);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sharp_melee_syncs_player_bleeding_bits_damage_hit_and_creature_bleed() {
+    use dayz_world::replication_wire::{ReplicationMessage, decode_message_packet};
+    use dayz_world::wire_codec::{
+        CreateLocation, decode_player_bleeding_bits_script_sync,
+    };
+    use dayz_world::{EntityKind, NetworkObjectSpec};
+
+    let root = diagnostic_report_case();
+    let journal = Rc::new(RefCell::new(Vec::new()));
+    let mut coord = super::stage4::Stage4Coordinator::from_server_root(&root);
+    let (server_addr, mut input, sp, tx_log, mut peers) =
+        spawn_paired_multi_peers(2, 37850, &mut coord, &journal);
+    let sess0 = peers[0].session;
+    let sess1 = peers[1].session;
+    let p_pos = coord.sessions.get(&sess0).unwrap().spawn_pos;
+    let p0_oid = coord.sessions.get(&sess0).unwrap().world_object_id.unwrap();
+    let p1_oid = coord.sessions.get(&sess1).unwrap().world_object_id.unwrap();
+    let p1_uid = peers[1].uid.clone();
+    let now_ms = coord.elapsed_ms() + 100;
+
+    // Equip KitchenKnife on peer 0 and place peer 1 directly in front within reach.
+    let knife_net = coord
+        .world_runtime
+        .spawn_world_object(
+            NetworkObjectSpec {
+                kind: EntityKind::Item,
+                shape: "KitchenKnife".to_owned(),
+                position: p_pos,
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                parent_net_id: None,
+                local: false,
+                initial_flags: 0,
+            },
+            now_ms,
+        )
+        .unwrap();
+    let knife_oid = coord.world_runtime.registry().get(knife_net).unwrap().object_id;
+    coord
+        .world_runtime
+        .move_inventory_item(knife_net, CreateLocation::Hands { parent_net_id: p0_oid }, now_ms)
+        .unwrap();
+    coord.session_hands_item.insert(sess0, knife_oid);
+    coord.sessions.get_mut(&sess0).unwrap().has_authoritative_yaw = false;
+    coord.sessions.get_mut(&sess1).unwrap().spawn_pos = [p_pos[0], p_pos[1], p_pos[2] + 1.2];
+    coord.sessions.get_mut(&sess1).unwrap().spawn_protected_until_ms = 0;
+
+    // Trigger bleeding via sharp melee hits (heavy knife slash has 0.80 bleed chance).
+    let tx_before = tx_log.borrow().len();
+    for _ in 0..8 {
+        if coord.enforce_mission.player_sim(&p1_uid).unwrap().vitals.bleeding_sources > 0 {
+            break;
+        }
+        coord.handle_melee_target_udt(
+            &mut input,
+            sess0,
+            p1_oid,
+            Some([p_pos[0], p_pos[1] + 1.1, p_pos[2] + 1.2]),
+            1,
+            1, // Heavy slash
+            peers[0].source,
+            &journal,
+        );
+    }
+    assert!(
+        coord.enforce_mission.player_sim(&p1_uid).unwrap().vitals.bleeding_sources > 0,
+        "heavy KitchenKnife strikes must inflict at least one bleeding cut"
+    );
+
+    let mut dec = vec![0u8; 65536];
+    let mut saw_bleeding_bits = false;
+    let mut saw_damage_hit = false;
+    for (dest, wire) in &tx_log.borrow()[tx_before..] {
+        if *dest != peers[1].source {
+            continue;
+        }
+        let mut used = dec.len() as u64;
+        if peers[1]
+            .client
+            .receive_local(server_addr, wire, &mut dec, &mut used)
+            .is_ok()
+            && let Ok(msgs) = decode_message_packet(&dec[24..used as usize])
+        {
+            for msg in msgs {
+                match msg {
+                    ReplicationMessage::UpdateEntityAiIncremental(u)
+                        if u.object_id == p1_oid =>
+                    {
+                        if let Some(ref sync) = u.script_synchronization
+                            && let Ok(Some(bits)) = decode_player_bleeding_bits_script_sync(sync)
+                            && bits != 0
+                        {
+                            saw_bleeding_bits = true;
+                        }
+                    }
+                    ReplicationMessage::SyncJuncture(sj) if sj.juncture_id == 0 => {
+                        saw_damage_hit = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_bleeding_bits, "expected m_BleedingBits != 0 synced to hit player");
+    assert!(saw_damage_hit, "expected SyncJunctureMsg::damage_hit(0) sent to hit player");
 
     drop(sp);
     drop(coord);

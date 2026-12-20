@@ -13,6 +13,11 @@ fn infected() -> CreatureAiWorld {
     world.agents[0].yaw_radians = 0.;
     world
 }
+fn alerted_infected() -> CreatureAiWorld {
+    let mut world = infected();
+    world.agents[0].alert_level = 100.;
+    world
+}
 fn target(z: f32, noise_radius: f32) -> AiPlayerTarget {
     AiPlayerTarget {
         player_id: 9,
@@ -23,14 +28,35 @@ fn target(z: f32, noise_radius: f32) -> AiPlayerTarget {
 
 #[test]
 fn stance_and_direction_affect_detection_and_lost_targets_do_not_refresh_memory() {
-    let mut world = infected();
-    world.set_player_visibility([(9, 0.3)]);
-    for p in [target(12., 0.), target(-8., 10.)] {
-        world.step_ai(0.05, &[p], None, None);
-        assert_eq!(world.agents[0].target_player_id, None);
+    // Prone stealth (0.20 vis) at 12m in front is outside 40 * 0.20 = 8m vision range; quiet rear at -8m is undetected.
+    let mut stealth = infected();
+    stealth.set_player_visibility([(9, 0.20)]);
+    for _ in 0..20 {
+        stealth.step_ai(0.05, &[target(12., 0.)], None, None);
+        assert_eq!(stealth.agents[0].alert_level, 0.0);
+        assert!(matches!(stealth.agents[0].brain, AiBrainState::Idle | AiBrainState::Wander));
     }
-    world.set_player_visibility([]);
+    stealth.set_player_visibility([(9, 0.45)]);
+    stealth.step_ai(0.05, &[target(-8., 0.)], None, None);
+    assert_eq!(stealth.agents[0].alert_level, 0.0);
+
+    // Standing erect in front at 12m builds vanilla alertness: Calm (<20) -> Alert (20..80) -> Chase (>=80).
+    let mut world = infected();
+    world.set_player_visibility([(9, 1.0)]);
     world.step_ai(0.05, &[target(12., 0.)], None, None);
+    assert!(world.agents[0].alert_level > 0.0 && world.agents[0].alert_level < 20.0);
+    assert!(matches!(world.agents[0].brain, AiBrainState::Idle | AiBrainState::Wander));
+    let mut saw_alert = false;
+    for _ in 0..120 {
+        world.step_ai(0.05, &[target(12., 0.)], None, None);
+        if world.agents[0].brain == AiBrainState::Alert {
+            saw_alert = true;
+        }
+        if world.agents[0].brain == AiBrainState::Chase {
+            break;
+        }
+    }
+    assert!(saw_alert, "vanilla infected must pass through Alert before Chase");
     assert_eq!(world.agents[0].brain, AiBrainState::Chase);
     world.step_ai(0.05, &[target(-70., 0.)], None, None);
     assert_eq!(world.agents[0].brain, AiBrainState::Alert);
@@ -40,9 +66,18 @@ fn stance_and_direction_affect_detection_and_lost_targets_do_not_refresh_memory(
     }
     assert_eq!(world.agents[0].target_player_id, None);
     assert!(world.agents[0].last_known.is_none());
+
+    // Walking behind a zombie builds Alert first rather than instant aggro.
     let mut rear = infected();
-    rear.step_ai(0.05, &[target(-5., 10.)], None, None);
-    assert_eq!(rear.agents[0].brain, AiBrainState::Chase);
+    for _ in 0..25 {
+        rear.step_ai(0.05, &[target(-5., 10.)], None, None);
+    }
+    assert_eq!(rear.agents[0].brain, AiBrainState::Alert);
+    for _ in 0..60 {
+        rear.step_ai(0.05, &[target(-5., 10.)], None, None);
+    }
+    assert!(rear.agents[0].alert_level >= 80.0);
+    assert!(matches!(rear.agents[0].brain, AiBrainState::Chase | AiBrainState::Attack));
 }
 
 #[test]
@@ -55,16 +90,58 @@ fn lure_is_a_location_and_smoke_expires_without_silencing_sound() {
         assert_eq!(world.agents[0].target_player_id, None);
     }
     assert!(world.agents[0].position[0] > 4.);
+
+    // Smoke grenade pop puts infected into Alert (40.0); smoke blocks pure visual detection across 20 ticks.
     let mut world = infected();
     world.add_smoke([0., 0., 5.]);
-    world.step_ai(0.05, &[target(10., 0.)], None, None);
-    assert_eq!(world.agents[0].brain, AiBrainState::Alert);
+    let post_pop_alert = world.agents[0].alert_level;
+    assert_eq!(post_pop_alert, 40.0);
+    for _ in 0..20 {
+        world.step_ai(0.05, &[target(10., 0.)], None, None);
+    }
+    assert_eq!(world.agents[0].alert_level, post_pop_alert);
+    assert_eq!(world.agents[0].target_player_id, None);
+    // Sound penetrates smoke and builds alertness -> Chase; loud gunshot (noise >= 30) triggers instant aggro.
     let mut quiet = world.clone();
-    world.step_ai(0.05, &[target(10., 15.)], None, None);
+    world.step_ai(0.05, &[target(10., 35.)], None, None);
     assert_eq!(world.agents[0].brain, AiBrainState::Chase);
     quiet.perception.advance(25.);
-    quiet.step_ai(0.05, &[target(10., 0.)], None, None);
-    assert_eq!(quiet.agents[0].brain, AiBrainState::Chase);
+    for _ in 0..100 {
+        quiet.step_ai(0.05, &[target(10., 0.)], None, None);
+        if matches!(quiet.agents[0].brain, AiBrainState::Chase | AiBrainState::Attack) {
+            break;
+        }
+    }
+    assert!(quiet.agents[0].alert_level >= 80.0);
+    assert!(matches!(quiet.agents[0].brain, AiBrainState::Chase | AiBrainState::Attack));
+}
+
+#[test]
+fn vanilla_infected_detection_covers_los_gunshot_and_damage() {
+    // Wall blocks vision at 10m.
+    let mut walled = infected();
+    let wall = StaticBuildingCollider {
+        building_oid: 99,
+        min: [-5., 0., 4.5],
+        max: [5., 3.0, 5.5],
+    };
+    walled.set_static_colliders(StaticBuildingColliderIndex::from_colliders(vec![wall]));
+    for _ in 0..30 {
+        walled.step_ai(0.05, &[target(10., 0.)], None, None);
+    }
+    assert_eq!(walled.agents[0].alert_level, 0.0);
+
+    // Damage triggers instant full alertness (100.0).
+    let id = walled.agents[0].id;
+    walled.apply_damage_with_attacker(id, 10.0, Some(9));
+    assert_eq!(walled.agents[0].alert_level, 100.0);
+    assert_eq!(walled.agents[0].brain, AiBrainState::Chase);
+
+    // Gunshot noise (>= 30.0) triggers instant aggro.
+    let mut shot = infected();
+    shot.step_ai(0.05, &[target(25., 50.)], None, None);
+    assert_eq!(shot.agents[0].alert_level, 100.0);
+    assert_eq!(shot.agents[0].brain, AiBrainState::Chase);
 }
 
 fn check_motion(a: &CreatureAgent, id: i32) {
@@ -91,7 +168,7 @@ fn fence(height: f32) -> CreatureAiWorld {
 }
 
 fn fence_at(height: f32, near: f32, far: f32) -> CreatureAiWorld {
-    let mut world = infected();
+    let mut world = alerted_infected();
     let wall = StaticBuildingCollider {
         building_oid: 77,
         min: [-4., 0., near],
@@ -205,12 +282,12 @@ fn infected_melee_edges_are_checked_at_both_frames() {
         }
     };
     for (angle, r, expected) in [(54.9, 1.449, true), (55.1, 1., false), (0., 1.451, false)] {
-        let mut world = infected();
+        let mut world = alerted_infected();
         world.step_ai(0.00001, &[polar(angle, r)], None, None);
         assert_eq!(world.agents[0].pending_attack_target_id.is_some(), expected);
     }
     for (angle, r, expected) in [(64.9, 1.649, true), (65.1, 1., false), (0., 1.651, false)] {
-        let mut world = infected();
+        let mut world = alerted_infected();
         world.step_ai(0.05, &[target(1., 5.)], None, None);
         let step = world.step_ai(0.45, &[polar(angle, r)], None, None);
         assert_eq!(!step.combat_hits.is_empty(), expected);
@@ -250,4 +327,38 @@ fn wildlife_motion_injury_and_stop_roundtrip_for_all_six_species() {
             assert_eq!(decoded.injury_level, Some(if alive { 1 } else { 2 }));
         }
     }
+}
+
+#[test]
+fn vault_type_matches_retail_height_bands_and_bleed_ticks_to_death() {
+    for (h, expected_type) in [(0.5, 0), (1.1, 1), (1.5, 2)] {
+        let mut world = fence_at(h, 0.95, 1.05);
+        world.step_ai(0.05, &[target(4., 35.)], None, None);
+        let motion = world.agents[0]
+            .infected_motion()
+            .expect("vaulting infected must emit INFECTED_CMD_VAULT");
+        assert_eq!(motion.command_id, crate::wire_codec::INFECTED_CMD_VAULT);
+        assert_eq!(motion.int_param, expected_type, "height={h}");
+    }
+
+    let mut world = infected();
+    let id = world.agents[0].id;
+    let start_hp = world.agents[0].health;
+    assert!(world.apply_bleed(id, 6.0, 25.0));
+    for _ in 0..40 {
+        world.step_ai(0.05, &[], None, None);
+    }
+    assert!(world.agents[0].health < start_hp);
+    let mut saw_died = false;
+    for _ in 0..100 {
+        let out = world.step_ai(0.05, &[], None, None);
+        if out.events.iter().any(|e| matches!(e, CreatureAiEvent::Died { creature_id, .. } if *creature_id == id)) {
+            saw_died = true;
+        }
+    }
+    assert!(saw_died, "bleed DPS must emit Died event when HP hits 0");
+    assert!(
+        world.agents.is_empty() || (!world.agents[0].alive && world.agents[0].brain == AiBrainState::Dead),
+        "bled-out infected must be dead or corpse-despawned"
+    );
 }

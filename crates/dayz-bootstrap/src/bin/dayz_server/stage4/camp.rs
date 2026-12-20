@@ -12,7 +12,7 @@ impl Stage4Coordinator {
         }
     }
 
-    pub(super) fn execute_craft_completion<
+    pub(crate) fn execute_craft_completion<
         I: DatagramIo,
         N: ControlNotifier,
         A: MissAdmissionPolicy,
@@ -50,28 +50,25 @@ impl Stage4Coordinator {
         let Some((a_oid, first)) = to_input(main_item_oid) else {
             return;
         };
-        let Some((nid, _)) = self.accessible(sid, a_oid) else {
+        let Some((a_nid, _)) = self.accessible(sid, a_oid) else {
             return;
         };
-        if self.field_item_blocked(a_oid, pos)
-            || !self.world_runtime.registry().children_of(nid).is_empty()
-        {
+        if self.field_item_blocked(a_oid, pos) {
             return;
         }
         let b_entry = to_input(target_oid);
 
         let mut donor = None;
+        let mut b_nid_opt = None;
         let outcome = if action_id == 64 {
             let Some((b_oid, second)) = &b_entry else {
                 return;
             };
-            let Some((nid, _)) = self.accessible(sid, *b_oid) else {
+            let Some((b_nid, _)) = self.accessible(sid, *b_oid) else {
                 return;
             };
-            if a_oid == *b_oid
-                || self.field_item_blocked(*b_oid, pos)
-                || !self.world_runtime.registry().children_of(nid).is_empty()
-            {
+            b_nid_opt = Some(b_nid);
+            if a_oid == *b_oid || self.field_item_blocked(*b_oid, pos) {
                 return;
             }
             for (oid, input, other_oid, other) in [
@@ -105,6 +102,14 @@ impl Stage4Coordinator {
             None
         };
         let Some(outcome) = outcome else { return };
+        let is_craft_rag = outcome.recipe_name == "CraftRag";
+        if !is_craft_rag {
+            if !self.world_runtime.registry().children_of(a_nid).is_empty()
+                || b_nid_opt.is_some_and(|bn| !self.world_runtime.registry().children_of(bn).is_empty())
+            {
+                return;
+            }
+        }
         let out_cls = &outcome.output_classname;
         if out_cls.eq_ignore_ascii_case("BloodBagIV") && donor.is_none() {
             return;
@@ -119,11 +124,37 @@ impl Stage4Coordinator {
         }
         let out_cnt = outcome.output_count;
         let out_qty_override = outcome.output_quantity;
+        // Mirror retail `OpenItem::OpenAndSwitch` (`ReplaceItemWithNewLambda`): when a single
+        // `*_Opened` product replaces a consumed ingredient in Hands/Cargo, preserve its location.
+        let replace_loc = if out_cnt == 1 && out_cls.ends_with("_Opened") {
+            let consumed_oid = if outcome.consume_all_a {
+                Some(a_oid)
+            } else if outcome.consume_all_b {
+                b_entry.as_ref().map(|(oid, _)| *oid)
+            } else {
+                None
+            };
+            consumed_oid.and_then(|c_oid| {
+                let c_obj = self.world_runtime.registry().get_by_object_id(c_oid)?;
+                let c_nid = c_obj.net_id;
+                let was_in_hands = self.session_hands_item.get(&sid) == Some(&c_oid)
+                    || matches!(
+                        self.world_runtime.item_location(c_nid),
+                        Some(CreateLocation::Hands { .. })
+                    );
+                let old_loc = self.world_runtime.item_location(c_nid).cloned();
+                Some((was_in_hands, old_loc))
+            })
+        } else {
+            None
+        };
+        let player_oid_opt = self.sessions.get(&sid).and_then(|s| s.world_object_id);
         // Allocate all products before changing either ingredient.
         let mut products = Vec::new();
         for idx in 0..out_cnt {
             let offset = f32::from(idx) * 0.25;
-            let spawn_pos = [pos[0] + offset, pos[1], pos[2]];
+            let spawn_pos =
+                self.resolve_drop_surface_pos([pos[0] + offset, pos[1], pos[2]], yaw, 0.0);
             let spec = NetworkObjectSpec {
                 kind: EntityKind::Item,
                 shape: out_cls.clone(),
@@ -141,6 +172,47 @@ impl Stage4Coordinator {
                 return;
             };
             products.push((nid, spawn_pos));
+        }
+        // Mirror retail `CraftRag.c:Do` (`MiscGameplayFunctions.DropAllItemsInInventoryInBounds`):
+        // spill any items stored in the consumed clothing item onto the ground before consuming it.
+        if is_craft_rag {
+            let consumed_nid = if outcome.consume_all_a {
+                Some(a_nid)
+            } else if outcome.consume_all_b {
+                b_nid_opt
+            } else {
+                None
+            };
+            if let Some(c_nid) = consumed_nid {
+                let children: Vec<NetId> = self
+                    .world_runtime
+                    .registry()
+                    .children_of(c_nid)
+                    .to_vec();
+                for (c_idx, ch_nid) in children.into_iter().enumerate() {
+                    let drop_pos = self.resolve_drop_surface_pos(
+                        [pos[0] + (c_idx as f32) * 0.15, pos[1], pos[2]],
+                        yaw,
+                        0.35,
+                    );
+                    if let Ok(pkt) = self.world_runtime.move_inventory_item(
+                        ch_nid,
+                        CreateLocation::Ground {
+                            position: drop_pos,
+                            quat: quat_from_yaw(yaw),
+                        },
+                        now_ms,
+                    ) {
+                        self.broadcast_bubble_reliable_for_net_id(
+                            server,
+                            ch_nid,
+                            Some(sid),
+                            &pkt,
+                        );
+                        self.register_and_persist_ground_drop(ch_nid, drop_pos, yaw);
+                    }
+                }
+            }
         }
         self.apply_item_wear_or_consume(
             server,
@@ -176,52 +248,100 @@ impl Stage4Coordinator {
                 .world_runtime
                 .item_quantity(new_net_id)
                 .is_some_and(|q| q.has_food_stage);
-            if let Some(obj) = self.world_runtime.registry().get(new_net_id) {
+            if let Some(new_oid) = self
+                .world_runtime
+                .registry()
+                .get(new_net_id)
+                .map(|o| o.object_id)
+            {
                 if has_food_stage {
-                    self.field.food_stages.insert(obj.object_id, FoodStageType::Raw);
+                    self.field.food_stages.insert(new_oid, FoodStageType::Raw);
                 }
                 if out_cls.eq_ignore_ascii_case("BloodBagIV")
                     && let Some(bt) = donor
                 {
-                    self.field.blood.insert(obj.object_id, bt);
+                    self.field.blood.insert(new_oid, bt);
                 }
-                self.gameplay_rpc.register_ground_item(GroundItemEntry {
-                    object_net_id: new_net_id.raw(),
-                    classname: out_cls.clone(),
-                    position: Vec3::new(spawn_pos[0], spawn_pos[1], spawn_pos[2]),
-                    health01: 1.0,
-                });
-                if let Some(store) = self.world_store.as_mut() {
-                    self.ce_persisted_ids.insert(new_net_id, obj.object_id);
-                    let _ = store.upsert(PersistedWorldObject {
-                        object_id: obj.object_id,
-                        kind: WorldObjectKind::DynamicLoot,
+                let placed_in_inv = if let Some((was_in_hands, old_loc)) = &replace_loc {
+                    let dest = if *was_in_hands
+                        && let Some(p_oid) = player_oid_opt
+                    {
+                        Some(CreateLocation::Hands {
+                            parent_net_id: p_oid,
+                        })
+                    } else if let Some(loc) = old_loc.as_ref().filter(|l| {
+                        matches!(
+                            l,
+                            CreateLocation::Cargo { .. }
+                                | CreateLocation::ProxyCargo { .. }
+                                | CreateLocation::Attachment { .. }
+                        )
+                    }) {
+                        Some(loc.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(dest_loc) = dest
+                        && let Ok(pkt) = self
+                            .world_runtime
+                            .move_inventory_item(new_net_id, dest_loc.clone(), now_ms)
+                    {
+                        if matches!(dest_loc, CreateLocation::Hands { .. }) {
+                            self.session_hands_item.insert(sid, new_oid);
+                        }
+                        self.broadcast_bubble_reliable_for_net_id(
+                            server,
+                            new_net_id,
+                            Some(sid),
+                            &pkt,
+                        );
+                        self.mark_inventory_dirty(sid);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !placed_in_inv {
+                    self.gameplay_rpc.register_ground_item(GroundItemEntry {
+                        object_net_id: new_net_id.raw(),
                         classname: out_cls.clone(),
-                        position: spawn_pos,
-                        yaw,
+                        position: Vec3::new(spawn_pos[0], spawn_pos[1], spawn_pos[2]),
                         health01: 1.0,
-                        state_flags: if has_food_stage {
-                            FoodStageType::Raw.ground_flags()
-                        } else {
-                            0
-                        },
-                        payload: self.field.blood.get(&obj.object_id).map_or_else(
-                            || {
-                                encode_world_container_payload(
-                                    0.,
-                                    self.world_runtime
-                                        .item_quantity(new_net_id)
-                                        .map(|q| q.quantity),
-                                    &[],
-                                )
-                            },
-                            |bt| vec![b'I', b'V', 1, bt.as_u8()],
-                        ),
                     });
-                    self.world_store_dirty = true;
+                    if let Some(store) = self.world_store.as_mut() {
+                        self.ce_persisted_ids.insert(new_net_id, new_oid);
+                        let _ = store.upsert(PersistedWorldObject {
+                            object_id: new_oid,
+                            kind: WorldObjectKind::DynamicLoot,
+                            classname: out_cls.clone(),
+                            position: spawn_pos,
+                            yaw,
+                            health01: 1.0,
+                            state_flags: if has_food_stage {
+                                FoodStageType::Raw.ground_flags()
+                            } else {
+                                0
+                            },
+                            payload: self.field.blood.get(&new_oid).map_or_else(
+                                || {
+                                    encode_world_container_payload(
+                                        0.,
+                                        self.world_runtime
+                                            .item_quantity(new_net_id)
+                                            .map(|q| q.quantity),
+                                        &[],
+                                    )
+                                },
+                                |bt| vec![b'I', b'V', 1, bt.as_u8()],
+                            ),
+                        });
+                        self.world_store_dirty = true;
+                    }
                 }
                 if out_cls.eq_ignore_ascii_case("Fireplace") {
-                    let mut fp = FireplaceState::new(obj.object_id, spawn_pos);
+                    let mut fp = FireplaceState::new(new_oid, spawn_pos);
                     fp.fuel_energy = 0.;
                     fp.kindling_energy = 0.;
                     fp.add_consumable(&first.classname, 1);

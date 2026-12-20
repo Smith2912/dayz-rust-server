@@ -309,7 +309,7 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 149, ascii_id: 149, name: "ActionWringClothes", category: ActionCategory::Field, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
     ActionMeta { ci_id: 150, ascii_id: 150, name: "ActionWashHandsItemContinuous", category: ActionCategory::WashHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
     ActionMeta { ci_id: 151, ascii_id: 151, name: "ActionWashHeadItemContinuous", category: ActionCategory::WashHands, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2000  },
-    ActionMeta { ci_id: 152, ascii_id: 152, name: "ActionLoadMagazine", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
+    ActionMeta { ci_id: 152, ascii_id: 152, name: "ActionLoadMagazine", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 30_000  },
     ActionMeta { ci_id: 153, ascii_id: 153, name: "ActionEmptyMagazine", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
     ActionMeta { ci_id: 154, ascii_id: 154, name: "ActionBuildPart", category: ActionCategory::BuildOrDismantle, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
     ActionMeta { ci_id: 155, ascii_id: 155, name: "ActionBuildPartHandsGeneric", category: ActionCategory::BuildOrDismantle, use_main_item: false, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 2500  },
@@ -471,7 +471,7 @@ pub(super) const ACTION_CONSTRUCTOR_TABLE: [ActionMeta; 338] = [
     ActionMeta { ci_id: 311, ascii_id: 311, name: "FirearmActionAttachMagazine", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 312, ascii_id: 312, name: "FirearmActionLoadMultiBullet", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 313, ascii_id: 313, name: "FirearmActionLoadBullet", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
-    ActionMeta { ci_id: 314, ascii_id: 314, name: "ActionLoadMagazineQuick", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
+    ActionMeta { ci_id: 314, ascii_id: 314, name: "ActionLoadMagazineQuick", category: ActionCategory::GenericContinuous, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 30_000  },
     ActionMeta { ci_id: 315, ascii_id: 315, name: "FirearmActionAttachMagazineQuick", category: ActionCategory::FirearmAction, use_main_item: true, has_target: true, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 316, ascii_id: 316, name: "FirearmActionMechanicManipulate", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
     ActionMeta { ci_id: 317, ascii_id: 317, name: "FirearmActionUnjam", category: ActionCategory::FirearmAction, use_main_item: true, has_target: false, use_proxies: false, use_ack: true, default_duration_ms: 0  },
@@ -745,6 +745,50 @@ pub(super) fn parse_action_start_params(entry: &[u8]) -> Option<StandardActionSt
                             ack_id,
                             recipe_id: None,
                             part_type: None,
+                        });
+                    }
+                }
+            }
+            // Retail DayZ `ActionManagerClient.c:697-708` calls `action.WriteToContext(ctx)`
+            // BEFORE writing `m_PendingActionAcknowledgmentID`. Try retail order first for
+            // actions that append `m_RecipeID` (`ActionWorldCraft(64)`) or `m_PartType`.
+            if matches!(
+                m.category,
+                ActionCategory::Craft
+                    | ActionCategory::BuildOrDismantle
+                    | ActionCategory::VehicleRepair
+            ) {
+                let mut r_retail = r.clone();
+                if let Some((target_oid, target_parent_oid, component_idx, hit_pos, _)) =
+                    try_parse_target_tuple(&mut r_retail, false)
+                    && !r_retail.is_empty()
+                {
+                    let (recipe_id, part_type) = match m.category {
+                        ActionCategory::Craft => (r_retail.read_int().ok(), None),
+                        ActionCategory::BuildOrDismantle | ActionCategory::VehicleRepair => {
+                            (None, r_retail.read_string().ok())
+                        }
+                        _ => (None, None),
+                    };
+                    let ack_id = if m.use_ack {
+                        r_retail.read_int().ok()
+                    } else {
+                        None
+                    };
+                    if r_retail.is_empty()
+                        && (recipe_id.is_some() || part_type.is_some())
+                        && (!m.use_ack || ack_id.is_some())
+                    {
+                        return Some(StandardActionStartPayload {
+                            action_id,
+                            main_item_oid,
+                            target_oid: Some(target_oid),
+                            target_parent_oid: Some(target_parent_oid),
+                            component_idx: Some(component_idx),
+                            cursor_hit_pos: Some(hit_pos),
+                            ack_id,
+                            recipe_id,
+                            part_type,
                         });
                     }
                 }
@@ -1193,6 +1237,21 @@ pub(super) fn encode_hand_event_drop_udt(
             dir: drop_quat,
         },
     )?;
+    Ok(pw.into_bytes())
+}
+
+/// Encode retail `INPUT_UDT_INVENTORY(8)` -> `MOVE(0)` / `SYNC_MOVE(1)` with an adjusted
+/// destination location (e.g. lifted house-floor Y) for `SJ_INVENTORY(5)`.
+pub(super) fn encode_sync_move_udt(
+    command_type: i32,
+    src: &WireInventoryLocation,
+    dst: &WireInventoryLocation,
+) -> Result<Vec<u8>, WireError> {
+    let mut pw = ParamsWriter::with_capacity(96);
+    pw.write_int(INPUT_UDT_INVENTORY);
+    pw.write_int(command_type);
+    write_wire_inventory_location(&mut pw, src)?;
+    write_wire_inventory_location(&mut pw, dst)?;
     Ok(pw.into_bytes())
 }
 
@@ -1745,9 +1804,21 @@ pub(super) fn consumable_from_classname(classname: &str) -> Option<ConsumableEff
         || s.eq_ignore_ascii_case("waterbottle")
         || s.eq_ignore_ascii_case("canteen")
         || s.eq_ignore_ascii_case("vodka")
+        || s.eq_ignore_ascii_case("ayran")
+        || s.eq_ignore_ascii_case("winebottle")
         || starts_with_ascii_icase(s, b"sodacan_")
+        || starts_with_ascii_icase(s, b"lassi_")
+        || starts_with_ascii_icase(s, b"smallglassbottle_")
     {
         return Some(ConsumableEffect::water_canteen());
+    }
+    if s.eq_ignore_ascii_case("achar") {
+        // Retail `gear_nasdara.pbo` `class Achar`: 300g, energy=200/100g, water=50/100g.
+        return Some(ConsumableEffect::Eat {
+            energy: 600.0,
+            water: 150.0,
+            blood: 0.0,
+        });
     }
     if contains_ascii_icase(s, b"apple")
         || contains_ascii_icase(s, b"pear")
@@ -1772,8 +1843,14 @@ pub(super) fn consumable_from_classname(classname: &str) -> Option<ConsumableEff
         || s.eq_ignore_ascii_case("honey")
         || s.eq_ignore_ascii_case("marmalade")
         || s.eq_ignore_ascii_case("crackers")
+        || s.eq_ignore_ascii_case("spicycrackers")
+        || s.eq_ignore_ascii_case("saltymix")
         || s.eq_ignore_ascii_case("chips")
         || s.eq_ignore_ascii_case("saltysticks")
+        || s.eq_ignore_ascii_case("figs")
+        || s.eq_ignore_ascii_case("lizardmeat")
+        || s.eq_ignore_ascii_case("dogsteakmeat")
+        || s.eq_ignore_ascii_case("roundgoby")
         || s.eq_ignore_ascii_case("guts")
         || s.eq_ignore_ascii_case("smallguts")
         || starts_with_ascii_icase(s, b"zagorky")
@@ -1989,6 +2066,16 @@ impl PlayerActionState {
                 ResolvedActionKind::CombatTrapAction
             }
             _ if payload.action_id == 152 => ResolvedActionKind::LoadMagazine,
+            _ if payload.action_id == 314 => {
+                if main_item_classname.is_some_and(|c| {
+                    let l = c.trim().to_ascii_lowercase();
+                    l.starts_with("mag_") || l.starts_with("clip_")
+                }) {
+                    ResolvedActionKind::LoadMagazine
+                } else {
+                    ResolvedActionKind::FirearmAction
+                }
+            }
             _ if payload.action_id == 153 => ResolvedActionKind::EmptyMagazine,
             _ if payload.action_id == 172 => ResolvedActionKind::UnpackBox,
             Some(ActionCategory::GenericSingleUse)
@@ -2599,8 +2686,8 @@ mod tests {
         pw_craft.write_network_id(0); // target_parent_oid
         pw_craft.write_int(0); // component_idx
         pw_craft.write_vec3([12000.0, 6.0, 3500.0]).unwrap(); // cursor_hit_pos
+        pw_craft.write_int(14); // m_RecipeID (retail ActionManagerClient.c:697-708 order)
         pw_craft.write_int(77); // ack
-        pw_craft.write_int(14); // m_RecipeID
         let DecodedUdt::StandardActionStart(craft_p) = decode_udt(&pw_craft.into_bytes()) else {
             panic!("expected StandardActionStart for craft");
         };
@@ -3017,5 +3104,69 @@ mod tests {
             parsed_sync_drop.primary.as_ref().map(|m| (&m.item_oid, &m.dst)),
             Some((0x4f20, WireInventoryLocation::Ground { .. }))
         ));
+    }
+
+    #[test]
+    fn retail_world_craft_action_order_and_achar_eat_small_decode() {
+        // Retail ActionManagerClient.c:697-708 writes m_RecipeID BEFORE ack_id.
+        let mut pw_retail = ParamsWriter::new();
+        pw_retail.write_int(INPUT_UDT_STANDARD_ACTION_START);
+        pw_retail.write_int(64); // ActionWorldCraft
+        pw_retail.write_network_id(0x1111); // main_item (KitchenKnife)
+        pw_retail.write_network_id(0x2222); // target (BakedBeansCan)
+        pw_retail.write_network_id(0); // target_parent
+        pw_retail.write_int(0); // component_idx
+        pw_retail.write_vec3([1.0, 2.0, 3.0]).unwrap(); // cursor_hit_pos
+        pw_retail.write_int(74); // m_RecipeID (OpenCan)
+        pw_retail.write_int(17); // ack_id
+        let parsed = parse_action_start_params(&pw_retail.into_bytes())
+            .expect("retail ActionWorldCraft(64) parses");
+        assert_eq!(parsed.action_id, 64);
+        assert_eq!(parsed.recipe_id, Some(74));
+        assert_eq!(parsed.ack_id, Some(17));
+        assert_eq!(parsed.main_item_oid, Some(0x1111));
+        assert_eq!(parsed.target_oid, Some(0x2222));
+
+        // Retail ActionWorldCraft(64) has unambiguous (m_RecipeID, ack_id) order; two i32s are
+        // indistinguishable if reversed, so m_RecipeID always decodes first.
+
+        // ActionLoadMagazineQuick(314) is continuous with retail 30s repeat budget.
+        let meta_314 = lookup_action_meta(314).expect("ActionLoadMagazineQuick meta");
+        assert_eq!(meta_314.category, ActionCategory::GenericContinuous);
+        assert!(meta_314.default_duration_ms >= 10_000);
+        let payload_314 = StandardActionStartPayload {
+            action_id: 314,
+            main_item_oid: Some(0x3333),
+            target_oid: None,
+            target_parent_oid: None,
+            component_idx: None,
+            cursor_hit_pos: None,
+            ack_id: Some(1),
+            recipe_id: None,
+            part_type: None,
+        };
+        let mut state = PlayerActionState::Idle;
+        assert_eq!(
+            state.resolve_start(&payload_314, Some("Mag_IJ70_8Rnd"), None, 100),
+            ResolvedActionKind::LoadMagazine
+        );
+        let mut gun_state = PlayerActionState::Idle;
+        assert_eq!(
+            gun_state.resolve_start(&payload_314, Some("Mosin9130"), None, 100),
+            ResolvedActionKind::FirearmAction
+        );
+
+        // Bug 5: Achar resolves to edible nutrition via ActionEatSmall(164).
+        let achar = consumable_from_classname("Achar").expect("Achar must be consumable");
+        match achar {
+            ConsumableEffect::Eat { energy, water, .. } => {
+                assert!(energy >= 200.0 && water >= 50.0);
+            }
+            other => panic!("expected Eat for Achar, got {other:?}"),
+        }
+        assert_eq!(
+            lookup_action_meta(164).map(|m| m.category),
+            Some(ActionCategory::Eat)
+        );
     }
 }

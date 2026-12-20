@@ -94,14 +94,14 @@ impl Perception {
     }
 
     /// Stance-aware LOS target height derived from `set_player_visibility` scale
-    /// (`0.65` erect -> `1.2 m`, `0.35` crouch -> `0.8 m`, `0.15` prone -> `0.35 m`;
-    /// defaults to `1.2 m` when unset).
+    /// (`<= 0.30` prone -> `0.35 m`, `<= 0.60` crouch -> `0.80 m`, erect -> `1.20 m`;
+    /// defaults to `1.20 m` when unset).
     #[inline]
     pub(super) fn target_los_height(&self, player_id: u64) -> f32 {
         match self.visibility.get(&player_id).copied() {
-            Some(v) if v <= 0.25 => 0.35,
-            Some(v) if v <= 0.50 => 0.8,
-            _ => 1.2,
+            Some(v) if v <= 0.30 => 0.35,
+            Some(v) if v <= 0.60 => 0.80,
+            _ => 1.20,
         }
     }
 
@@ -769,6 +769,14 @@ impl CreatureAiWorld {
             a.target_player_id = source_player_id;
             a.last_known = Some(origin);
             a.aggro_memory_secs = if source_player_id.is_some() { 10. } else { 6. };
+            if a.kind == CreatureKind::Infected {
+                a.alert_level = if source_player_id.is_some() {
+                    100.0
+                } else {
+                    a.alert_level.max(40.0)
+                };
+                a.alert_decay_delay_secs = 1.0;
+            }
             a.brain = if a.kind.is_prey() {
                 AiBrainState::Flee
             } else if source_player_id.is_some() {
@@ -1050,6 +1058,220 @@ fn eval_other<const HAS_WORLD_GEO: bool>(
     best.sorted_idx = s_idx as u32;
 }
 
+#[derive(Clone, Copy)]
+struct InfectedBestStim {
+    player: Option<u64>,
+    pos: [f32; 3],
+    d2: f32,
+    orig_idx: u32,
+    sorted_idx: u32,
+    gain_per_sec: f32,
+    instant_aggro: bool,
+}
+
+impl Default for InfectedBestStim {
+    fn default() -> Self {
+        Self {
+            player: None,
+            pos: [0.0; 3],
+            d2: f32::INFINITY,
+            orig_idx: u32::MAX,
+            sorted_idx: u32::MAX,
+            gain_per_sec: 0.0,
+            instant_aggro: false,
+        }
+    }
+}
+
+/// Vanilla DayZ `1.30` `CfgAIBehaviours.Infected` (`TargetSystemDZBase` + `AlertSystem`) stimulus evaluator.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_infected_stimulus<const HAS_WORLD_GEO: bool>(
+    ctx: &SenseCtx<'_>,
+    p: &TargetHot,
+    s_idx: usize,
+    is_fresh_hit_mode: bool,
+    already_aggro: bool,
+    fwd_vec: &mut Option<(f32, f32)>,
+    computed_new_trig: &mut bool,
+    best: &mut InfectedBestStim,
+) {
+    let [px, py, pz] = p.position;
+    let dx = px - ctx.x;
+    let dz = pz - ctx.z;
+    let d2 = dx * dx + dz * dz;
+    if is_fresh_hit_mode {
+        best.player = Some(p.player_id);
+        best.pos = p.position;
+        best.d2 = d2;
+        best.orig_idx = p.orig_idx;
+        best.sorted_idx = s_idx as u32;
+        best.gain_per_sec = 1000.0;
+        best.instant_aggro = true;
+        return;
+    }
+    let vis_max_r = (40.0 * p.visibility).max(2.5);
+    let max_r = vis_max_r.max(p.noise);
+    if d2 > max_r * max_r {
+        return;
+    }
+    let dy = py - ctx.y;
+    let d3_sq = d2 + dy * dy;
+
+    // 1. Audio stimulus (`NoiseSystemParams`, muffled to 35% through solid walls).
+    let mut noise_gain = 0.0f32;
+    let mut instant_aggro = false;
+    if p.noise > 0.0 && effective_audible::<HAS_WORLD_GEO>(ctx, p, d3_sq, p.noise_sq) {
+        if p.noise >= 30.0 {
+            instant_aggro = true;
+            noise_gain = 1000.0;
+        } else {
+            let d3 = d3_sq.sqrt();
+            let closeness = (1.0 - d3 / p.noise).clamp(0.0, 1.0);
+            noise_gain = closeness * p.noise * 4.5;
+        }
+    }
+
+    // 2. Visual stimulus (`TargetSystemDZBase`: proximity 2.5m 360°, main cone 40m / 1.0 rad, peripheral 20m / 2.3 rad).
+    let mut vis_gain = 0.0f32;
+    if d2 <= vis_max_r * vis_max_r {
+        let dist = d2.sqrt();
+        if dy.abs() <= 3.0 + dist * 0.6 {
+            let contact = dist <= 2.5;
+            let mut raw_vis = 0.0f32;
+            if contact {
+                raw_vis = 2.0 * (1.0 - dist / 5.0).max(0.5);
+            } else {
+                let (fx, fz) = *fwd_vec.get_or_insert_with(|| {
+                    *computed_new_trig = true;
+                    fast_sin_cos(ctx.yaw)
+                });
+                let forward = (dx * fx + dz * fz) / dist.max(0.001);
+                if already_aggro && dist <= 12.0 && forward >= -0.5 {
+                    raw_vis = 1.0 * p.visibility.max(0.35);
+                } else if forward >= 0.85 {
+                    let close_r = (10.0 * p.visibility).max(2.5);
+                    let vis_scale = p.visibility.max(0.35);
+                    raw_vis = if dist <= close_r {
+                        1.5 * vis_scale
+                    } else {
+                        let t = ((vis_max_r - dist) / (vis_max_r - close_r).max(1.0)).clamp(0.0, 1.0);
+                        (0.15 + 0.85 * t) * vis_scale
+                    };
+                } else if forward >= 0.40 {
+                    let periph_r = (20.0 * p.visibility).max(2.5);
+                    if dist <= periph_r {
+                        let t = ((periph_r - dist) / periph_r).clamp(0.0, 1.0);
+                        raw_vis = 0.55 * (0.15 + 0.85 * t) * p.visibility.max(0.35);
+                    }
+                }
+            }
+            if raw_vis > 0.0 && passes_world_los::<HAS_WORLD_GEO>(ctx, p, dist, contact) {
+                // `AlertSystem.visionToAlertMultiplier = 20.0`; sprinting movement boosts detection.
+                let move_mult = if p.noise >= 12.0 { 1.4 } else { 1.0 };
+                vis_gain = raw_vis * 20.0 * move_mult;
+            }
+        }
+    }
+
+    let gain = noise_gain + vis_gain;
+    if gain <= 0.0 && !instant_aggro {
+        return;
+    }
+    let better = best.player.is_none()
+        || (instant_aggro && !best.instant_aggro)
+        || (instant_aggro == best.instant_aggro
+            && (gain > best.gain_per_sec + 1e-4
+                || ((gain - best.gain_per_sec).abs() <= 1e-4
+                    && (d2 < best.d2 - 1e-4
+                        || ((d2 - best.d2).abs() <= 1e-4 && p.orig_idx < best.orig_idx)))));
+    if better {
+        best.player = Some(p.player_id);
+        best.pos = p.position;
+        best.d2 = d2;
+        best.orig_idx = p.orig_idx;
+        best.sorted_idx = s_idx as u32;
+        best.gain_per_sec = gain;
+        best.instant_aggro = instant_aggro;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sense_infected_hash_fallback<const HAS_WORLD_GEO: bool>(
+    player_index: &PlayerSpatialIndex,
+    ctx: &SenseCtx<'_>,
+    max_r: f32,
+    already_aggro: bool,
+    fwd_vec: &mut Option<(f32, f32)>,
+    computed_new_trig: &mut bool,
+    best: &mut InfectedBestStim,
+) {
+    let x = ctx.x;
+    let z = ctx.z;
+    if !player_index.grid_usable
+        || player_index.targets.len() <= 16
+        || x.abs() > COORD_GRID_LIMIT
+        || z.abs() > COORD_GRID_LIMIT
+    {
+        for (idx, hot) in player_index.targets.iter().enumerate() {
+            eval_infected_stimulus::<HAS_WORLD_GEO>(
+                ctx,
+                hot,
+                idx,
+                false,
+                already_aggro,
+                fwd_vec,
+                computed_new_trig,
+                best,
+            );
+        }
+        return;
+    }
+    let pad = (x.abs().max(z.abs()) * 1e-5).max(0.125);
+    let q_r = max_r + pad;
+    let min_cx = fast_floor_i32((x - q_r) * INV_HASH_PLAYER_CELL_SIZE_M);
+    let max_cx = fast_floor_i32((x + q_r) * INV_HASH_PLAYER_CELL_SIZE_M);
+    let min_cz = fast_floor_i32((z - q_r) * INV_HASH_PLAYER_CELL_SIZE_M);
+    let max_cz = fast_floor_i32((z + q_r) * INV_HASH_PLAYER_CELL_SIZE_M);
+    let span_x = (i64::from(max_cx) - i64::from(min_cx) + 1).max(0) as usize;
+    let span_z = (i64::from(max_cz) - i64::from(min_cz) + 1).max(0) as usize;
+    if span_x.saturating_mul(span_z) >= player_index.targets.len() {
+        for (idx, hot) in player_index.targets.iter().enumerate() {
+            eval_infected_stimulus::<HAS_WORLD_GEO>(
+                ctx,
+                hot,
+                idx,
+                false,
+                already_aggro,
+                fwd_vec,
+                computed_new_trig,
+                best,
+            );
+        }
+        return;
+    }
+    for cz in min_cz..=max_cz {
+        for cx in min_cx..=max_cx {
+            let mut idx = player_index.cell_head(cx, cz);
+            while idx != IDX_NONE {
+                eval_infected_stimulus::<HAS_WORLD_GEO>(
+                    ctx,
+                    &player_index.targets[idx as usize],
+                    idx as usize,
+                    false,
+                    already_aggro,
+                    fwd_vec,
+                    computed_new_trig,
+                    best,
+                );
+                idx = player_index.next[idx as usize];
+            }
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1209,8 +1431,180 @@ impl CreatureAgent {
         open: &[[f32; 3]],
     ) -> Option<Goal> {
         let [x, y, z] = self.position;
+        let infected = self.kind == CreatureKind::Infected;
+        if infected {
+            let mut best = InfectedBestStim::default();
+            if !player_index.targets.is_empty() && fast_is_finite(x) && fast_is_finite(z) {
+                let has_memory = self.aggro_memory_secs > 0.;
+                let is_fresh_hit_mode = has_memory && self.last_known.is_none();
+                let yaw = self.yaw_radians;
+                let yaw_bits = yaw.to_bits();
+                let ctx = SenseCtx {
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    base: 40.0,
+                    infected: true,
+                    all_vis_one: player_index.all_vis_one,
+                    perception,
+                    colliders,
+                    nav,
+                    closed,
+                    open,
+                };
+                let mut fwd_vec: Option<(f32, f32)> = if yaw_bits == self.cached_yaw_bits {
+                    Some((self.cached_sin, self.cached_cos))
+                } else {
+                    None
+                };
+                let mut computed_new_trig = false;
+                let max_r = 40.0_f32.max(player_index.max_noise);
+                let in_bbox = x + max_r >= player_index.min_x
+                    && x - max_r <= player_index.max_x
+                    && z + max_r >= player_index.min_z
+                    && z - max_r <= player_index.max_z;
+                let already_aggro =
+                    matches!(self.brain, AiBrainState::Chase | AiBrainState::Attack);
+                if is_fresh_hit_mode
+                    && let Some(pid) = self.target_player_id
+                    && let Some(idx) = player_index.find_idx_by_id(pid)
+                {
+                    eval_infected_stimulus::<HAS_WORLD_GEO>(
+                        &ctx,
+                        &player_index.targets[idx],
+                        idx,
+                        true,
+                        already_aggro,
+                        &mut fwd_vec,
+                        &mut computed_new_trig,
+                        &mut best,
+                    );
+                } else if in_bbox {
+                    if player_index.flat_active
+                        && x.abs() <= COORD_GRID_LIMIT
+                        && z.abs() <= COORD_GRID_LIMIT
+                    {
+                        let pad = (x.abs().max(z.abs()) * 1e-5).max(0.125);
+                        let q_r = max_r + pad;
+                        let inv_cs = player_index.flat_inv_cell_size;
+                        let ox = player_index.flat_origin_x;
+                        let oz = player_index.flat_origin_z;
+                        let hi_x_f = (x + q_r - ox) * inv_cs;
+                        let hi_z_f = (z + q_r - oz) * inv_cs;
+                        if hi_x_f >= 0.0 && hi_z_f >= 0.0 {
+                            let max_rx_lim = (player_index.flat_w - 1) as u32;
+                            let max_rz_lim = (player_index.flat_h - 1) as u32;
+                            let min_rx = (((x - q_r - ox) * inv_cs).max(0.0) as u32).min(max_rx_lim);
+                            let max_rx = (hi_x_f as u32).min(max_rx_lim);
+                            let min_rz = (((z - q_r - oz) * inv_cs).max(0.0) as u32).min(max_rz_lim);
+                            let max_rz = (hi_z_f as u32).min(max_rz_lim);
+                            let mut rbits =
+                                player_index.nonempty_rows & range_mask_u64(min_rz, max_rz);
+                            let col_mask = range_mask_u64(min_rx, max_rx);
+                            while rbits != 0 {
+                                let rz = rbits.trailing_zeros() as usize;
+                                rbits &= rbits - 1;
+                                let mut cbits = player_index.row_masks[rz] & col_mask;
+                                while cbits != 0 {
+                                    let rx = cbits.trailing_zeros() as usize;
+                                    cbits &= cbits - 1;
+                                    let span = player_index.flat_spans[(rz << 6) | rx];
+                                    let start = (span >> 16) as usize;
+                                    let len = (span & 0xFFFF) as usize;
+                                    for (off, hot) in
+                                        player_index.targets[start..start + len].iter().enumerate()
+                                    {
+                                        eval_infected_stimulus::<HAS_WORLD_GEO>(
+                                            &ctx,
+                                            hot,
+                                            start + off,
+                                            false,
+                                            already_aggro,
+                                            &mut fwd_vec,
+                                            &mut computed_new_trig,
+                                            &mut best,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        sense_infected_hash_fallback::<HAS_WORLD_GEO>(
+                            player_index,
+                            &ctx,
+                            max_r,
+                            already_aggro,
+                            &mut fwd_vec,
+                            &mut computed_new_trig,
+                            &mut best,
+                        );
+                    }
+                }
+                if computed_new_trig
+                    && let Some((s, c)) = fwd_vec
+                {
+                    self.cached_yaw_bits = yaw_bits;
+                    self.cached_sin = s;
+                    self.cached_cos = c;
+                }
+            }
+
+            if let Some(pid) = best.player {
+                if best.instant_aggro {
+                    self.alert_level = 100.0;
+                } else {
+                    self.alert_level = (self.alert_level + best.gain_per_sec * dt).min(100.0);
+                }
+                self.alert_decay_delay_secs = 1.0;
+                if self.target_hint_idx != best.sorted_idx {
+                    self.target_hint_idx = best.sorted_idx;
+                }
+                self.target_player_id = Some(pid);
+                self.last_known = Some(best.pos);
+                let already_aggro =
+                    matches!(self.brain, AiBrainState::Chase | AiBrainState::Attack);
+                if self.alert_level >= 80.0 || (already_aggro && self.alert_level >= 20.0) {
+                    self.aggro_memory_secs = 10.0;
+                    return Some(Goal {
+                        player: Some(pid),
+                        position: best.pos,
+                        distance_sq: best.d2,
+                    });
+                }
+                if self.alert_level >= 20.0 {
+                    self.aggro_memory_secs = self.aggro_memory_secs.max(4.0);
+                    return Some(Goal {
+                        player: None,
+                        position: best.pos,
+                        distance_sq: best.d2,
+                    });
+                }
+                return None;
+            }
+
+            if self.alert_decay_delay_secs > 0.0 {
+                self.alert_decay_delay_secs = (self.alert_decay_delay_secs - dt).max(0.0);
+            } else {
+                let drop_speed = if self.alert_level > 20.0 { 2.5 } else { 1.0 };
+                self.alert_level = (self.alert_level - drop_speed * dt).max(0.0);
+            }
+            self.aggro_memory_secs = (self.aggro_memory_secs - dt).max(0.);
+            let position = self.last_known?;
+            let dx = position[0] - x;
+            let dz = position[2] - z;
+            let distance_sq = dx * dx + dz * dz;
+            if self.aggro_memory_secs <= 0. || distance_sq < 0.6 * 0.6 {
+                self.last_known = None;
+                return None;
+            }
+            return Some(Goal {
+                player: None,
+                position,
+                distance_sq,
+            });
+        }
         if !player_index.targets.is_empty() && fast_is_finite(x) && fast_is_finite(z) {
-            let infected = self.kind == CreatureKind::Infected;
             let base = self.kind.awareness_radius();
             let has_memory = self.aggro_memory_secs > 0.;
             let target_pid = self.target_player_id;
@@ -1224,7 +1618,7 @@ impl CreatureAgent {
                 z,
                 yaw,
                 base,
-                infected,
+                infected: false,
                 all_vis_one: player_index.all_vis_one,
                 perception,
                 colliders,
