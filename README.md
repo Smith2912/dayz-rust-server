@@ -6,14 +6,14 @@
 
 Clean-room Rust server for **DayZ 1.30.164484**. The current alpha is for private playtests on Windows and Linux x86_64. It supports ChernarusPlus, Livonia (Enoch), Sakhal and custom Workshop terrains.
 
-## Test v0.1.0-alpha.4
+## Test v0.1.0-alpha.5
 
-[Release notes and downloads](https://github.com/Smith2912/dayz-rust-server/releases/tag/v0.1.0-alpha.4) · [SHA-256 checksums](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.4/SHA256SUMS.txt) · [Report a test result](https://github.com/Smith2912/dayz-rust-server/issues/new)
+[Release notes and downloads](https://github.com/Smith2912/dayz-rust-server/releases/tag/v0.1.0-alpha.5) · [SHA-256 checksums](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.5/SHA256SUMS.txt) · [Report a test result](https://github.com/Smith2912/dayz-rust-server/issues/new)
 
 | Download | Start here |
 |---|---|
-| [Windows x86_64 ZIP](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.4/dayz-rust-server-v0.1.0-alpha.4-windows-x86_64.zip) | [Start a private server](#quick-start-windows-lan--direct-connect) with your matching Steam DayZ Server installation. |
-| [Linux x86_64 tarball](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.4/dayz-rust-server-v0.1.0-alpha.4-linux-x86_64.tar.gz) | [Run four simulated missions](#quick-start-on-linux) with Python 3, then try your own mission files. |
+| [Windows x86_64 ZIP](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.5/dayz-rust-server-v0.1.0-alpha.5-windows-x86_64.zip) | [Start a private server](#quick-start-windows-lan--direct-connect) with your matching Steam DayZ Server installation. |
+| [Linux x86_64 tarball](https://github.com/Smith2912/dayz-rust-server/releases/download/v0.1.0-alpha.5/dayz-rust-server-v0.1.0-alpha.5-linux-x86_64.tar.gz) | [Run four simulated missions](#quick-start-on-linux) with Python 3, then try your own mission files. |
 
 **Protect your saves.** Extract into a new folder, use a fresh test profile and keep a separate persistence directory for each map. Back up existing data before experimenting. Both bundles include the server and a query probe. You supply game assets and any licensed libraries for retail play.
 
@@ -24,8 +24,8 @@ Clean-room Rust server for **DayZ 1.30.164484**. The current alpha is for privat
 The archive targets Ubuntu 24.04 x86_64 with glibc and OpenSSL 3. In the download directory, compare the hash with the Linux entry in the release checksums, then run the smoke test.
 
 ```sh
-sha256sum dayz-rust-server-v0.1.0-alpha.4-linux-x86_64.tar.gz
-tar -xzf dayz-rust-server-v0.1.0-alpha.4-linux-x86_64.tar.gz
+sha256sum dayz-rust-server-v0.1.0-alpha.5-linux-x86_64.tar.gz
+tar -xzf dayz-rust-server-v0.1.0-alpha.5-linux-x86_64.tar.gz
 cd dayz-linux-x86_64
 python3 scripts/linux-smoke.py ./dayz-server
 ```
@@ -37,10 +37,10 @@ Expect four JSON lines for Enoch, Sakhal, a Workshop fixture and a custom map wi
 Install **DayZ Server 1.30.164484** through Steam. In PowerShell, compare the ZIP hash with the Windows entry in the release checksums. Extract the archive and start a local test using the bundled launcher. Adjust `-ServerRoot` if Steam uses a different library.
 
 ```powershell
-$zip = '.\dayz-rust-server-v0.1.0-alpha.4-windows-x86_64.zip'
+$zip = '.\dayz-rust-server-v0.1.0-alpha.5-windows-x86_64.zip'
 Get-FileHash $zip -Algorithm SHA256
-Expand-Archive -LiteralPath $zip -DestinationPath .\dayz-alpha4
-Set-Location .\dayz-alpha4
+Expand-Archive -LiteralPath $zip -DestinationPath .\dayz-alpha5
+Set-Location .\dayz-alpha5
 Copy-Item .\serverDZ.sample.cfg .\serverDZ.cfg
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start-rust-dayz-server.ps1 `
   -ServerRoot "C:\Program Files (x86)\Steam\steamapps\common\DayZServer" `

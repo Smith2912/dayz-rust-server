@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g., v0.1.0-alpha.4)"
+        description: "Release tag to build and publish (e.g., v0.1.0-alpha.5)"
         required: true
         type: string
 
@@ -107,5 +107,5 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
-            --title "$RELEASE_TAG — DayZ 1.30.164446 Rust Dedicated Server (Windows and Linux x86_64)" \
+            --title "$RELEASE_TAG — DayZ 1.30.164484 Rust Dedicated Server (Windows and Linux x86_64)" \
             "${flags[@]}"
